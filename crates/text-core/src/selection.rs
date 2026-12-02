@@ -175,6 +175,102 @@ impl SelectionSet {
         self.sels.is_empty()
     }
 
+    pub fn primary(&self) -> Selection {
+        self.sels[0]
+    }
+
+    pub fn set_cursor(&mut self, offset: usize) {
+        self.sels.clear();
+        self.sels.push(Selection::cursor(offset));
+    }
+
+    pub fn set_selection(&mut self, anchor: usize, head: usize) {
+        self.sels.clear();
+        self.sels.push(Selection::new(anchor, head));
+    }
+
+    pub fn extend_primary_to(&mut self, head: usize) {
+        let anchor = self.sels[0].anchor;
+        self.sels.clear();
+        self.sels.push(Selection::new(anchor, head));
+    }
+
+    pub fn select_all(&mut self, buf: &Buffer) {
+        self.set_selection(0, buf.len());
+    }
+
+    /// Concatenates non-empty selections with `\n` (empty string when all are cursors).
+    pub fn selected_text(&self, buf: &Buffer) -> String {
+        let mut out = String::new();
+        let mut first = true;
+        for sel in &self.sels {
+            if sel.is_empty() {
+                continue;
+            }
+            if !first {
+                out.push('\n');
+            }
+            first = false;
+            if let Ok(text) = buf.slice(sel.range()) {
+                out.push_str(&text);
+            }
+        }
+        out
+    }
+
+    /// Selects the contiguous word/punctuation/space token around `offset`.
+    pub fn select_word_at(&mut self, buf: &Buffer, offset: usize) {
+        let len = buf.len();
+        let o = offset.min(len);
+        let probe = if o < len { o } else { buf.prev_boundary(o) };
+        let Some(ch) = buf.char_at(probe) else {
+            self.set_cursor(o);
+            return;
+        };
+        let cls = class(ch);
+        let mut start = probe;
+        while start > 0 {
+            let prev = buf.prev_boundary(start);
+            if buf.char_at(prev).is_some_and(|c| class(c) == cls) {
+                start = prev;
+            } else {
+                break;
+            }
+        }
+        let mut end = buf.next_boundary(probe);
+        while end < len && buf.char_at(end).is_some_and(|c| class(c) == cls) {
+            end = buf.next_boundary(end);
+        }
+        self.set_selection(start, end);
+    }
+
+    /// Selects the entire line containing `offset` (including trailing `\n` if present).
+    pub fn select_line_at(&mut self, buf: &Buffer, offset: usize) {
+        let start = buf.line_start(offset);
+        let end = buf.line_end(offset);
+        let end = if end < buf.len() { end + 1 } else { end };
+        self.set_selection(start, end);
+    }
+
+    /// Clamps every selection offset to valid UTF-8 boundaries within `buf`
+    /// (useful after `Buffer::undo` / `Buffer::redo`).
+    pub fn clamp(&mut self, buf: &Buffer) {
+        let len = buf.len();
+        let snap = |off: usize| -> usize {
+            let mut o = off.min(len);
+            if o < len && buf.slice(o..o).is_err() {
+                o = buf.prev_boundary(o);
+            }
+            o
+        };
+        for s in &mut self.sels {
+            s.anchor = snap(s.anchor);
+            s.head = snap(s.head);
+            s.goal_column = None;
+        }
+        self.normalize();
+    }
+
     pub fn add(&mut self, sel: Selection) {
         self.sels.push(sel);
         self.normalize();
@@ -448,5 +544,36 @@ mod tests {
         assert!(buf.undo());
         assert_eq!(buf.text(), "a\nb");
         assert!(!buf.undo());
+    }
+
+    #[test]
+    fn select_all_word_line_and_selected_text() {
+        let buf = Buffer::from_text("hello world\nsecond line");
+        let mut set = SelectionSet::new();
+
+        set.select_word_at(&buf, 7);
+        assert_eq!(set.selected_text(&buf), "world");
+
+        set.select_line_at(&buf, 2);
+        assert_eq!(set.selected_text(&buf), "hello world\n");
+
+        set.select_all(&buf);
+        assert_eq!(set.selected_text(&buf), "hello world\nsecond line");
+
+        set.set_cursor(3);
+        set.extend_primary_to(5);
+        assert_eq!(set.selected_text(&buf), "lo");
+    }
+
+    #[test]
+    fn clamp_keeps_selections_valid_after_undo() {
+        let mut buf = Buffer::from_text("a");
+        let mut set = SelectionSet::new();
+        set.set_cursor(1);
+        set.insert(&mut buf, "ééé").unwrap();
+        assert_eq!(set.primary().head, 7);
+        assert!(buf.undo());
+        set.clamp(&buf);
+        assert_eq!(set.primary(), Selection::cursor(1));
     }
 }

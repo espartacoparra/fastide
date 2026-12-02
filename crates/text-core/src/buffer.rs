@@ -1,6 +1,9 @@
 use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufWriter, Write};
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::pieces::{Piece, PieceList, Source};
 use crate::source::OriginalText;
@@ -37,7 +40,7 @@ impl fmt::Display for EditError {
 
 impl std::error::Error for EditError {}
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Buffer {
     original: OriginalText,
     added: String,
@@ -47,6 +50,24 @@ pub struct Buffer {
     open_group: Option<Vec<Edit>>,
     /// Whether the next edit may extend the last undo step (typing runs).
     merge_next: bool,
+    /// Undo stack depth at the last saved/loaded state, or `None` if that state
+    /// was discarded by editing after undoing past it.
+    saved_undo_depth: Option<usize>,
+}
+
+impl Default for Buffer {
+    fn default() -> Self {
+        Self {
+            original: OriginalText::default(),
+            added: String::new(),
+            pieces: PieceList::default(),
+            undo: Vec::new(),
+            redo: Vec::new(),
+            open_group: None,
+            merge_next: false,
+            saved_undo_depth: Some(0),
+        }
+    }
 }
 
 impl Buffer {
@@ -84,6 +105,158 @@ impl Buffer {
             });
         }
         Ok(b)
+    }
+
+    /// Whether the buffer differs from the last opened or saved state.
+    pub fn is_dirty(&self) -> bool {
+        if self.open_group.as_ref().is_some_and(|g| !g.is_empty()) {
+            return true;
+        }
+        self.saved_undo_depth != Some(self.undo.len())
+    }
+
+    /// Atomically writes the buffer to `path` via a sibling temporary file and
+    /// rename, then re-maps `path` as the new read-only backing store.
+    ///
+    /// Replacing the file instead of truncating in place keeps any active
+    /// `mmap` pages valid until the swap completes. Undo/redo history is
+    /// preserved because edits store owned strings.
+    pub fn save(&mut self, path: impl AsRef<Path>) -> io::Result<()> {
+        let path = path.as_ref();
+        self.break_undo_group();
+        self.end_group();
+
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let existing_perms = fs::metadata(path).ok().map(|m| m.permissions());
+
+        let (tmp_path, file) = create_temp_file(parent)?;
+        let write_result = (|| -> io::Result<()> {
+            if let Some(perms) = existing_perms {
+                let _ = file.set_permissions(perms);
+            }
+            let mut writer = BufWriter::new(file);
+            for piece in self.pieces.iter() {
+                writer.write_all(self.piece_str(piece).as_bytes())?;
+            }
+            writer.flush()?;
+            writer
+                .into_inner()
+                .map_err(|e| e.into_error())?
+                .sync_all()?;
+            fs::rename(&tmp_path, path)?;
+            Ok(())
+        })();
+
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+
+        let original = OriginalText::open(path)?;
+        let len = original.len();
+        self.original = original;
+        self.added.clear();
+        self.pieces = PieceList::default();
+        if len > 0 {
+            self.pieces.push_initial(Piece {
+                source: Source::Original,
+                start: 0,
+                len,
+            });
+        }
+        self.saved_undo_depth = Some(self.undo.len());
+        Ok(())
+    }
+
+    /// 0-based line index containing byte `offset`.
+    pub fn line_index(&self, offset: usize) -> usize {
+        let target = offset.min(self.len());
+        let mut lines = 0;
+        self.pieces.for_each_in(0..target, |p, from, to| {
+            lines += self
+                .piece_slice(p, from, to)
+                .bytes()
+                .filter(|&b| b == b'\n')
+                .count();
+        });
+        lines
+    }
+
+    /// Byte offset where 0-based `line` begins, or `None` if out of range.
+    pub fn line_start_offset(&self, line: usize) -> Option<usize> {
+        if line == 0 {
+            return Some(0);
+        }
+        let mut seen = 0usize;
+        let mut pos = 0usize;
+        for piece in self.pieces.iter() {
+            let bytes = self.piece_str(piece).as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'\n' {
+                    seen += 1;
+                    if seen == line {
+                        return Some(pos + i + 1);
+                    }
+                }
+                i += 1;
+            }
+            pos += piece.len;
+        }
+        None
+    }
+
+    /// Byte range (`start..end`, excluding trailing `\n`) of 0-based `line`.
+    pub fn line_range(&self, line: usize) -> Option<Range<usize>> {
+        let start = self.line_start_offset(line)?;
+        let end = self.line_end(start);
+        Some(start..end)
+    }
+
+    /// Text of 0-based `line` without trailing `\n`, or `None` if out of range.
+    pub fn line_text(&self, line: usize) -> Option<String> {
+        let range = self.line_range(line)?;
+        Some(self.slice_unchecked(range))
+    }
+
+    /// Byte offset at 0-based `(line, char_col)`, clamped to the document and
+    /// line bounds.
+    pub fn offset_at_line_col(&self, line: usize, col: usize) -> usize {
+        let start = match self.line_start_offset(line) {
+            Some(off) => off,
+            None => self.line_start(self.len()),
+        };
+        self.offset_at_column(start, col)
+    }
+
+    /// Returns up to `count` lines starting at 0-based `first_line`, each as
+    /// `(line_index, byte_range_without_newline, line_text)`.
+    pub fn lines_in_range(
+        &self,
+        first_line: usize,
+        count: usize,
+    ) -> Vec<(usize, Range<usize>, String)> {
+        if count == 0 {
+            return Vec::new();
+        }
+        let Some(mut start) = self.line_start_offset(first_line) else {
+            return Vec::new();
+        };
+        let len = self.len();
+        let mut out = Vec::with_capacity(count);
+        for idx in 0..count {
+            let end = self.line_end(start);
+            let text = self.slice_unchecked(start..end);
+            out.push((first_line + idx, start..end, text));
+            if end >= len {
+                break;
+            }
+            start = end + 1;
+        }
+        out
     }
 
     /// Length in bytes.
@@ -137,6 +310,9 @@ impl Buffer {
         };
         self.apply(&edit);
         self.redo.clear();
+        if self.saved_undo_depth.is_some_and(|d| self.undo.len() < d) {
+            self.saved_undo_depth = None;
+        }
         // Only a single-character edit is a typing unit; a paste or a
         // replacement must never absorb the typing that follows it.
         let typed = is_typing_unit(&edit);
@@ -448,6 +624,28 @@ impl Buffer {
     }
 }
 
+fn create_temp_file(dir: &Path) -> io::Result<(PathBuf, File)> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!(".fastide-save-{pid}-{n}.tmp"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to create unique temporary file for save",
+    ))
+}
+
 /// The single char in `s`, or `None` when it is empty or holds several chars.
 fn single_char(s: &str) -> Option<char> {
     let mut chars = s.chars();
@@ -684,5 +882,72 @@ mod tests {
         let path = unique_path();
         assert!(!path.exists());
         assert!(Buffer::from_file(&path).is_err());
+    }
+
+    #[test]
+    fn save_replaces_mapped_file_and_preserves_undo() {
+        let path = write_temp(b"hello\nworld");
+        let mut b = Buffer::from_file(&path).unwrap();
+        assert!(!b.is_dirty());
+
+        b.insert(5, " rust").unwrap();
+        assert!(b.is_dirty());
+
+        b.save(&path).unwrap();
+        assert!(!b.is_dirty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello rust\nworld");
+        assert_eq!(b.text(), "hello rust\nworld");
+
+        // Undo still works across save, and marks buffer dirty again.
+        assert!(b.undo());
+        assert_eq!(b.text(), "hello\nworld");
+        assert!(b.is_dirty());
+
+        // Redo returns to saved state -> clean again.
+        assert!(b.redo());
+        assert_eq!(b.text(), "hello rust\nworld");
+        assert!(!b.is_dirty());
+
+        // Editing after undoing past save discards the saved state.
+        assert!(b.undo());
+        b.insert(0, "!").unwrap();
+        assert!(b.is_dirty());
+
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn line_queries_and_lines_in_range() {
+        let mut b = Buffer::from_text("first\nsécond\n\nlast");
+        b.insert(5, "!").unwrap(); // "first!\nsécond\n\nlast"
+        assert_eq!(b.line_count(), 4);
+        assert_eq!(b.line_index(0), 0);
+        assert_eq!(b.line_index(6), 0);
+        assert_eq!(b.line_index(7), 1);
+        assert_eq!(b.line_index(b.len()), 3);
+
+        assert_eq!(b.line_start_offset(0), Some(0));
+        assert_eq!(b.line_start_offset(1), Some(7));
+        assert_eq!(b.line_start_offset(2), Some(15));
+        assert_eq!(b.line_start_offset(3), Some(16));
+        assert_eq!(b.line_start_offset(4), None);
+
+        assert_eq!(b.line_text(0).as_deref(), Some("first!"));
+        assert_eq!(b.line_text(1).as_deref(), Some("sécond"));
+        assert_eq!(b.line_text(2).as_deref(), Some(""));
+        assert_eq!(b.line_text(3).as_deref(), Some("last"));
+        assert_eq!(b.line_text(4), None);
+
+        assert_eq!(b.offset_at_line_col(1, 2), 10); // after "sé" (1 + 2 bytes)
+        assert_eq!(b.offset_at_line_col(99, 99), b.len());
+
+        let slice = b.lines_in_range(1, 2);
+        assert_eq!(
+            slice,
+            vec![
+                (1, 7..14, "sécond".to_string()),
+                (2, 15..15, "".to_string()),
+            ]
+        );
     }
 }
