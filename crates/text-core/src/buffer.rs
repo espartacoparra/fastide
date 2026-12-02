@@ -1,7 +1,14 @@
 use std::fmt;
 use std::ops::Range;
+use std::path::Path;
 
 use crate::pieces::{Piece, PieceList, Source};
+use crate::source::OriginalText;
+
+/// Bytes [`Buffer::line_start`] and [`Buffer::line_end`] inspect per step while
+/// walking through a piece. Bounding each step keeps a line lookup independent
+/// of the piece size, which matters when a whole 1 GB file is one piece.
+const SCAN_WINDOW: usize = 4096;
 
 /// One reversible edit: at `offset`, `removed` was replaced by `inserted`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,12 +39,14 @@ impl std::error::Error for EditError {}
 
 #[derive(Debug, Clone, Default)]
 pub struct Buffer {
-    original: String,
+    original: OriginalText,
     added: String,
     pieces: PieceList,
     undo: Vec<Vec<Edit>>,
     redo: Vec<Vec<Edit>>,
     open_group: Option<Vec<Edit>>,
+    /// Whether the next edit may extend the last undo step (typing runs).
+    merge_next: bool,
 }
 
 impl Buffer {
@@ -47,7 +56,7 @@ impl Buffer {
 
     pub fn from_text(text: &str) -> Self {
         let mut b = Self::new();
-        b.original = text.to_owned();
+        b.original = OriginalText::owned(text.to_owned());
         if !text.is_empty() {
             b.pieces.push_initial(Piece {
                 source: Source::Original,
@@ -56,6 +65,25 @@ impl Buffer {
             });
         }
         b
+    }
+
+    /// Opens `path` as a lazily mapped, read-only buffer.
+    ///
+    /// The file is memory-mapped rather than read into the heap; it is
+    /// validated as UTF-8 once here, so invalid files fail at open time.
+    pub fn from_file(path: impl AsRef<Path>) -> std::io::Result<Self> {
+        let original = OriginalText::open(path.as_ref())?;
+        let len = original.len();
+        let mut b = Self::new();
+        b.original = original;
+        if len > 0 {
+            b.pieces.push_initial(Piece {
+                source: Source::Original,
+                start: 0,
+                len,
+            });
+        }
+        Ok(b)
     }
 
     /// Length in bytes.
@@ -93,7 +121,10 @@ impl Buffer {
         self.replace(range, "")
     }
 
-    /// Replaces `range` with `text` as a single undoable step.
+    /// Replaces `range` with `text`.
+    ///
+    /// Consecutive single-character typing or deleting extends the previous
+    /// undo step; call [`Buffer::break_undo_group`] to force a new one.
     pub fn replace(&mut self, range: Range<usize>, text: &str) -> Result<(), EditError> {
         self.check_range(&range)?;
         if range.is_empty() && text.is_empty() {
@@ -105,23 +136,70 @@ impl Buffer {
             inserted: text.to_owned(),
         };
         self.apply(&edit);
-        match &mut self.open_group {
-            Some(group) => group.push(edit),
-            None => self.undo.push(vec![edit]),
-        }
         self.redo.clear();
+        // Only a single-character edit is a typing unit; a paste or a
+        // replacement must never absorb the typing that follows it.
+        let typed = is_typing_unit(&edit);
+        if let Some(group) = &mut self.open_group {
+            group.push(edit);
+            self.merge_next = false;
+        } else {
+            if !(self.merge_next && Self::merge_into_last(&mut self.undo, &edit)) {
+                self.undo.push(vec![edit]);
+            }
+            self.merge_next = typed;
+        }
         Ok(())
+    }
+
+    /// Applies `edit`'s geometry to the last edit of the last undo group when it
+    /// is a simple continuation of a typing or deleting run.
+    fn merge_into_last(undo: &mut [Vec<Edit>], edit: &Edit) -> bool {
+        let Some(last) = undo.last_mut().and_then(|group| group.last_mut()) else {
+            return false;
+        };
+        // Typing right after the previous insert: extend that insert.
+        if last.removed.is_empty() && edit.removed.is_empty() {
+            let Some(c) = single_char(&edit.inserted) else {
+                return false;
+            };
+            if c == '\n' || edit.offset != last.offset + last.inserted.len() {
+                return false;
+            }
+            last.inserted.push(c);
+            return true;
+        }
+        // Backspace or forward-delete right next to the previous deletion.
+        if last.inserted.is_empty() && edit.inserted.is_empty() {
+            let Some(c) = single_char(&edit.removed).filter(|&c| c != '\n') else {
+                return false;
+            };
+            if edit.offset + edit.removed.len() == last.offset {
+                // Backspace: the new char sits just before the previous one.
+                last.offset = edit.offset;
+                last.removed.insert(0, c);
+                return true;
+            }
+            if edit.offset == last.offset {
+                // Forward delete: the new char sits at the same offset.
+                last.removed.push(c);
+                return true;
+            }
+        }
+        false
     }
 
     /// Starts a group: every edit until [`Buffer::end_group`] undoes as one step
     /// (e.g. typing the same character at every cursor).
     pub fn begin_group(&mut self) {
+        self.merge_next = false;
         if self.open_group.is_none() {
             self.open_group = Some(Vec::new());
         }
     }
 
     pub fn end_group(&mut self) {
+        self.merge_next = false;
         if let Some(group) = self.open_group.take() {
             if !group.is_empty() {
                 self.undo.push(group);
@@ -129,7 +207,14 @@ impl Buffer {
         }
     }
 
+    /// Stops the next edit from merging into the previous undo step. The UI
+    /// calls this on cursor moves so a new typing run starts a new step.
+    pub fn break_undo_group(&mut self) {
+        self.merge_next = false;
+    }
+
     pub fn undo(&mut self) -> bool {
+        self.merge_next = false;
         self.end_group();
         let Some(group) = self.undo.pop() else {
             return false;
@@ -147,6 +232,7 @@ impl Buffer {
     }
 
     pub fn redo(&mut self) -> bool {
+        self.merge_next = false;
         self.end_group();
         let Some(group) = self.redo.pop() else {
             return false;
@@ -159,27 +245,63 @@ impl Buffer {
     }
 
     /// The contiguous text from `offset` to the end of its piece.
+    /// Bytes `from..to` (relative to the piece) of the text behind `p`. Reads
+    /// only that window, which matters when the piece spans a whole file.
+    fn piece_slice(&self, p: &Piece, from: usize, to: usize) -> &str {
+        match p.source {
+            Source::Original => self.original.slice(p.start + from, p.start + to),
+            Source::Added => &self.added[p.start + from..p.start + to],
+        }
+    }
+
+    fn piece_byte(&self, p: &Piece, inner: usize) -> u8 {
+        match p.source {
+            Source::Original => self.original.byte(p.start + inner),
+            Source::Added => self.added.as_bytes()[p.start + inner],
+        }
+    }
+
+    /// Largest char boundary (piece-relative) that is `<= inner`.
+    fn floor_piece_boundary(&self, p: &Piece, inner: usize) -> usize {
+        let mut i = inner.min(p.len);
+        while i > 0 && i < p.len && self.piece_byte(p, i) & 0xC0 == 0x80 {
+            i -= 1;
+        }
+        i
+    }
+
+    /// The contiguous text from `offset` to the end of its piece, at most
+    /// [`SCAN_WINDOW`] bytes: callers walk the piece in windows, so a huge
+    /// piece (a whole 1 GB file is one piece) is never scanned in one go.
     fn chunk_from(&self, offset: usize) -> &str {
         match self.pieces.piece_at(offset) {
-            Some((p, inner)) => &self.piece_str(&p)[inner..],
+            Some((p, inner)) => {
+                let end = self.floor_piece_boundary(&p, (inner + SCAN_WINDOW).min(p.len));
+                self.piece_slice(&p, inner, end)
+            }
             None => "",
         }
     }
 
-    /// The contiguous text ending at `offset` (from the start of its piece).
+    /// The text ending at `offset` (from the start of its piece), at most
+    /// [`SCAN_WINDOW`] bytes. See [`Buffer::chunk_from`].
     fn chunk_before(&self, offset: usize) -> &str {
         if offset == 0 {
             return "";
         }
         match self.pieces.piece_at(offset - 1) {
-            Some((p, inner)) => &self.piece_str(&p)[..=inner],
+            Some((p, inner)) => {
+                let end = inner + 1;
+                let start = self.floor_piece_boundary(&p, end.saturating_sub(SCAN_WINDOW));
+                self.piece_slice(&p, start, end)
+            }
             None => "",
         }
     }
 
     fn byte_at(&self, offset: usize) -> Option<u8> {
         let (p, inner) = self.pieces.piece_at(offset)?;
-        Some(self.piece_str(&p).as_bytes()[inner])
+        Some(self.piece_byte(&p, inner))
     }
 
     /// Next char boundary strictly after `offset` (clamped to `len`).
@@ -288,17 +410,16 @@ impl Buffer {
     }
 
     fn piece_str(&self, p: &Piece) -> &str {
-        let src = match p.source {
-            Source::Original => &self.original,
-            Source::Added => &self.added,
-        };
-        &src[p.start..p.start + p.len]
+        match p.source {
+            Source::Original => self.original.slice(p.start, p.start + p.len),
+            Source::Added => &self.added[p.start..p.start + p.len],
+        }
     }
 
     fn slice_unchecked(&self, range: Range<usize>) -> String {
         let mut out = String::with_capacity(range.len());
         self.pieces.for_each_in(range, |p, from, to| {
-            out.push_str(&self.piece_str(p)[from..to]);
+            out.push_str(self.piece_slice(p, from, to));
         });
         out
     }
@@ -325,6 +446,23 @@ impl Buffer {
     fn is_continuation_byte(&self, offset: usize) -> bool {
         self.byte_at(offset).is_some_and(|b| b & 0xC0 == 0x80)
     }
+}
+
+/// The single char in `s`, or `None` when it is empty or holds several chars.
+fn single_char(s: &str) -> Option<char> {
+    let mut chars = s.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) => Some(c),
+        _ => None,
+    }
+}
+
+/// Whether `edit` is one character typed or deleted, i.e. the kind of edit a
+/// typing run may extend. A newline ends the run.
+fn is_typing_unit(edit: &Edit) -> bool {
+    let single = |s: &str| single_char(s).is_some_and(|c| c != '\n');
+    (edit.removed.is_empty() && single(&edit.inserted))
+        || (edit.inserted.is_empty() && single(&edit.removed))
 }
 
 #[cfg(test)]
@@ -383,6 +521,40 @@ mod tests {
         b.insert(1, "c").unwrap();
         assert!(!b.redo());
         assert_eq!(b.text(), "ac");
+    }
+
+    #[test]
+    fn line_lookup_inside_a_long_line() {
+        // A 20 KiB line with no newline forces several scan windows.
+        let text = "x".repeat(20_000) + "\nsecond\n";
+        let b = Buffer::from_text(&text);
+        assert_eq!(b.line_start(15_000), 0);
+        assert_eq!(b.line_end(15_000), 20_000);
+        assert_eq!(b.line_start(20_001), 20_001);
+        assert_eq!(b.line_end(20_001), 20_007);
+        assert_eq!(b.line_count(), 3);
+    }
+
+    #[test]
+    fn line_lookup_with_multibyte_text_across_windows() {
+        let text = "é".repeat(3_000) + "\n";
+        let b = Buffer::from_text(&text);
+        let probe = 3_000; // char boundary, 1_500 chars into the line
+        assert_eq!(b.line_start(probe), 0);
+        assert_eq!(b.line_end(probe), 6_000);
+        assert_eq!(b.column(probe), 1_500);
+    }
+
+    #[test]
+    fn paste_does_not_absorb_following_typing() {
+        let mut b = Buffer::from_text("");
+        b.insert(0, "xyz").unwrap();
+        b.insert(3, "a").unwrap();
+        assert_eq!(b.text(), "xyza");
+        assert!(b.undo());
+        assert_eq!(b.text(), "xyz");
+        assert!(b.undo());
+        assert_eq!(b.text(), "");
     }
 
     #[test]
@@ -453,5 +625,64 @@ mod tests {
         }
         while b.undo() {}
         assert_eq!(b.text(), "the quick brown fox");
+    }
+
+    fn unique_path() -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("text-core-test-{}-{n}.txt", std::process::id()))
+    }
+
+    fn write_temp(bytes: &[u8]) -> std::path::PathBuf {
+        let path = unique_path();
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn from_file_round_trips_utf8_with_trailing_newline() {
+        let path = write_temp("héllo ñandú\n".as_bytes());
+        let b = Buffer::from_file(&path).unwrap();
+        assert_eq!(b.text(), "héllo ñandú\n");
+        assert_eq!(b.len(), "héllo ñandú\n".len());
+        assert_eq!(b.line_count(), 2);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn from_file_empty_file_is_empty_buffer() {
+        let path = write_temp(b"");
+        let b = Buffer::from_file(&path).unwrap();
+        assert!(b.is_empty());
+        assert_eq!(b.text(), "");
+        assert_eq!(b.line_count(), 1);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn file_backed_edits_undo_to_file_text() {
+        let path = write_temp("abc\ndef".as_bytes());
+        let mut b = Buffer::from_file(&path).unwrap();
+        b.insert(1, "X").unwrap();
+        b.delete(0..2).unwrap();
+        assert_ne!(b.text(), "abc\ndef");
+        while b.undo() {}
+        assert_eq!(b.text(), "abc\ndef");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn from_file_rejects_invalid_utf8() {
+        let path = write_temp(&[0xFF, 0xFE]);
+        assert!(Buffer::from_file(&path).is_err());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn from_file_missing_path_returns_err() {
+        let path = unique_path();
+        assert!(!path.exists());
+        assert!(Buffer::from_file(&path).is_err());
     }
 }

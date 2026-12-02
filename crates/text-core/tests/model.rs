@@ -76,9 +76,43 @@ fn many_scattered_edits_match_model() {
 #[test]
 fn typing_run_coalesces_and_undoes() {
     let mut buf = Buffer::from_text("");
-    for (i, c) in "hello world".chars().enumerate() {
-        buf.insert(i, &c.to_string()).unwrap();
+    for c in "hello world".chars() {
+        let off = buf.len();
+        buf.insert(off, &c.to_string()).unwrap();
     }
     assert_eq!(buf.text(), "hello world");
     assert_eq!(buf.len(), 11);
+    // One keystroke run is a single undo step.
+    assert!(buf.undo());
+    assert_eq!(buf.text(), "");
+    assert!(!buf.undo());
+}
+
+#[test]
+fn backspace_run_coalesces_and_undoes() {
+    let mut buf = Buffer::from_text("hello");
+    for _ in 0..5 {
+        let end = buf.len();
+        let start = buf.prev_boundary(end);
+        buf.delete(start..end).unwrap();
+    }
+    assert_eq!(buf.text(), "");
+    assert!(buf.undo());
+    assert_eq!(buf.text(), "hello");
+    assert!(!buf.undo());
+}
+
+#[test]
+fn break_undo_group_starts_new_step() {
+    let mut buf = Buffer::from_text("");
+    buf.insert(0, "a").unwrap();
+    buf.insert(1, "b").unwrap();
+    buf.break_undo_group();
+    buf.insert(2, "c").unwrap();
+    assert_eq!(buf.text(), "abc");
+    assert!(buf.undo());
+    assert_eq!(buf.text(), "ab");
+    assert!(buf.undo());
+    assert_eq!(buf.text(), "");
+    assert!(!buf.undo());
 }

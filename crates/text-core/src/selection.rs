@@ -248,7 +248,13 @@ impl SelectionSet {
         ranges: Vec<Range<usize>>,
         text: &str,
     ) -> Result<(), EditError> {
-        buf.begin_group();
+        // A single range keeps the buffer's own typing coalescing: wrapping it
+        // in a group would make every keystroke its own undo step. Multiple
+        // ranges stay one atomic step.
+        let grouped = ranges.len() > 1;
+        if grouped {
+            buf.begin_group();
+        }
         let mut result = Ok(());
         for r in ranges.iter().rev() {
             if let Err(e) = buf.replace(r.clone(), text) {
@@ -256,7 +262,9 @@ impl SelectionSet {
                 break;
             }
         }
-        buf.end_group();
+        if grouped {
+            buf.end_group();
+        }
         result?;
 
         let mut delta: isize = 0;
@@ -416,5 +424,29 @@ mod tests {
         let mut set = at(&buf, &[0, 1]);
         set.move_all(&buf, Motion::Left, false);
         assert_eq!(set.len(), 1);
+    }
+
+    #[test]
+    fn single_cursor_typing_through_selection_set_coalesces() {
+        let mut buf = Buffer::from_text("");
+        let mut set = at(&buf, &[0]);
+        for c in "hello".chars() {
+            set.insert(&mut buf, &c.to_string()).unwrap();
+        }
+        assert_eq!(buf.text(), "hello");
+        assert!(buf.undo());
+        assert_eq!(buf.text(), "");
+        assert!(!buf.undo());
+    }
+
+    #[test]
+    fn two_cursor_insert_is_one_undo_step() {
+        let mut buf = Buffer::from_text("a\nb");
+        let mut set = at(&buf, &[1, 3]);
+        set.insert(&mut buf, "X").unwrap();
+        assert_eq!(buf.text(), "aX\nbX");
+        assert!(buf.undo());
+        assert_eq!(buf.text(), "a\nb");
+        assert!(!buf.undo());
     }
 }

@@ -8,7 +8,10 @@ edition = "2021"
 license = "MIT"
 
 [workspace.lints.rust]
-unsafe_code = "forbid"
+# `deny` rather than `forbid`: the single justified `unsafe` block in
+# `text-core::source::OriginalText::open` opts in locally, while every other
+# crate and module stays unsafe-free.
+unsafe_code = "deny"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
