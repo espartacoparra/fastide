@@ -1,0 +1,420 @@
+use std::ops::Range;
+
+use crate::{Buffer, EditError};
+
+/// A selection: `anchor` is fixed, `head` is where the caret is.
+/// An empty selection (`anchor == head`) is a plain cursor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Selection {
+    pub anchor: usize,
+    pub head: usize,
+    /// Column to return to on vertical moves (sticky column).
+    goal_column: Option<usize>,
+}
+
+impl Selection {
+    pub fn cursor(offset: usize) -> Self {
+        Self {
+            anchor: offset,
+            head: offset,
+            goal_column: None,
+        }
+    }
+
+    pub fn new(anchor: usize, head: usize) -> Self {
+        Self {
+            anchor,
+            head,
+            goal_column: None,
+        }
+    }
+
+    pub fn range(&self) -> Range<usize> {
+        self.anchor.min(self.head)..self.anchor.max(self.head)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.anchor == self.head
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Motion {
+    Left,
+    Right,
+    Up,
+    Down,
+    LineStart,
+    LineEnd,
+    WordLeft,
+    WordRight,
+    DocStart,
+    DocEnd,
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum CharClass {
+    Space,
+    Word,
+    Punct,
+}
+
+fn class(c: char) -> CharClass {
+    if c.is_whitespace() {
+        CharClass::Space
+    } else if c.is_alphanumeric() || c == '_' {
+        CharClass::Word
+    } else {
+        CharClass::Punct
+    }
+}
+
+/// Where `motion` takes `from`. Also returns the sticky column to keep.
+fn target(buf: &Buffer, from: Selection, motion: Motion) -> (usize, Option<usize>) {
+    let o = from.head;
+    match motion {
+        Motion::Left => (buf.prev_boundary(o), None),
+        Motion::Right => (buf.next_boundary(o), None),
+        Motion::LineStart => (buf.line_start(o), None),
+        Motion::LineEnd => (buf.line_end(o), None),
+        Motion::DocStart => (0, None),
+        Motion::DocEnd => (buf.len(), None),
+        Motion::Up => {
+            let start = buf.line_start(o);
+            if start == 0 {
+                return (0, from.goal_column);
+            }
+            let col = from.goal_column.unwrap_or_else(|| buf.column(o));
+            let prev_start = buf.line_start(start - 1);
+            (buf.offset_at_column(prev_start, col), Some(col))
+        }
+        Motion::Down => {
+            let end = buf.line_end(o);
+            if end >= buf.len() {
+                return (buf.len(), from.goal_column);
+            }
+            let col = from.goal_column.unwrap_or_else(|| buf.column(o));
+            (buf.offset_at_column(end + 1, col), Some(col))
+        }
+        Motion::WordRight => {
+            let mut p = o;
+            while buf.char_at(p).is_some_and(|c| class(c) == CharClass::Space) {
+                p = buf.next_boundary(p);
+            }
+            if let Some(first) = buf.char_at(p) {
+                let cls = class(first);
+                while buf.char_at(p).is_some_and(|c| class(c) == cls) {
+                    p = buf.next_boundary(p);
+                }
+            }
+            (p, None)
+        }
+        Motion::WordLeft => {
+            let mut p = o;
+            while p > 0
+                && buf
+                    .char_at(buf.prev_boundary(p))
+                    .is_some_and(|c| class(c) == CharClass::Space)
+            {
+                p = buf.prev_boundary(p);
+            }
+            if p > 0 {
+                let cls = class(buf.char_at(buf.prev_boundary(p)).unwrap_or(' '));
+                while p > 0
+                    && buf
+                        .char_at(buf.prev_boundary(p))
+                        .is_some_and(|c| class(c) == cls)
+                {
+                    p = buf.prev_boundary(p);
+                }
+            }
+            (p, None)
+        }
+    }
+}
+
+/// One or more selections, kept sorted and non-overlapping.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectionSet {
+    sels: Vec<Selection>,
+}
+
+impl Default for SelectionSet {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SelectionSet {
+    pub fn new() -> Self {
+        Self {
+            sels: vec![Selection::cursor(0)],
+        }
+    }
+
+    pub fn from_selections(sels: impl IntoIterator<Item = Selection>) -> Self {
+        let mut set = Self {
+            sels: sels.into_iter().collect(),
+        };
+        if set.sels.is_empty() {
+            set.sels.push(Selection::cursor(0));
+        }
+        set.normalize();
+        set
+    }
+
+    pub fn as_slice(&self) -> &[Selection] {
+        &self.sels
+    }
+
+    pub fn len(&self) -> usize {
+        self.sels.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.sels.is_empty()
+    }
+
+    pub fn add(&mut self, sel: Selection) {
+        self.sels.push(sel);
+        self.normalize();
+    }
+
+    /// Moves every selection. With `extend`, only the head moves (Shift+arrow).
+    pub fn move_all(&mut self, buf: &Buffer, motion: Motion, extend: bool) {
+        for s in &mut self.sels {
+            // Without extend, a non-empty selection collapses to its edge first.
+            if !extend && !s.is_empty() && matches!(motion, Motion::Left | Motion::Right) {
+                let r = s.range();
+                let edge = if motion == Motion::Left {
+                    r.start
+                } else {
+                    r.end
+                };
+                *s = Selection::cursor(edge);
+                continue;
+            }
+            let (head, goal) = target(buf, *s, motion);
+            s.head = head;
+            s.goal_column = goal;
+            if !extend {
+                s.anchor = head;
+            }
+        }
+        self.normalize();
+    }
+
+    /// Types `text` at every selection (replacing selected text) as one undo step.
+    pub fn insert(&mut self, buf: &mut Buffer, text: &str) -> Result<(), EditError> {
+        let ranges: Vec<Range<usize>> = self.sels.iter().map(Selection::range).collect();
+        self.apply_edits(buf, ranges, text)
+    }
+
+    pub fn delete_backward(&mut self, buf: &mut Buffer) -> Result<(), EditError> {
+        let ranges = self
+            .sels
+            .iter()
+            .map(|s| {
+                if s.is_empty() {
+                    buf.prev_boundary(s.head)..s.head
+                } else {
+                    s.range()
+                }
+            })
+            .collect();
+        self.apply_edits(buf, ranges, "")
+    }
+
+    pub fn delete_forward(&mut self, buf: &mut Buffer) -> Result<(), EditError> {
+        let ranges = self
+            .sels
+            .iter()
+            .map(|s| {
+                if s.is_empty() {
+                    s.head..buf.next_boundary(s.head)
+                } else {
+                    s.range()
+                }
+            })
+            .collect();
+        self.apply_edits(buf, ranges, "")
+    }
+
+    /// `ranges` is sorted and non-overlapping (one per selection). Edits are
+    /// applied last-to-first so earlier offsets stay valid.
+    fn apply_edits(
+        &mut self,
+        buf: &mut Buffer,
+        ranges: Vec<Range<usize>>,
+        text: &str,
+    ) -> Result<(), EditError> {
+        buf.begin_group();
+        let mut result = Ok(());
+        for r in ranges.iter().rev() {
+            if let Err(e) = buf.replace(r.clone(), text) {
+                result = Err(e);
+                break;
+            }
+        }
+        buf.end_group();
+        result?;
+
+        let mut delta: isize = 0;
+        for (sel, r) in self.sels.iter_mut().zip(&ranges) {
+            let new_pos = (r.start as isize + delta) as usize + text.len();
+            delta += text.len() as isize - r.len() as isize;
+            *sel = Selection::cursor(new_pos);
+        }
+        self.normalize();
+        Ok(())
+    }
+
+    /// Sorts selections and merges those that overlap or share a cursor offset.
+    fn normalize(&mut self) {
+        self.sels.sort_by_key(|s| s.range().start);
+        let mut out: Vec<Selection> = Vec::with_capacity(self.sels.len());
+        for s in self.sels.drain(..) {
+            if let Some(last) = out.last_mut() {
+                let (lr, sr) = (last.range(), s.range());
+                let touching =
+                    sr.start < lr.end || (sr.start == lr.end && (sr.is_empty() || lr.is_empty()));
+                if touching {
+                    let start = lr.start.min(sr.start);
+                    let end = lr.end.max(sr.end);
+                    *last = if last.head >= last.anchor {
+                        Selection::new(start, end)
+                    } else {
+                        Selection::new(end, start)
+                    };
+                    continue;
+                }
+            }
+            out.push(s);
+        }
+        self.sels = out;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(buf: &Buffer, offsets: &[usize]) -> SelectionSet {
+        let _ = buf;
+        SelectionSet::from_selections(offsets.iter().map(|&o| Selection::cursor(o)))
+    }
+
+    fn heads(set: &SelectionSet) -> Vec<usize> {
+        set.as_slice().iter().map(|s| s.head).collect()
+    }
+
+    #[test]
+    fn left_right_respect_utf8() {
+        let buf = Buffer::from_text("aéb");
+        let mut set = at(&buf, &[0]);
+        set.move_all(&buf, Motion::Right, false);
+        set.move_all(&buf, Motion::Right, false);
+        assert_eq!(heads(&set), vec![3]);
+        set.move_all(&buf, Motion::Left, false);
+        assert_eq!(heads(&set), vec![1]);
+    }
+
+    #[test]
+    fn line_start_end() {
+        let buf = Buffer::from_text("ab\ncde\nf");
+        let mut set = at(&buf, &[4]);
+        set.move_all(&buf, Motion::LineStart, false);
+        assert_eq!(heads(&set), vec![3]);
+        set.move_all(&buf, Motion::LineEnd, false);
+        assert_eq!(heads(&set), vec![6]);
+    }
+
+    #[test]
+    fn vertical_keeps_sticky_column() {
+        let buf = Buffer::from_text("abcdef\nab\nabcdef");
+        let mut set = at(&buf, &[5]);
+        set.move_all(&buf, Motion::Down, false);
+        assert_eq!(heads(&set), vec![9]); // clamped to end of short line
+        set.move_all(&buf, Motion::Down, false);
+        assert_eq!(heads(&set), vec![15]); // back to column 5
+        set.move_all(&buf, Motion::Up, false);
+        set.move_all(&buf, Motion::Up, false);
+        assert_eq!(heads(&set), vec![5]);
+    }
+
+    #[test]
+    fn word_motions() {
+        let buf = Buffer::from_text("foo bar_baz  +qux");
+        let mut set = at(&buf, &[0]);
+        set.move_all(&buf, Motion::WordRight, false);
+        assert_eq!(heads(&set), vec![3]);
+        set.move_all(&buf, Motion::WordRight, false);
+        assert_eq!(heads(&set), vec![11]);
+        set.move_all(&buf, Motion::WordRight, false);
+        assert_eq!(heads(&set), vec![14]);
+        set.move_all(&buf, Motion::WordLeft, false);
+        assert_eq!(heads(&set), vec![13]);
+        set.move_all(&buf, Motion::WordLeft, false);
+        assert_eq!(heads(&set), vec![4]);
+    }
+
+    #[test]
+    fn extend_selects_and_collapse_on_arrow() {
+        let buf = Buffer::from_text("hello");
+        let mut set = at(&buf, &[1]);
+        set.move_all(&buf, Motion::Right, true);
+        set.move_all(&buf, Motion::Right, true);
+        assert_eq!(set.as_slice()[0].range(), 1..3);
+        set.move_all(&buf, Motion::Left, false);
+        assert_eq!(set.as_slice()[0], Selection::cursor(1));
+    }
+
+    #[test]
+    fn multi_cursor_insert_is_one_undo_step() {
+        let mut buf = Buffer::from_text("a\nb\nc");
+        let mut set = at(&buf, &[1, 3, 5]);
+        set.insert(&mut buf, "!").unwrap();
+        assert_eq!(buf.text(), "a!\nb!\nc!");
+        assert_eq!(heads(&set), vec![2, 5, 8]);
+        assert!(buf.undo());
+        assert_eq!(buf.text(), "a\nb\nc");
+        assert!(buf.redo());
+        assert_eq!(buf.text(), "a!\nb!\nc!");
+    }
+
+    #[test]
+    fn insert_replaces_selection() {
+        let mut buf = Buffer::from_text("hello world");
+        let mut set = SelectionSet::from_selections([Selection::new(0, 5)]);
+        set.insert(&mut buf, "bye").unwrap();
+        assert_eq!(buf.text(), "bye world");
+        assert_eq!(heads(&set), vec![3]);
+    }
+
+    #[test]
+    fn backspace_and_delete_multi_cursor() {
+        let mut buf = Buffer::from_text("abc\ndef");
+        let mut set = at(&buf, &[2, 6]);
+        set.delete_backward(&mut buf).unwrap();
+        assert_eq!(buf.text(), "ac\ndf");
+        assert_eq!(heads(&set), vec![1, 4]);
+        set.delete_forward(&mut buf).unwrap();
+        assert_eq!(buf.text(), "a\nd");
+    }
+
+    #[test]
+    fn backspace_at_start_is_noop() {
+        let mut buf = Buffer::from_text("ab");
+        let mut set = at(&buf, &[0]);
+        set.delete_backward(&mut buf).unwrap();
+        assert_eq!(buf.text(), "ab");
+    }
+
+    #[test]
+    fn cursors_that_collide_are_merged() {
+        let buf = Buffer::from_text("ab");
+        let mut set = at(&buf, &[0, 1]);
+        set.move_all(&buf, Motion::Left, false);
+        assert_eq!(set.len(), 1);
+    }
+}
