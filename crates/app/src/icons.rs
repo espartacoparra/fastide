@@ -1,0 +1,33 @@
+//! Codicon glyph constants and a small render helper.
+//!
+//! The glyphs come from the bundled `assets/codicon.ttf` (the official VS Code
+//! icon font), registered with GPUI at startup. Keeping the code points in one
+//! place avoids scattering magic strings across the UI code.
+
+use gpui::{div, px, Div, ParentElement, Styled};
+
+pub const FILES: &str = "\u{eaf0}";
+pub const SEARCH: &str = "\u{ea6d}";
+pub const SOURCE_CONTROL: &str = "\u{ea68}";
+pub const SETTINGS_GEAR: &str = "\u{eb51}";
+pub const CHEVRON_RIGHT: &str = "\u{eab6}";
+pub const CLOSE: &str = "\u{ea76}";
+pub const ADD: &str = "\u{ea60}";
+pub const REMOVE: &str = "\u{eb3b}";
+pub const REFRESH: &str = "\u{eb37}";
+pub const DISCARD: &str = "\u{eae2}";
+pub const TERMINAL: &str = "\u{ea85}";
+pub const NEW_FILE: &str = "\u{ea7f}";
+pub const NEW_FOLDER: &str = "\u{ea80}";
+pub const EDIT: &str = "\u{ea73}";
+pub const TRASH: &str = "\u{ea81}";
+pub const GO_TO_FILE: &str = "\u{ea94}";
+
+/// Renders a codicon glyph as a `Div` so callers can keep chaining styles
+/// (color, padding, hover) on the result.
+pub fn icon(glyph: &'static str, size: f32) -> Div {
+    div()
+        .font_family("codicon")
+        .text_size(px(size))
+        .child(glyph)
+}

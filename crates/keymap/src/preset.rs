@@ -181,6 +181,7 @@ pub(crate) fn preset_bindings(preset: Preset) -> Vec<RawBinding> {
             "workbench.action.openGlobalKeybindingsFile",
             None,
         ),
+        ("{m}+k {m}+o", "workbench.action.files.openFolder", None),
         ("{m}+k {m}+t", "workbench.action.selectKeymap", None),
     ];
 

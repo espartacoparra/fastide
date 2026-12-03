@@ -15,7 +15,8 @@ use terminal::TerminalSession;
 use theme::Theme;
 use workspace::{FileTree, SearchMatch, WorkspaceWatcher};
 
-use crate::editor::EditorView;
+use crate::editor::{EditorEvent, EditorView};
+use crate::icons;
 use crate::theme::hsla;
 
 mod git_panel;
@@ -24,6 +25,7 @@ mod terminal_panel;
 use git_panel::GitDiffView;
 
 const ACTIVITY_BAR_WIDTH: f32 = 48.0;
+const MENU_BAR_HEIGHT: f32 = 30.0;
 const STATUS_BAR_HEIGHT: f32 = 24.0;
 const TABS_BAR_HEIGHT: f32 = 35.0;
 const MIN_SIDEBAR_WIDTH: f32 = 150.0;
@@ -57,6 +59,7 @@ enum PaletteMode {
     Commands,
     QuickOpen,
     GoToLine,
+    OpenFolder,
     KeymapPreset,
     Completion,
 }
@@ -78,6 +81,247 @@ enum ExplorerPrompt {
     Rename { target: PathBuf, value: String },
 }
 
+/// Top-level menu-bar entries, mirroring VS Code's classic menu layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuId {
+    File,
+    Edit,
+    Selection,
+    View,
+    Go,
+    Terminal,
+    Help,
+}
+
+impl MenuId {
+    const ALL: [MenuId; 7] = [
+        MenuId::File,
+        MenuId::Edit,
+        MenuId::Selection,
+        MenuId::View,
+        MenuId::Go,
+        MenuId::Terminal,
+        MenuId::Help,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            MenuId::File => "File",
+            MenuId::Edit => "Edit",
+            MenuId::Selection => "Selection",
+            MenuId::View => "View",
+            MenuId::Go => "Go",
+            MenuId::Terminal => "Terminal",
+            MenuId::Help => "Help",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum MenuEntry {
+    Item {
+        label: &'static str,
+        command: &'static str,
+        accel: &'static str,
+    },
+    Separator,
+}
+
+/// Items for each menu. Every command here is already handled by
+/// [`Workbench::execute_command`], so clicking a row behaves exactly like the
+/// matching keybinding.
+fn menu_entries(id: MenuId) -> &'static [MenuEntry] {
+    match id {
+        MenuId::File => &[
+            MenuEntry::Item {
+                label: "New Text File",
+                command: "workbench.action.files.newUntitledFile",
+                accel: "Ctrl+N",
+            },
+            MenuEntry::Item {
+                label: "Open Folder...",
+                command: "workbench.action.files.openFolder",
+                accel: "Ctrl+K Ctrl+O",
+            },
+            MenuEntry::Separator,
+            MenuEntry::Item {
+                label: "Save",
+                command: "workbench.action.files.save",
+                accel: "Ctrl+S",
+            },
+            MenuEntry::Item {
+                label: "Close Editor",
+                command: "workbench.action.closeActiveEditor",
+                accel: "Ctrl+W",
+            },
+            MenuEntry::Separator,
+            MenuEntry::Item {
+                label: "Preferences: Keybindings",
+                command: "workbench.action.openGlobalKeybindingsFile",
+                accel: "",
+            },
+            MenuEntry::Item {
+                label: "Select Keymap Preset",
+                command: "workbench.action.selectKeymap",
+                accel: "",
+            },
+        ],
+        MenuId::Edit => &[
+            MenuEntry::Item {
+                label: "Undo",
+                command: "undo",
+                accel: "Ctrl+Z",
+            },
+            MenuEntry::Item {
+                label: "Redo",
+                command: "redo",
+                accel: "Ctrl+Shift+Z",
+            },
+            MenuEntry::Separator,
+            MenuEntry::Item {
+                label: "Cut",
+                command: "editor.action.clipboardCutAction",
+                accel: "Ctrl+X",
+            },
+            MenuEntry::Item {
+                label: "Copy",
+                command: "editor.action.clipboardCopyAction",
+                accel: "Ctrl+C",
+            },
+            MenuEntry::Item {
+                label: "Paste",
+                command: "editor.action.clipboardPasteAction",
+                accel: "Ctrl+V",
+            },
+            MenuEntry::Separator,
+            MenuEntry::Item {
+                label: "Find",
+                command: "actions.find",
+                accel: "Ctrl+F",
+            },
+            MenuEntry::Item {
+                label: "Replace",
+                command: "editor.action.startFindReplaceAction",
+                accel: "Ctrl+H",
+            },
+        ],
+        MenuId::Selection => &[
+            MenuEntry::Item {
+                label: "Select All",
+                command: "editor.action.selectAll",
+                accel: "Ctrl+A",
+            },
+            MenuEntry::Item {
+                label: "Expand Line Selection",
+                command: "expandLineSelection",
+                accel: "Ctrl+L",
+            },
+            MenuEntry::Item {
+                label: "Add Selection to Next Find Match",
+                command: "editor.action.addSelectionToNextFindMatch",
+                accel: "Ctrl+D",
+            },
+        ],
+        MenuId::View => &[
+            MenuEntry::Item {
+                label: "Show Explorer",
+                command: "workbench.view.explorer",
+                accel: "Ctrl+Shift+E",
+            },
+            MenuEntry::Item {
+                label: "Show Search",
+                command: "workbench.view.search",
+                accel: "Ctrl+Shift+F",
+            },
+            MenuEntry::Item {
+                label: "Show Source Control",
+                command: "workbench.view.scm",
+                accel: "Ctrl+Shift+G",
+            },
+            MenuEntry::Separator,
+            MenuEntry::Item {
+                label: "Toggle Sidebar",
+                command: "workbench.action.toggleSidebarVisibility",
+                accel: "Ctrl+B",
+            },
+            MenuEntry::Item {
+                label: "Toggle Panel",
+                command: "workbench.action.togglePanel",
+                accel: "Ctrl+J",
+            },
+            MenuEntry::Item {
+                label: "Toggle Auxiliary Bar",
+                command: "workbench.action.toggleAuxiliaryBar",
+                accel: "Ctrl+Alt+B",
+            },
+            MenuEntry::Separator,
+            MenuEntry::Item {
+                label: "Open Next Editor",
+                command: "workbench.action.nextEditor",
+                accel: "",
+            },
+            MenuEntry::Item {
+                label: "Open Previous Editor",
+                command: "workbench.action.previousEditor",
+                accel: "",
+            },
+        ],
+        MenuId::Go => &[
+            MenuEntry::Item {
+                label: "Go to File...",
+                command: "workbench.action.quickOpen",
+                accel: "Ctrl+P",
+            },
+            MenuEntry::Item {
+                label: "Go to Line/Column...",
+                command: "workbench.action.gotoLine",
+                accel: "Ctrl+G",
+            },
+            MenuEntry::Item {
+                label: "Go to Definition",
+                command: "editor.action.revealDefinition",
+                accel: "F12",
+            },
+            MenuEntry::Separator,
+            MenuEntry::Item {
+                label: "Show All Commands",
+                command: "workbench.action.showCommands",
+                accel: "Ctrl+Shift+P",
+            },
+        ],
+        MenuId::Terminal => &[
+            MenuEntry::Item {
+                label: "New Terminal",
+                command: "workbench.action.terminal.new",
+                accel: "Ctrl+Shift+`",
+            },
+            MenuEntry::Item {
+                label: "Toggle Terminal",
+                command: "workbench.action.terminal.toggleTerminal",
+                accel: "Ctrl+`",
+            },
+            MenuEntry::Separator,
+            MenuEntry::Item {
+                label: "Kill Terminal",
+                command: "workbench.action.terminal.kill",
+                accel: "",
+            },
+        ],
+        MenuId::Help => &[
+            MenuEntry::Item {
+                label: "Show All Commands",
+                command: "workbench.action.showCommands",
+                accel: "Ctrl+Shift+P",
+            },
+            MenuEntry::Item {
+                label: "Open Keybindings",
+                command: "workbench.action.openGlobalKeybindingsFile",
+                accel: "",
+            },
+        ],
+    }
+}
+
 pub struct Workbench {
     theme: Theme,
     commands: CommandRegistry,
@@ -86,6 +330,7 @@ pub struct Workbench {
     focus_handle: FocusHandle,
     tabs: Vec<Entity<EditorView>>,
     active_tab: usize,
+    editor_subs: Vec<gpui::Subscription>,
     // Phase 4: Explorer + watcher
     file_tree: Option<FileTree>,
     watcher: Option<WorkspaceWatcher>,
@@ -101,6 +346,7 @@ pub struct Workbench {
     git_status: GitStatus,
     git_commit_msg: String,
     git_diff: Option<GitDiffView>,
+    diff_open: bool,
     git_feedback: Option<(String, bool)>,
     git_confirm_discard: Option<String>,
     // Phase 7: LSP clients by language ID
@@ -127,6 +373,7 @@ pub struct Workbench {
     palette_mode: PaletteMode,
     palette_query: String,
     palette_selected: usize,
+    active_menu: Option<MenuId>,
     notice: Option<String>,
 }
 
@@ -272,6 +519,7 @@ impl Workbench {
             focus_handle,
             tabs,
             active_tab: 0,
+            editor_subs: Vec::new(),
             file_tree,
             watcher,
             selected_tree_path: None,
@@ -284,6 +532,7 @@ impl Workbench {
             git_status,
             git_commit_msg: String::new(),
             git_diff: None,
+            diff_open: false,
             git_feedback: None,
             git_confirm_discard: None,
             lsp_clients: HashMap::new(),
@@ -307,11 +556,34 @@ impl Workbench {
             palette_mode: PaletteMode::Commands,
             palette_query: String::new(),
             palette_selected: 0,
+            active_menu: None,
             notice,
         };
+        for editor in wb.tabs.clone() {
+            wb.subscribe_editor(&editor, cx);
+        }
         wb.refresh_active_editor_decorations(cx);
         wb.sync_title(window, cx);
         wb
+    }
+
+    fn subscribe_editor(&mut self, editor: &Entity<EditorView>, cx: &mut Context<Self>) {
+        let sub = cx.subscribe(editor, |this, editor, _evt: &EditorEvent, cx| {
+            this.refresh_git(cx);
+            this.reload_git_diff();
+            if let Some(repo) = &this.git_repo {
+                if let Some(path) = editor.read(cx).file_path().cloned() {
+                    let markers = repo.gutter_markers(&path);
+                    editor.update(cx, |e, cx| e.set_git_markers(markers, cx));
+                }
+            }
+            cx.notify();
+        });
+        self.editor_subs.push(sub);
+    }
+
+    fn track_editor(&mut self, editor: Entity<EditorView>, cx: &mut Context<Self>) {
+        self.subscribe_editor(&editor, cx);
     }
 
     fn refresh_git(&mut self, cx: &mut Context<Self>) {
@@ -386,7 +658,17 @@ impl Workbench {
         if let Some(editor) = self.tabs.get(self.active_tab) {
             let view = editor.read(cx);
             let dirty = if view.is_dirty() { "● " } else { "" };
-            window.set_window_title(&format!("{dirty}{} — fastIde", view.title()));
+            let title = view.title();
+            if view.file_path().is_none() {
+                if let Some(tree) = &self.file_tree {
+                    window.set_window_title(&format!(
+                        "{dirty}{title} — {} — fastIde",
+                        tree.root_name()
+                    ));
+                    return;
+                }
+            }
+            window.set_window_title(&format!("{dirty}{title} — fastIde"));
         } else if let Some(tree) = &self.file_tree {
             window.set_window_title(&format!("{} — fastIde", tree.root_name()));
         } else {
@@ -411,6 +693,7 @@ impl Workbench {
             .position(|e| e.read(cx).file_path().is_some_and(|p| p == &path))
         {
             self.active_tab = idx;
+            self.diff_open = false;
             self.focus_active_editor(window, cx);
             self.refresh_active_editor_decorations(cx);
             self.sync_title(window, cx);
@@ -418,8 +701,10 @@ impl Workbench {
             return;
         }
         let editor = cx.new(|cx| EditorView::new(Some(path), window, cx));
-        self.tabs.push(editor);
+        self.tabs.push(editor.clone());
+        self.track_editor(editor, cx);
         self.active_tab = self.tabs.len() - 1;
+        self.diff_open = false;
         self.focus_active_editor(window, cx);
         self.refresh_active_editor_decorations(cx);
         self.sync_title(window, cx);
@@ -428,8 +713,10 @@ impl Workbench {
 
     fn open_new_untitled(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let editor = cx.new(|cx| EditorView::new(None, window, cx));
-        self.tabs.push(editor);
+        self.tabs.push(editor.clone());
+        self.track_editor(editor, cx);
         self.active_tab = self.tabs.len() - 1;
+        self.diff_open = false;
         self.focus_active_editor(window, cx);
         self.sync_title(window, cx);
         cx.notify();
@@ -454,6 +741,7 @@ impl Workbench {
     fn switch_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
         if idx < self.tabs.len() {
             self.active_tab = idx;
+            self.diff_open = false;
             self.focus_active_editor(window, cx);
             self.refresh_active_editor_decorations(cx);
             self.sync_title(window, cx);
@@ -463,6 +751,7 @@ impl Workbench {
 
     fn open_palette(&mut self, mode: PaletteMode, window: &mut Window, cx: &mut Context<Self>) {
         self.explorer_prompt = None;
+        self.active_menu = None;
         self.palette_open = true;
         self.palette_mode = mode;
         self.palette_query.clear();
@@ -491,6 +780,98 @@ impl Workbench {
             }
         }
         Some(tree.root().to_path_buf())
+    }
+
+    fn open_folder_matches(&self) -> Vec<PathBuf> {
+        let query = expand_folder_query(&self.palette_query);
+        let (parent, fragment) = if query.is_dir() {
+            (query, String::new())
+        } else {
+            let parent = query
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| PathBuf::from(std::path::MAIN_SEPARATOR.to_string()));
+            let fragment = query
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(|name| name.to_lowercase())
+                .unwrap_or_default();
+            (parent, fragment)
+        };
+
+        let Ok(read) = std::fs::read_dir(&parent) else {
+            return Vec::new();
+        };
+        let mut dirs: Vec<PathBuf> = read
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .filter(|path| {
+                if fragment.is_empty() {
+                    return true;
+                }
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.to_lowercase().starts_with(&fragment))
+            })
+            .collect();
+        dirs.sort();
+        dirs.truncate(12);
+        dirs
+    }
+
+    fn open_workspace(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.iter().any(|editor| editor.read(cx).is_dirty()) {
+            self.notice =
+                Some("Save or close unsaved files before opening another folder".to_string());
+            cx.notify();
+            return;
+        }
+
+        let root = root.canonicalize().unwrap_or(root);
+        if !root.is_dir() {
+            self.notice = Some(format!("Folder not found: {}", root.display()));
+            cx.notify();
+            return;
+        }
+
+        let tree = match FileTree::open(&root) {
+            Ok(tree) => tree,
+            Err(err) => {
+                self.notice = Some(format!("Open folder failed: {err}"));
+                cx.notify();
+                return;
+            }
+        };
+        let watcher = WorkspaceWatcher::watch(tree.root()).ok();
+        let git_repo = GitRepo::discover(&root);
+        let git_status = git_repo.as_ref().map(GitRepo::status).unwrap_or_default();
+
+        self.file_tree = Some(tree);
+        self.watcher = watcher;
+        self.git_repo = git_repo;
+        self.git_status = git_status;
+        self.git_commit_msg.clear();
+        self.git_diff = None;
+        self.diff_open = false;
+        self.git_feedback = None;
+        self.git_confirm_discard = None;
+        self.selected_tree_path = None;
+        self.explorer_scroll_row = 0;
+        self.explorer_prompt = None;
+        self.global_search_query.clear();
+        self.global_search_results.clear();
+        self.tabs.clear();
+        self.editor_subs.clear();
+
+        let editor = cx.new(|cx| EditorView::new(None, window, cx));
+        self.tabs.push(editor.clone());
+        self.track_editor(editor, cx);
+        self.active_tab = 0;
+        self.focus_active_editor(window, cx);
+        self.sync_title(window, cx);
+        cx.notify();
     }
 
     fn start_explorer_prompt(
@@ -590,6 +971,7 @@ impl Workbench {
 
     fn execute_command(&mut self, cmd_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.notice = None;
+        self.active_menu = None;
         match cmd_id {
             "workbench.action.showCommands" => {
                 self.open_palette(PaletteMode::Commands, window, cx);
@@ -706,6 +1088,18 @@ impl Workbench {
             }
             "workbench.action.files.newUntitledFile" => {
                 self.open_new_untitled(window, cx);
+            }
+            "workbench.action.files.openFolder" => {
+                self.open_palette(PaletteMode::OpenFolder, window, cx);
+                let root = self
+                    .workspace_dir()
+                    .map(|path| path.to_path_buf())
+                    .or_else(|| std::env::var("HOME").ok().map(PathBuf::from));
+                if let Some(root) = root {
+                    self.palette_query = format!("{}{}", root.display(), std::path::MAIN_SEPARATOR);
+                }
+                self.palette_selected = 0;
+                cx.notify();
             }
             "workbench.action.files.save" => {
                 if let Some(editor) = self.tabs.get(self.active_tab).cloned() {
@@ -1066,6 +1460,7 @@ impl Workbench {
                 .map(|t| t.search_files(&self.palette_query, 12).len())
                 .unwrap_or(0),
             PaletteMode::GoToLine => 0,
+            PaletteMode::OpenFolder => self.open_folder_matches().len(),
             PaletteMode::KeymapPreset => 2,
             PaletteMode::Completion => self.completion_items.len().min(12),
         }
@@ -1097,6 +1492,25 @@ impl Workbench {
                 self.close_palette(window, cx);
                 if let Some(line) = line {
                     self.with_active_editor(window, cx, |e, w, cx| e.goto_line(line, col, w, cx));
+                }
+            }
+            PaletteMode::OpenFolder => {
+                let expanded = expand_folder_query(&self.palette_query);
+                let target = if expanded.is_dir() {
+                    Some(expanded)
+                } else {
+                    self.open_folder_matches()
+                        .get(self.palette_selected)
+                        .cloned()
+                };
+                let typed = self.palette_query.trim().to_string();
+                self.close_palette(window, cx);
+                match target {
+                    Some(dir) => self.open_workspace(dir, window, cx),
+                    None => {
+                        self.notice = Some(format!("Folder not found: {typed}"));
+                        cx.notify();
+                    }
                 }
             }
             PaletteMode::KeymapPreset => {
@@ -1133,6 +1547,21 @@ impl Workbench {
         }
         if self.palette_open {
             self.handle_palette_key(event, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+
+        if self.active_menu.is_some() && event.keystroke.key == "escape" {
+            self.active_menu = None;
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+
+        if self.diff_open && event.keystroke.key == "escape" {
+            self.diff_open = false;
+            self.focus_active_editor(window, cx);
+            cx.notify();
             cx.stop_propagation();
             return;
         }
@@ -1331,6 +1760,152 @@ impl Workbench {
         self.resizing = None;
     }
 
+    fn render_menu_bar(&self, cx: &Context<Self>) -> impl IntoElement {
+        let t = &self.theme;
+        let workspace = self
+            .file_tree
+            .as_ref()
+            .map(|tree| tree.root_name().to_string())
+            .unwrap_or_else(|| "fastIde".to_string());
+
+        let mut bar = div()
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .w_full()
+            .h(px(MENU_BAR_HEIGHT))
+            .flex()
+            .items_center()
+            .bg(hsla(t.activity_bar_bg))
+            .text_size(px(12.0))
+            .text_color(hsla(t.sidebar_fg))
+            .border_b_1()
+            .border_color(hsla(t.panel_border));
+
+        for id in MenuId::ALL {
+            let active = self.active_menu == Some(id);
+            let mut button = div()
+                .id((id.label(), usize::MAX))
+                .relative()
+                .h_full()
+                .px(px(10.0))
+                .flex()
+                .items_center()
+                .cursor(CursorStyle::PointingHand)
+                .bg(if active {
+                    hsla(t.palette_selected_bg)
+                } else {
+                    hsla(t.activity_bar_bg)
+                })
+                .text_color(if active {
+                    hsla(t.tab_active_fg)
+                } else {
+                    hsla(t.sidebar_fg)
+                })
+                .hover(|s| s.bg(hsla(t.palette_selected_bg)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _e, _w, cx| {
+                        this.active_menu = if this.active_menu == Some(id) {
+                            None
+                        } else {
+                            Some(id)
+                        };
+                        cx.notify();
+                    }),
+                )
+                .child(id.label());
+
+            if active {
+                button = button.child(self.render_menu_dropdown(id, cx));
+            }
+            bar = bar.child(button);
+        }
+
+        // Workspace name, centered in the remaining title-bar space like VS Code.
+        bar.child(
+            div()
+                .flex_1()
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .overflow_hidden()
+                .text_size(px(12.0))
+                .text_color(hsla(t.muted_fg))
+                .child(workspace),
+        )
+    }
+
+    fn render_menu_dropdown(&self, id: MenuId, cx: &Context<Self>) -> impl IntoElement {
+        let t = &self.theme;
+        let mut list = div()
+            .absolute()
+            .top(px(MENU_BAR_HEIGHT))
+            .left(px(0.0))
+            .w(px(260.0))
+            .py(px(4.0))
+            .flex()
+            .flex_col()
+            .bg(hsla(t.palette_bg))
+            .border_1()
+            .border_color(hsla(t.palette_border));
+
+        for (idx, entry) in menu_entries(id).iter().enumerate() {
+            match entry {
+                MenuEntry::Separator => {
+                    list = list.child(
+                        div()
+                            .h(px(1.0))
+                            .w_full()
+                            .my(px(4.0))
+                            .bg(hsla(t.panel_border)),
+                    );
+                }
+                MenuEntry::Item {
+                    label,
+                    command,
+                    accel,
+                } => {
+                    let command = *command;
+                    list = list.child(
+                        div()
+                            .id((id.label(), idx))
+                            .h(px(26.0))
+                            .px(px(12.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(24.0))
+                            .cursor(CursorStyle::PointingHand)
+                            .text_color(hsla(t.sidebar_fg))
+                            .hover(|s| {
+                                s.bg(hsla(t.palette_selected_bg))
+                                    .text_color(hsla(t.tab_active_fg))
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _e, w, cx| {
+                                    cx.stop_propagation();
+                                    this.active_menu = None;
+                                    this.execute_command(command, w, cx);
+                                }),
+                            )
+                            .child(*label)
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(hsla(t.muted_fg))
+                                    .child(*accel),
+                            ),
+                    );
+                }
+            }
+        }
+
+        list
+    }
+
     fn render_activity_bar(&self, cx: &Context<Self>) -> impl IntoElement {
         let t = &self.theme;
         let explorer_active = self.left_open && self.left_panel == LeftPanel::Explorer;
@@ -1348,7 +1923,7 @@ impl Workbench {
             .bg(hsla(t.activity_bar_bg))
             .child(self.activity_button(
                 "ab-explorer",
-                "EX",
+                icons::FILES,
                 explorer_active,
                 cx.listener(|this, _e, _w, cx| {
                     if this.left_open && this.left_panel == LeftPanel::Explorer {
@@ -1362,7 +1937,7 @@ impl Workbench {
             ))
             .child(self.activity_button(
                 "ab-search",
-                "SR",
+                icons::SEARCH,
                 search_active,
                 cx.listener(|this, _e, w, cx| {
                     if this.left_open && this.left_panel == LeftPanel::Search {
@@ -1378,7 +1953,7 @@ impl Workbench {
             ))
             .child(self.activity_button(
                 "ab-scm",
-                "GT",
+                icons::SOURCE_CONTROL,
                 scm_active,
                 cx.listener(|this, _e, _w, cx| {
                     this.right_open = !this.right_open;
@@ -1388,12 +1963,21 @@ impl Workbench {
                     cx.notify();
                 }),
             ))
+            .child(div().flex_1())
+            .child(self.activity_button(
+                "ab-settings",
+                icons::SETTINGS_GEAR,
+                false,
+                cx.listener(|this, _e, w, cx| {
+                    this.execute_command("workbench.action.showCommands", w, cx);
+                }),
+            ))
     }
 
     fn activity_button(
         &self,
         id: &'static str,
-        label: &'static str,
+        glyph: &'static str,
         active: bool,
         on_click: impl Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
     ) -> impl IntoElement {
@@ -1401,7 +1985,7 @@ impl Workbench {
         div()
             .id(id)
             .w_full()
-            .h(px(44.0))
+            .h(px(48.0))
             .flex()
             .items_center()
             .justify_center()
@@ -1412,14 +1996,14 @@ impl Workbench {
             } else {
                 hsla(t.activity_bar_bg)
             })
-            .text_size(px(12.0))
             .text_color(if active {
                 hsla(t.activity_bar_fg)
             } else {
                 hsla(t.activity_bar_inactive_fg)
             })
+            .hover(|s| s.text_color(hsla(t.activity_bar_fg)))
             .on_mouse_down(MouseButton::Left, on_click)
-            .child(label)
+            .child(icons::icon(glyph, 24.0))
     }
 
     fn render_left_sidebar(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -1673,7 +2257,7 @@ impl Workbench {
                             this.execute_command("explorer.newFile", w, cx);
                         }),
                     )
-                    .child("+F"),
+                    .child(icons::icon(icons::NEW_FILE, 14.0)),
             )
             .child(
                 div()
@@ -1686,7 +2270,7 @@ impl Workbench {
                             this.execute_command("explorer.newFolder", w, cx);
                         }),
                     )
-                    .child("+D"),
+                    .child(icons::icon(icons::NEW_FOLDER, 14.0)),
             )
             .child(
                 div()
@@ -1713,7 +2297,7 @@ impl Workbench {
                             }
                         }),
                     )
-                    .child("Ren"),
+                    .child(icons::icon(icons::EDIT, 14.0)),
             )
             .child(
                 div()
@@ -1724,7 +2308,7 @@ impl Workbench {
                         MouseButton::Left,
                         cx.listener(|this, _e, _w, cx| this.delete_selected_tree_entry(cx)),
                     )
-                    .child("Del"),
+                    .child(icons::icon(icons::TRASH, 14.0)),
             )
             .child(
                 div()
@@ -1741,7 +2325,7 @@ impl Workbench {
                             );
                         }),
                     )
-                    .child("↻"),
+                    .child(icons::icon(icons::REFRESH, 14.0)),
             )
     }
 
@@ -1810,9 +2394,59 @@ impl Workbench {
                                     this.close_tab(idx, w, cx);
                                 }),
                             )
-                            .child("×"),
+                            .child(icons::icon(icons::CLOSE, 12.0)),
                     ),
             );
+        }
+
+        if self.diff_open {
+            if let Some(view) = &self.git_diff {
+                let title = format!(
+                    "{} ({})",
+                    view.entry.file_name(),
+                    if view.staged { "Index" } else { "Working Tree" }
+                );
+                bar = bar.child(
+                    div()
+                        .id("tab-diff")
+                        .h_full()
+                        .px(px(12.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .cursor(CursorStyle::PointingHand)
+                        .bg(hsla(t.tab_active_bg))
+                        .text_color(hsla(t.tab_active_fg))
+                        .border_t_2()
+                        .border_color(hsla(t.tab_active_top_border))
+                        .border_r_1()
+                        .text_size(px(13.0))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _e, _w, cx| {
+                                this.diff_open = true;
+                                cx.notify();
+                            }),
+                        )
+                        .child(title)
+                        .child(
+                            div()
+                                .id("tab-diff-close")
+                                .px(px(3.0))
+                                .text_size(px(12.0))
+                                .text_color(hsla(t.muted_fg))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _e, _w, cx| {
+                                        cx.stop_propagation();
+                                        this.diff_open = false;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(icons::icon(icons::CLOSE, 12.0)),
+                        ),
+                );
+            }
         }
 
         bar = bar.child(
@@ -2042,6 +2676,10 @@ impl Workbench {
             PaletteMode::Commands => ("> ", "> Type a command (Up/Down, Enter, Esc)..."),
             PaletteMode::QuickOpen => ("", "Search files by name (Ctrl+P)..."),
             PaletteMode::GoToLine => (":", ":line or :line:col (Enter to jump)..."),
+            PaletteMode::OpenFolder => (
+                "",
+                "Open folder: type or pick a path (Enter to open, Esc to cancel)",
+            ),
             PaletteMode::KeymapPreset => ("", "Select Keybinding Map (Enter to apply)..."),
             PaletteMode::Completion => ("", "LSP Completions (Enter to insert)..."),
         };
@@ -2146,6 +2784,66 @@ impl Workbench {
                         .text_color(hsla(t.muted_fg))
                         .child("Type a line number (e.g. 42 or 42:10) and press Enter."),
                 );
+            }
+            PaletteMode::OpenFolder => {
+                list = list.child(
+                    div()
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .text_size(px(11.0))
+                        .text_color(hsla(t.muted_fg))
+                        .child("Click a folder to browse into it, then press Enter to open."),
+                );
+                let typed = expand_folder_query(&self.palette_query);
+                if typed.is_dir() {
+                    list = list.child(
+                        div()
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .text_size(px(12.0))
+                            .text_color(rgb(0x89d185))
+                            .child(format!("Press Enter to open {}", self.palette_query.trim())),
+                    );
+                }
+                for (idx, dir) in self.open_folder_matches().into_iter().enumerate() {
+                    let selected = idx == self.palette_selected;
+                    let display = dir.display().to_string();
+                    let browse_target = display.clone();
+                    list = list.child(
+                        div()
+                            .id(("palette-folder", idx))
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .cursor(CursorStyle::PointingHand)
+                            .bg(if selected {
+                                hsla(t.palette_selected_bg)
+                            } else {
+                                hsla(t.palette_bg)
+                            })
+                            .text_size(px(13.0))
+                            .text_color(hsla(t.editor_fg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _e, _w, cx| {
+                                    this.palette_query =
+                                        format!("{}{}", browse_target, std::path::MAIN_SEPARATOR);
+                                    this.palette_selected = 0;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .w(px(16.0))
+                                    .text_size(px(12.0))
+                                    .text_color(hsla(t.muted_fg))
+                                    .child(icons::icon(icons::CHEVRON_RIGHT, 12.0)),
+                            )
+                            .child(display),
+                    );
+                }
             }
             PaletteMode::KeymapPreset => {
                 let presets = [
@@ -2289,11 +2987,13 @@ impl Render for Workbench {
             .bg(hsla(t.editor_bg))
             .child(self.render_tabs_bar(cx));
 
-        if self.find_open {
+        if self.find_open && !self.diff_open {
             center = center.child(self.render_find_bar(cx));
         }
 
-        if let Some(active_editor) = self.tabs.get(self.active_tab).cloned() {
+        if self.diff_open && self.git_diff.is_some() {
+            center = center.child(self.render_diff_editor(cx));
+        } else if let Some(active_editor) = self.tabs.get(self.active_tab).cloned() {
             center = center.child(
                 div()
                     .flex_1()
@@ -2408,8 +3108,34 @@ impl Render for Workbench {
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .capture_key_down(cx.listener(Self::on_key_down))
+            .child(
+                div()
+                    .h(px(MENU_BAR_HEIGHT))
+                    .w_full()
+                    .flex_shrink_0()
+                    .bg(hsla(t.activity_bar_bg)),
+            )
             .child(body)
             .child(self.render_status_bar(cx));
+
+        if self.active_menu.is_some() {
+            root = root.child(
+                div()
+                    .absolute()
+                    .top(px(0.0))
+                    .left(px(0.0))
+                    .size_full()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _e, _w, cx| {
+                            this.active_menu = None;
+                            cx.notify();
+                        }),
+                    ),
+            );
+        }
+
+        root = root.child(self.render_menu_bar(cx));
 
         if self.palette_open {
             root = root.child(self.render_command_palette(cx));
@@ -2425,6 +3151,21 @@ fn prompt_value_mut(prompt: &mut ExplorerPrompt) -> &mut String {
         | ExplorerPrompt::NewFolder { value, .. }
         | ExplorerPrompt::Rename { value, .. } => value,
     }
+}
+
+fn expand_folder_query(query: &str) -> PathBuf {
+    let trimmed = query.trim();
+    if trimmed == "~" {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home);
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(trimmed)
 }
 
 fn parse_line_col(input: &str) -> (Option<usize>, usize) {

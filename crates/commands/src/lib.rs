@@ -230,6 +230,7 @@ pub const BUILTIN_COMMANDS: &[CommandMeta] = &[
         "File",
         "New Untitled Text File",
     ),
+    CommandMeta::new("workbench.action.files.openFolder", "File", "Open Folder"),
     CommandMeta::new("workbench.action.files.save", "File", "Save"),
     CommandMeta::new("workbench.action.closeActiveEditor", "View", "Close Editor"),
     CommandMeta::new("workbench.action.splitEditor", "View", "Split Editor"),

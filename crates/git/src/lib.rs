@@ -214,8 +214,9 @@ impl GitRepo {
             let full = self.root.join(&entry.path);
             return match std::fs::read_to_string(full) {
                 Ok(content) => {
-                    let mut out = "@@ new file @@\n".to_string();
-                    for l in content.lines().take(300) {
+                    let lines: Vec<&str> = content.lines().take(300).collect();
+                    let mut out = format!("@@ -0,0 +1,{} @@\n", lines.len());
+                    for l in lines {
                         out.push('+');
                         out.push_str(l);
                         out.push('\n');
@@ -437,6 +438,136 @@ fn parse_hunk_range(spec: &str) -> (usize, usize) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffKind {
+    Context,
+    Add,
+    Delete,
+    Hunk,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffCell {
+    pub line_no: usize,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffRow {
+    pub kind: DiffKind,
+    pub header: String,
+    pub old: Option<DiffCell>,
+    pub new: Option<DiffCell>,
+}
+
+/// Converts a unified diff into rows suitable for a side-by-side viewer.
+///
+/// Deletions are buffered until the matching additions arrive so replacements
+/// share a row. Leftover deletions flush as old-only rows.
+pub fn side_by_side_diff(diff: &str) -> Vec<DiffRow> {
+    let mut rows = Vec::new();
+    let mut pending: Vec<DiffCell> = Vec::new();
+    let mut next_old = 0usize;
+    let mut next_new = 0usize;
+
+    fn flush_pending(rows: &mut Vec<DiffRow>, pending: &mut Vec<DiffCell>) {
+        for cell in pending.drain(..) {
+            rows.push(DiffRow {
+                kind: DiffKind::Delete,
+                header: String::new(),
+                old: Some(cell),
+                new: None,
+            });
+        }
+    }
+
+    for line in diff.lines() {
+        if is_diff_meta_line(line) {
+            continue;
+        }
+        if line.starts_with("@@") {
+            flush_pending(&mut rows, &mut pending);
+            if let Some((old_part, new_part)) = parse_hunk_header(line) {
+                let (old_start, _) = parse_hunk_range(old_part);
+                let (new_start, _) = parse_hunk_range(new_part);
+                next_old = old_start;
+                next_new = new_start;
+            }
+            rows.push(DiffRow {
+                kind: DiffKind::Hunk,
+                header: line.to_string(),
+                old: None,
+                new: None,
+            });
+        } else if let Some(text) = line.strip_prefix(' ') {
+            flush_pending(&mut rows, &mut pending);
+            rows.push(DiffRow {
+                kind: DiffKind::Context,
+                header: String::new(),
+                old: Some(DiffCell {
+                    line_no: next_old,
+                    text: text.to_string(),
+                }),
+                new: Some(DiffCell {
+                    line_no: next_new,
+                    text: text.to_string(),
+                }),
+            });
+            next_old += 1;
+            next_new += 1;
+        } else if let Some(text) = line.strip_prefix('-') {
+            pending.push(DiffCell {
+                line_no: next_old,
+                text: text.to_string(),
+            });
+            next_old += 1;
+        } else if let Some(text) = line.strip_prefix('+') {
+            let new_cell = DiffCell {
+                line_no: next_new,
+                text: text.to_string(),
+            };
+            next_new += 1;
+            if pending.is_empty() {
+                rows.push(DiffRow {
+                    kind: DiffKind::Add,
+                    header: String::new(),
+                    old: None,
+                    new: Some(new_cell),
+                });
+            } else {
+                let old_cell = pending.remove(0);
+                rows.push(DiffRow {
+                    kind: DiffKind::Add,
+                    header: String::new(),
+                    old: Some(old_cell),
+                    new: Some(new_cell),
+                });
+            }
+        }
+    }
+    flush_pending(&mut rows, &mut pending);
+    rows
+}
+
+fn is_diff_meta_line(line: &str) -> bool {
+    line.starts_with("diff --git")
+        || line.starts_with("index ")
+        || line.starts_with("--- ")
+        || line.starts_with("+++ ")
+        || line.starts_with("\\ No newline at end of file")
+        || line.starts_with("similarity index")
+        || line.starts_with("rename ")
+}
+
+fn parse_hunk_header(line: &str) -> Option<(&str, &str)> {
+    let rest = line.strip_prefix("@@ ")?;
+    let (header, _) = rest.split_once(" @@")?;
+    let mut parts = header.split_whitespace();
+    let old_part = parts.next()?.strip_prefix('-')?;
+    let new_part = parts.next()?.strip_prefix('+')?;
+    Some((old_part, new_part))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -499,6 +630,119 @@ mod tests {
         // Discard restores the committed content.
         repo.discard(&entry).unwrap();
         assert_eq!(fs::read_to_string(&file).unwrap(), "line1\nline2\nline3\n");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn side_by_side_keeps_context_lines() {
+        let diff = "@@ -1,2 +1,2 @@\n line one\n line two\n";
+        let rows = side_by_side_diff(diff);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].kind, DiffKind::Hunk);
+        assert_eq!(rows[1].kind, DiffKind::Context);
+        assert_eq!(
+            rows[1].old,
+            Some(DiffCell {
+                line_no: 1,
+                text: "line one".to_string()
+            })
+        );
+        assert_eq!(
+            rows[1].new,
+            Some(DiffCell {
+                line_no: 1,
+                text: "line one".to_string()
+            })
+        );
+        assert_eq!(rows[2].old.as_ref().unwrap().line_no, 2);
+        assert_eq!(rows[2].new.as_ref().unwrap().line_no, 2);
+    }
+
+    #[test]
+    fn side_by_side_marks_additions() {
+        let diff = "@@ -1,0 +2,2 @@\n+added a\n+added b\n";
+        let rows = side_by_side_diff(diff);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1].kind, DiffKind::Add);
+        assert!(rows[1].old.is_none());
+        assert_eq!(rows[1].new.as_ref().unwrap().line_no, 2);
+        assert_eq!(rows[1].new.as_ref().unwrap().text, "added a");
+        assert_eq!(rows[2].new.as_ref().unwrap().line_no, 3);
+    }
+
+    #[test]
+    fn side_by_side_marks_deletions() {
+        let diff = "@@ -2,2 +1,0 @@\n-removed a\n-removed b\n";
+        let rows = side_by_side_diff(diff);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1].kind, DiffKind::Delete);
+        assert!(rows[1].new.is_none());
+        assert_eq!(rows[1].old.as_ref().unwrap().line_no, 2);
+        assert_eq!(rows[2].old.as_ref().unwrap().line_no, 3);
+    }
+
+    #[test]
+    fn side_by_side_pairs_replacements() {
+        let diff = "@@ -1,1 +1,1 @@\n-old\n+new\n";
+        let rows = side_by_side_diff(diff);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].kind, DiffKind::Add);
+        assert_eq!(
+            rows[1].old,
+            Some(DiffCell {
+                line_no: 1,
+                text: "old".to_string()
+            })
+        );
+        assert_eq!(
+            rows[1].new,
+            Some(DiffCell {
+                line_no: 1,
+                text: "new".to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn side_by_side_handles_multiple_hunks() {
+        let diff = "@@ -1,1 +1,1 @@\n-a\n+b\n@@ -10,1 +10,1 @@\n-c\n+d\n";
+        let rows = side_by_side_diff(diff);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].kind, DiffKind::Hunk);
+        assert_eq!(rows[2].kind, DiffKind::Hunk);
+        assert_eq!(rows[3].old.as_ref().unwrap().line_no, 10);
+        assert_eq!(rows[3].new.as_ref().unwrap().line_no, 10);
+    }
+
+    #[test]
+    fn side_by_side_handles_untracked_file_header() {
+        let diff = "@@ -0,0 +1,3 @@\n+one\n+two\n+three\n";
+        let rows = side_by_side_diff(diff);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].kind, DiffKind::Hunk);
+        for (idx, row) in rows[1..].iter().enumerate() {
+            assert_eq!(row.kind, DiffKind::Add);
+            assert!(row.old.is_none());
+            assert_eq!(row.new.as_ref().unwrap().line_no, idx + 1);
+        }
+    }
+
+    #[test]
+    fn untracked_diff_uses_valid_hunk_header() {
+        let dir = temp_repo();
+        let file = dir.join("fresh.txt");
+        fs::write(&file, "alpha\nbeta\n").unwrap();
+
+        let repo = GitRepo::discover(&dir).unwrap();
+        let entry = repo.status().unstaged[0].clone();
+        let diff = repo.diff_file(&entry, false);
+        assert!(diff.starts_with("@@ -0,0 +1,2 @@\n"), "got: {diff}");
+
+        let rows = side_by_side_diff(&diff);
+        assert_eq!(rows[0].kind, DiffKind::Hunk);
+        assert_eq!(rows[1].new.as_ref().unwrap().line_no, 1);
+        assert_eq!(rows[2].new.as_ref().unwrap().line_no, 2);
 
         fs::remove_dir_all(&dir).unwrap();
     }

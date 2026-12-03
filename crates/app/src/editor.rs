@@ -96,6 +96,13 @@ pub fn bind_keys(cx: &mut gpui::App) {
     cx.bind_keys(editor_keybindings());
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorEvent {
+    Saved,
+}
+
+impl gpui::EventEmitter<EditorEvent> for EditorView {}
+
 pub struct EditorView {
     pub(crate) buffer: Buffer,
     pub(crate) selections: SelectionSet,
@@ -687,6 +694,7 @@ impl EditorView {
             Ok(()) => {
                 self.status_message = Some("Saved".to_string());
                 self.sync_window_title(window);
+                cx.emit(EditorEvent::Saved);
             }
             Err(err) => {
                 self.status_message = Some(format!("Save failed: {err}"));

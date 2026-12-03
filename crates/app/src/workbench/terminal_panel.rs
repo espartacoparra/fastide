@@ -8,6 +8,7 @@ use terminal::{TermSpan, TerminalSession};
 
 use super::{InputFocus, Workbench, ACTIVITY_BAR_WIDTH};
 use crate::editor::EditorView;
+use crate::icons;
 use crate::theme::hsla;
 
 pub(super) const TERM_FONT_PX: f32 = 13.0;
@@ -347,10 +348,9 @@ impl Workbench {
                 .flex()
                 .items_center()
                 .cursor(CursorStyle::PointingHand)
-                .text_size(px(13.0))
                 .text_color(hsla(t.sidebar_fg))
                 .hover(|s| s.bg(hsla(t.current_line_bg)))
-                .child(label)
+                .child(icons::icon(label, 14.0))
         };
 
         let mut body = div()
@@ -419,12 +419,16 @@ impl Workbench {
                             .gap(px(12.0))
                             .child(
                                 div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
                                     .text_size(px(11.0))
                                     .text_color(if focused {
                                         hsla(t.tab_active_fg)
                                     } else {
                                         hsla(t.sidebar_header_fg)
                                     })
+                                    .child(icons::icon(icons::TERMINAL, 12.0))
                                     .child("TERMINAL"),
                             )
                             .child(tabs),
@@ -434,11 +438,11 @@ impl Workbench {
                             .flex()
                             .items_center()
                             .gap(px(2.0))
-                            .child(header_button("terminal-new", "+").on_mouse_down(
+                            .child(header_button("terminal-new", icons::ADD).on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _e, w, cx| this.spawn_terminal_tab(w, cx)),
                             ))
-                            .child(header_button("terminal-hide", "×").on_mouse_down(
+                            .child(header_button("terminal-hide", icons::CLOSE).on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _e, w, cx| this.hide_terminal(w, cx)),
                             )),
