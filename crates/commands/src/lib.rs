@@ -169,8 +169,15 @@ impl CommandRegistry {
 
 /// Built-in VSCode-compatible command IDs supported by fastIde.
 pub const BUILTIN_COMMANDS: &[CommandMeta] = &[
-    // Workbench / View
+    // Workbench / Navigation
     CommandMeta::new("workbench.action.showCommands", "View", "Show All Commands"),
+    CommandMeta::new("workbench.action.quickOpen", "Go", "Go to File..."),
+    CommandMeta::new("workbench.action.gotoLine", "Go", "Go to Line/Column..."),
+    CommandMeta::new(
+        "workbench.action.gotoSymbol",
+        "Go",
+        "Go to Symbol in Editor...",
+    ),
     CommandMeta::new(
         "workbench.action.toggleSidebarVisibility",
         "View",
@@ -189,6 +196,14 @@ pub const BUILTIN_COMMANDS: &[CommandMeta] = &[
     CommandMeta::new("workbench.view.explorer", "View", "Show Explorer"),
     CommandMeta::new("workbench.view.search", "View", "Show Search"),
     CommandMeta::new("workbench.view.scm", "View", "Show Source Control"),
+    // Explorer
+    CommandMeta::new("explorer.newFile", "File", "New File in Explorer"),
+    CommandMeta::new("explorer.newFolder", "File", "New Folder in Explorer"),
+    CommandMeta::new(
+        "workbench.files.action.refreshFilesExplorer",
+        "File",
+        "Refresh Explorer",
+    ),
     // Files & Tabs
     CommandMeta::new(
         "workbench.action.files.newUntitledFile",
@@ -197,20 +212,71 @@ pub const BUILTIN_COMMANDS: &[CommandMeta] = &[
     ),
     CommandMeta::new("workbench.action.files.save", "File", "Save"),
     CommandMeta::new("workbench.action.closeActiveEditor", "View", "Close Editor"),
+    CommandMeta::new("workbench.action.splitEditor", "View", "Split Editor"),
     CommandMeta::new("workbench.action.nextEditor", "View", "Open Next Editor"),
     CommandMeta::new(
         "workbench.action.previousEditor",
         "View",
         "Open Previous Editor",
     ),
-    // Editor actions
+    // Editor — basic & clipboard
     CommandMeta::new("undo", "Edit", "Undo"),
     CommandMeta::new("redo", "Edit", "Redo"),
     CommandMeta::new("editor.action.clipboardCopyAction", "Edit", "Copy"),
     CommandMeta::new("editor.action.clipboardCutAction", "Edit", "Cut"),
     CommandMeta::new("editor.action.clipboardPasteAction", "Edit", "Paste"),
     CommandMeta::new("editor.action.selectAll", "Selection", "Select All"),
+    // Editor — lines & multi-cursor
     CommandMeta::new("editor.action.deleteLines", "Edit", "Delete Line"),
+    CommandMeta::new("editor.action.moveLinesUpAction", "Edit", "Move Line Up"),
+    CommandMeta::new(
+        "editor.action.moveLinesDownAction",
+        "Edit",
+        "Move Line Down",
+    ),
+    CommandMeta::new("editor.action.copyLinesUpAction", "Edit", "Copy Line Up"),
+    CommandMeta::new(
+        "editor.action.copyLinesDownAction",
+        "Edit",
+        "Copy Line Down",
+    ),
+    CommandMeta::new("editor.action.commentLine", "Edit", "Toggle Line Comment"),
+    CommandMeta::new("editor.action.insertLineAfter", "Edit", "Insert Line Below"),
+    CommandMeta::new(
+        "editor.action.insertLineBefore",
+        "Edit",
+        "Insert Line Above",
+    ),
+    CommandMeta::new("editor.action.indentLines", "Edit", "Indent Line"),
+    CommandMeta::new("editor.action.outdentLines", "Edit", "Outdent Line"),
+    CommandMeta::new("expandLineSelection", "Selection", "Expand Line Selection"),
+    CommandMeta::new(
+        "editor.action.addSelectionToNextFindMatch",
+        "Selection",
+        "Add Selection To Next Find Match",
+    ),
+    CommandMeta::new(
+        "editor.action.insertCursorAbove",
+        "Selection",
+        "Add Cursor Above",
+    ),
+    CommandMeta::new(
+        "editor.action.insertCursorBelow",
+        "Selection",
+        "Add Cursor Below",
+    ),
+    CommandMeta::new(
+        "removeSecondaryCursors",
+        "Selection",
+        "Remove Secondary Cursors",
+    ),
+    // Search & LSP
+    CommandMeta::new("actions.find", "Edit", "Find"),
+    CommandMeta::new("editor.action.startFindReplaceAction", "Edit", "Replace"),
+    CommandMeta::new("editor.action.revealDefinition", "Go", "Go to Definition"),
+    CommandMeta::new("editor.action.rename", "Edit", "Rename Symbol"),
+    CommandMeta::new("editor.action.quickFix", "Edit", "Quick Fix..."),
+    CommandMeta::new("editor.action.triggerSuggest", "Edit", "Trigger Suggest"),
     // Preferences
     CommandMeta::new(
         "workbench.action.selectKeymap",

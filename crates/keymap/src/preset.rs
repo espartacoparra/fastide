@@ -40,9 +40,12 @@ pub(crate) fn preset_bindings(preset: Preset) -> Vec<RawBinding> {
 
     // Static tuples expanded cleanly so we don't duplicate the table.
     let templates: &[(&str, &str, Option<&str>)] = &[
-        // Workbench / Panels
+        // Workbench / Navigation & Panels
         ("{m}+shift+p", "workbench.action.showCommands", None),
         ("f1", "workbench.action.showCommands", None),
+        ("{m}+p", "workbench.action.quickOpen", None),
+        ("{m}+g", "workbench.action.gotoLine", None),
+        ("{m}+shift+o", "workbench.action.gotoSymbol", None),
         ("{m}+b", "workbench.action.toggleSidebarVisibility", None),
         ("{m}+alt+b", "workbench.action.toggleAuxiliaryBar", None),
         ("ctrl+`", "workbench.action.terminal.toggleTerminal", None),
@@ -53,9 +56,10 @@ pub(crate) fn preset_bindings(preset: Preset) -> Vec<RawBinding> {
         ("{m}+n", "workbench.action.files.newUntitledFile", None),
         ("{m}+s", "workbench.action.files.save", None),
         ("{m}+w", "workbench.action.closeActiveEditor", None),
+        ("{m}+\\", "workbench.action.splitEditor", None),
         ("ctrl+tab", "workbench.action.nextEditor", None),
         ("ctrl+shift+tab", "workbench.action.previousEditor", None),
-        // Editor
+        // Editor — basic & clipboard
         ("{m}+z", "undo", Some("editorTextFocus")),
         ("{m}+shift+z", "redo", Some("editorTextFocus")),
         ("{m}+y", "redo", Some("editorTextFocus")),
@@ -75,9 +79,95 @@ pub(crate) fn preset_bindings(preset: Preset) -> Vec<RawBinding> {
             Some("editorTextFocus"),
         ),
         ("{m}+a", "editor.action.selectAll", Some("editorTextFocus")),
+        // Editor — lines & multi-cursor
         (
             "{m}+shift+k",
             "editor.action.deleteLines",
+            Some("editorTextFocus"),
+        ),
+        (
+            "alt+up",
+            "editor.action.moveLinesUpAction",
+            Some("editorTextFocus"),
+        ),
+        (
+            "alt+down",
+            "editor.action.moveLinesDownAction",
+            Some("editorTextFocus"),
+        ),
+        (
+            "shift+alt+up",
+            "editor.action.copyLinesUpAction",
+            Some("editorTextFocus"),
+        ),
+        (
+            "shift+alt+down",
+            "editor.action.copyLinesDownAction",
+            Some("editorTextFocus"),
+        ),
+        (
+            "{m}+/",
+            "editor.action.commentLine",
+            Some("editorTextFocus"),
+        ),
+        (
+            "{m}+enter",
+            "editor.action.insertLineAfter",
+            Some("editorTextFocus"),
+        ),
+        (
+            "{m}+shift+enter",
+            "editor.action.insertLineBefore",
+            Some("editorTextFocus"),
+        ),
+        (
+            "{m}+]",
+            "editor.action.indentLines",
+            Some("editorTextFocus"),
+        ),
+        (
+            "{m}+[",
+            "editor.action.outdentLines",
+            Some("editorTextFocus"),
+        ),
+        ("{m}+l", "expandLineSelection", Some("editorTextFocus")),
+        (
+            "{m}+d",
+            "editor.action.addSelectionToNextFindMatch",
+            Some("editorTextFocus"),
+        ),
+        (
+            "{m}+alt+up",
+            "editor.action.insertCursorAbove",
+            Some("editorTextFocus"),
+        ),
+        (
+            "{m}+alt+down",
+            "editor.action.insertCursorBelow",
+            Some("editorTextFocus"),
+        ),
+        (
+            "escape",
+            "removeSecondaryCursors",
+            Some("editorTextFocus && editorHasMultipleSelections"),
+        ),
+        // Search & LSP
+        ("{m}+f", "actions.find", Some("editorTextFocus")),
+        (
+            "{m}+h",
+            "editor.action.startFindReplaceAction",
+            Some("editorTextFocus"),
+        ),
+        (
+            "f12",
+            "editor.action.revealDefinition",
+            Some("editorTextFocus"),
+        ),
+        ("f2", "editor.action.rename", Some("editorTextFocus")),
+        ("{m}+.", "editor.action.quickFix", Some("editorTextFocus")),
+        (
+            "ctrl+space",
+            "editor.action.triggerSuggest",
             Some("editorTextFocus"),
         ),
         // Chords (VSCode classic)

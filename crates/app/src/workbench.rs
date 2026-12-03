@@ -1,13 +1,15 @@
 use std::path::PathBuf;
+use std::time::Duration;
 
 use commands::{CommandRegistry, ContextMap};
 use gpui::{
-    div, px, AppContext, Context, CursorStyle, Entity, FocusHandle, Focusable, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Render, Styled, Window,
+    div, px, rgb, AppContext, Context, CursorStyle, Entity, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Render, ScrollDelta, ScrollEvent, Styled, Window,
 };
 use keymap::{KeyChord, Keymap, KeymapResolver, Preset, ResolveOutcome};
 use theme::Theme;
+use workspace::{FileTree, WorkspaceWatcher};
 
 use crate::editor::EditorView;
 use crate::theme::hsla;
@@ -19,6 +21,7 @@ const MIN_SIDEBAR_WIDTH: f32 = 150.0;
 const MAX_SIDEBAR_WIDTH: f32 = 520.0;
 const MIN_TERMINAL_HEIGHT: f32 = 90.0;
 const MAX_TERMINAL_HEIGHT: f32 = 520.0;
+const EXPLORER_VISIBLE_ROWS: usize = 45;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LeftPanel {
@@ -43,14 +46,16 @@ struct ResizeDrag {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PaletteMode {
     Commands,
+    QuickOpen,
+    GoToLine,
     KeymapPreset,
 }
 
 #[derive(Debug, Clone)]
-struct FolderEntry {
-    name: String,
-    path: PathBuf,
-    is_dir: bool,
+enum ExplorerPrompt {
+    NewFile { parent: PathBuf, value: String },
+    NewFolder { parent: PathBuf, value: String },
+    Rename { target: PathBuf, value: String },
 }
 
 pub struct Workbench {
@@ -61,8 +66,11 @@ pub struct Workbench {
     focus_handle: FocusHandle,
     tabs: Vec<Entity<EditorView>>,
     active_tab: usize,
-    workspace_root: Option<PathBuf>,
-    root_entries: Vec<FolderEntry>,
+    file_tree: Option<FileTree>,
+    watcher: Option<WorkspaceWatcher>,
+    selected_tree_path: Option<PathBuf>,
+    explorer_scroll_row: usize,
+    explorer_prompt: Option<ExplorerPrompt>,
     left_open: bool,
     left_panel: LeftPanel,
     left_width: f32,
@@ -112,13 +120,29 @@ impl Workbench {
             }
         }
 
-        let root_entries = workspace_root
-            .as_deref()
-            .map(read_shallow_entries)
-            .unwrap_or_default();
+        // Default to current working directory when launched with no folder arg.
+        if workspace_root.is_none() {
+            if let Ok(cwd) = std::env::current_dir() {
+                workspace_root = Some(cwd);
+            }
+        }
+
+        let (file_tree, watcher) = match workspace_root {
+            Some(root) => match FileTree::open(&root) {
+                Ok(tree) => {
+                    let watcher = WorkspaceWatcher::watch(tree.root()).ok();
+                    (Some(tree), watcher)
+                }
+                Err(err) => {
+                    notice = Some(format!("Explorer error: {err}"));
+                    (None, None)
+                }
+            },
+            None => (None, None),
+        };
 
         let mut tabs = Vec::new();
-        if initial_files.is_empty() && workspace_root.is_none() {
+        if initial_files.is_empty() && file_tree.is_none() {
             tabs.push(cx.new(|cx| EditorView::new(None, window, cx)));
         } else {
             for file in initial_files {
@@ -134,6 +158,32 @@ impl Workbench {
             window.focus(&focus_handle, cx);
         }
 
+        // Background watcher poll: refreshes Explorer only when fs events arrive.
+        if watcher.is_some() {
+            cx.spawn(async move |this, cx| loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(300))
+                    .await;
+                let keep_going = this.update(cx, |wb, cx| {
+                    let dirty = wb
+                        .watcher
+                        .as_ref()
+                        .is_some_and(WorkspaceWatcher::take_dirty);
+                    if dirty {
+                        if let Some(tree) = &mut wb.file_tree {
+                            tree.refresh();
+                            wb.clamp_explorer_scroll();
+                            cx.notify();
+                        }
+                    }
+                });
+                if keep_going.is_err() {
+                    break;
+                }
+            })
+            .detach();
+        }
+
         let wb = Self {
             theme,
             commands,
@@ -142,8 +192,11 @@ impl Workbench {
             focus_handle,
             tabs,
             active_tab: 0,
-            workspace_root,
-            root_entries,
+            file_tree,
+            watcher,
+            selected_tree_path: None,
+            explorer_scroll_row: 0,
+            explorer_prompt: None,
             left_open: true,
             left_panel: LeftPanel::Explorer,
             left_width: 240.0,
@@ -162,17 +215,23 @@ impl Workbench {
         wb
     }
 
+    fn clamp_explorer_scroll(&mut self) {
+        let total = self
+            .file_tree
+            .as_ref()
+            .map(|t| t.visible_rows().len())
+            .unwrap_or(0);
+        let max_scroll = total.saturating_sub(1);
+        self.explorer_scroll_row = self.explorer_scroll_row.min(max_scroll);
+    }
+
     fn sync_title(&self, window: &mut Window, cx: &Context<Self>) {
         if let Some(editor) = self.tabs.get(self.active_tab) {
             let view = editor.read(cx);
             let dirty = if view.is_dirty() { "● " } else { "" };
             window.set_window_title(&format!("{dirty}{} — fastIde", view.title()));
-        } else if let Some(root) = &self.workspace_root {
-            let name = root
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("Workspace");
-            window.set_window_title(&format!("{name} — fastIde"));
+        } else if let Some(tree) = &self.file_tree {
+            window.set_window_title(&format!("{} — fastIde", tree.root_name()));
         } else {
             window.set_window_title("fastIde");
         }
@@ -241,6 +300,7 @@ impl Workbench {
     }
 
     fn open_palette(&mut self, mode: PaletteMode, window: &mut Window, cx: &mut Context<Self>) {
+        self.explorer_prompt = None;
         self.palette_open = true;
         self.palette_mode = mode;
         self.palette_query.clear();
@@ -258,18 +318,107 @@ impl Workbench {
         cx.notify();
     }
 
+    fn explorer_target_dir(&self) -> Option<PathBuf> {
+        let tree = self.file_tree.as_ref()?;
+        if let Some(sel) = &self.selected_tree_path {
+            if sel.is_dir() {
+                return Some(sel.clone());
+            }
+            if let Some(parent) = sel.parent() {
+                return Some(parent.to_path_buf());
+            }
+        }
+        Some(tree.root().to_path_buf())
+    }
+
+    fn start_explorer_prompt(
+        &mut self,
+        prompt: ExplorerPrompt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.left_open = true;
+        self.left_panel = LeftPanel::Explorer;
+        self.palette_open = false;
+        self.explorer_prompt = Some(prompt);
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn confirm_explorer_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(prompt) = self.explorer_prompt.take() else {
+            return;
+        };
+        let Some(tree) = &mut self.file_tree else {
+            return;
+        };
+        match prompt {
+            ExplorerPrompt::NewFile { parent, value } => match tree.create_file(&parent, &value) {
+                Ok(path) => {
+                    self.selected_tree_path = Some(path.clone());
+                    self.open_or_focus_file(path, window, cx);
+                }
+                Err(err) => self.notice = Some(format!("New file failed: {err}")),
+            },
+            ExplorerPrompt::NewFolder { parent, value } => match tree.create_dir(&parent, &value) {
+                Ok(path) => {
+                    tree.expand_dir(&path);
+                    self.selected_tree_path = Some(path);
+                }
+                Err(err) => self.notice = Some(format!("New folder failed: {err}")),
+            },
+            ExplorerPrompt::Rename { target, value } => match tree.rename(&target, &value) {
+                Ok(new_path) => {
+                    self.selected_tree_path = Some(new_path);
+                }
+                Err(err) => self.notice = Some(format!("Rename failed: {err}")),
+            },
+        }
+        self.clamp_explorer_scroll();
+        self.focus_active_editor(window, cx);
+        cx.notify();
+    }
+
+    fn delete_selected_tree_entry(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.selected_tree_path.clone() else {
+            self.notice = Some("Select a file or folder in Explorer first".to_string());
+            cx.notify();
+            return;
+        };
+        let Some(tree) = &mut self.file_tree else {
+            return;
+        };
+        match tree.delete(&target) {
+            Ok(()) => {
+                self.selected_tree_path = None;
+                self.clamp_explorer_scroll();
+                self.notice = Some(format!(
+                    "Deleted {}",
+                    target
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("item")
+                ));
+            }
+            Err(err) => {
+                self.notice = Some(format!("Delete failed: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
     fn build_context(&self, window: &Window, cx: &Context<Self>) -> ContextMap {
         let mut ctx = ContextMap::new();
-        let editor_focused = self
-            .tabs
-            .get(self.active_tab)
-            .is_some_and(|e| e.read(cx).focus_handle(cx).is_focused(window));
-        let has_selection = self
-            .tabs
-            .get(self.active_tab)
-            .is_some_and(|e| e.read(cx).has_selection());
-        ctx.set_bool("editorTextFocus", editor_focused && !self.palette_open);
+        let active = self.tabs.get(self.active_tab);
+        let editor_focused = active.is_some_and(|e| e.read(cx).focus_handle(cx).is_focused(window));
+        let has_selection = active.is_some_and(|e| e.read(cx).has_selection());
+        let has_multi = active.is_some_and(|e| e.read(cx).has_multiple_selections());
+        ctx.set_bool(
+            "editorTextFocus",
+            editor_focused && !self.palette_open && self.explorer_prompt.is_none(),
+        );
         ctx.set_bool("editorHasSelection", has_selection);
+        ctx.set_bool("editorHasMultipleSelections", has_multi);
         ctx.set_bool("inQuickOpen", self.palette_open);
         ctx.set_bool("sideBarFocus", self.left_open && !editor_focused);
         ctx.set_bool("scmFocus", self.right_open && !editor_focused);
@@ -288,6 +437,12 @@ impl Workbench {
         match cmd_id {
             "workbench.action.showCommands" => {
                 self.open_palette(PaletteMode::Commands, window, cx);
+            }
+            "workbench.action.quickOpen" => {
+                self.open_palette(PaletteMode::QuickOpen, window, cx);
+            }
+            "workbench.action.gotoLine" => {
+                self.open_palette(PaletteMode::GoToLine, window, cx);
             }
             "workbench.action.selectKeymap" => {
                 self.open_palette(PaletteMode::KeymapPreset, window, cx);
@@ -330,6 +485,37 @@ impl Workbench {
                 self.right_open = true;
                 cx.notify();
             }
+            "explorer.newFile" => {
+                if let Some(parent) = self.explorer_target_dir() {
+                    self.start_explorer_prompt(
+                        ExplorerPrompt::NewFile {
+                            parent,
+                            value: String::new(),
+                        },
+                        window,
+                        cx,
+                    );
+                }
+            }
+            "explorer.newFolder" => {
+                if let Some(parent) = self.explorer_target_dir() {
+                    self.start_explorer_prompt(
+                        ExplorerPrompt::NewFolder {
+                            parent,
+                            value: String::new(),
+                        },
+                        window,
+                        cx,
+                    );
+                }
+            }
+            "workbench.files.action.refreshFilesExplorer" => {
+                if let Some(tree) = &mut self.file_tree {
+                    tree.refresh();
+                    self.clamp_explorer_scroll();
+                    cx.notify();
+                }
+            }
             "workbench.action.files.newUntitledFile" => {
                 self.open_new_untitled(window, cx);
             }
@@ -360,55 +546,100 @@ impl Workbench {
                     self.switch_tab(prev, window, cx);
                 }
             }
-            "undo" => {
-                if let Some(editor) = self.tabs.get(self.active_tab).cloned() {
-                    editor.update(cx, |e, cx| e.undo_edit(window, cx));
-                    self.sync_title(window, cx);
-                    cx.notify();
-                }
-            }
-            "redo" => {
-                if let Some(editor) = self.tabs.get(self.active_tab).cloned() {
-                    editor.update(cx, |e, cx| e.redo_edit(window, cx));
-                    self.sync_title(window, cx);
-                    cx.notify();
-                }
-            }
+            // Editor actions
+            "undo" => self.with_active_editor(window, cx, |e, w, cx| e.undo_edit(w, cx)),
+            "redo" => self.with_active_editor(window, cx, |e, w, cx| e.redo_edit(w, cx)),
             "editor.action.clipboardCopyAction" => {
-                if let Some(editor) = self.tabs.get(self.active_tab).cloned() {
-                    editor.update(cx, |e, cx| e.copy_selection(window, cx));
-                }
+                self.with_active_editor(window, cx, |e, w, cx| e.copy_selection(w, cx))
             }
             "editor.action.clipboardCutAction" => {
-                if let Some(editor) = self.tabs.get(self.active_tab).cloned() {
-                    editor.update(cx, |e, cx| e.cut_selection(window, cx));
-                    self.sync_title(window, cx);
-                    cx.notify();
-                }
+                self.with_active_editor(window, cx, |e, w, cx| e.cut_selection(w, cx))
             }
             "editor.action.clipboardPasteAction" => {
-                if let Some(editor) = self.tabs.get(self.active_tab).cloned() {
-                    editor.update(cx, |e, cx| e.paste_clipboard(window, cx));
-                    self.sync_title(window, cx);
-                    cx.notify();
-                }
+                self.with_active_editor(window, cx, |e, w, cx| e.paste_clipboard(w, cx))
             }
             "editor.action.selectAll" => {
-                if let Some(editor) = self.tabs.get(self.active_tab).cloned() {
-                    editor.update(cx, |e, cx| e.select_all_text(window, cx));
-                }
+                self.with_active_editor(window, cx, |e, w, cx| e.select_all_text(w, cx))
             }
             "editor.action.deleteLines" => {
-                if let Some(editor) = self.tabs.get(self.active_tab).cloned() {
-                    editor.update(cx, |e, cx| e.delete_current_line(window, cx));
-                    self.sync_title(window, cx);
-                    cx.notify();
-                }
+                self.with_active_editor(window, cx, |e, w, cx| e.delete_current_line(w, cx))
+            }
+            "editor.action.moveLinesUpAction" => {
+                self.with_active_editor(window, cx, |e, w, cx| e.move_lines(true, w, cx))
+            }
+            "editor.action.moveLinesDownAction" => {
+                self.with_active_editor(window, cx, |e, w, cx| e.move_lines(false, w, cx))
+            }
+            "editor.action.copyLinesUpAction" => {
+                self.with_active_editor(window, cx, |e, w, cx| e.copy_lines(true, w, cx))
+            }
+            "editor.action.copyLinesDownAction" => {
+                self.with_active_editor(window, cx, |e, w, cx| e.copy_lines(false, w, cx))
+            }
+            "editor.action.commentLine" => {
+                self.with_active_editor(window, cx, |e, w, cx| e.toggle_comment(w, cx))
+            }
+            "editor.action.insertLineAfter" => {
+                self.with_active_editor(window, cx, |e, w, cx| e.insert_line_below(w, cx))
+            }
+            "editor.action.insertLineBefore" => {
+                self.with_active_editor(window, cx, |e, w, cx| e.insert_line_above(w, cx))
+            }
+            "editor.action.indentLines" => {
+                self.with_active_editor(window, cx, |e, w, cx| e.indent_lines(false, w, cx))
+            }
+            "editor.action.outdentLines" => {
+                self.with_active_editor(window, cx, |e, w, cx| e.indent_lines(true, w, cx))
+            }
+            "expandLineSelection" => {
+                self.with_active_editor(window, cx, |e, w, cx| e.expand_line_selection(w, cx))
+            }
+            "editor.action.addSelectionToNextFindMatch" => {
+                self.with_active_editor(window, cx, |e, w, cx| e.add_next_match(w, cx))
+            }
+            "editor.action.insertCursorAbove" => {
+                self.with_active_editor(window, cx, |e, w, cx| e.add_cursor_above(w, cx))
+            }
+            "editor.action.insertCursorBelow" => {
+                self.with_active_editor(window, cx, |e, w, cx| e.add_cursor_below(w, cx))
+            }
+            "removeSecondaryCursors" => {
+                self.with_active_editor(window, cx, |e, w, cx| e.collapse_cursors(w, cx))
+            }
+            // Upcoming phases (bound now so VSCode muscle memory gives clear feedback)
+            "actions.find" | "editor.action.startFindReplaceAction" => {
+                self.notice = Some("In-file Find/Replace arrives in Phase 8".to_string());
+                cx.notify();
+            }
+            "workbench.action.splitEditor" => {
+                self.notice = Some("Editor splits arrive with Phase 7/8 polish".to_string());
+                cx.notify();
+            }
+            "workbench.action.gotoSymbol"
+            | "editor.action.revealDefinition"
+            | "editor.action.rename"
+            | "editor.action.quickFix"
+            | "editor.action.triggerSuggest" => {
+                self.notice = Some("LSP language intelligence arrives in Phase 7".to_string());
+                cx.notify();
             }
             other => {
                 self.notice = Some(format!("Unknown command: {other}"));
                 cx.notify();
             }
+        }
+    }
+
+    fn with_active_editor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut EditorView, &mut Window, &mut Context<EditorView>),
+    ) {
+        if let Some(editor) = self.tabs.get(self.active_tab).cloned() {
+            editor.update(cx, |e, cx| f(e, window, cx));
+            self.sync_title(window, cx);
+            cx.notify();
         }
     }
 
@@ -421,6 +652,45 @@ impl Workbench {
         self.resolver.clear();
         self.notice = Some(format!("Keymap switched to '{}'", preset.name()));
         cx.notify();
+    }
+
+    fn handle_explorer_prompt_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event.keystroke.key.as_str() {
+            "escape" => {
+                self.explorer_prompt = None;
+                self.focus_active_editor(window, cx);
+                cx.notify();
+            }
+            "enter" => {
+                self.confirm_explorer_prompt(window, cx);
+            }
+            "backspace" => {
+                if let Some(p) = &mut self.explorer_prompt {
+                    prompt_value_mut(p).pop();
+                    cx.notify();
+                }
+            }
+            _ => {
+                if !event.keystroke.modifiers.control
+                    && !event.keystroke.modifiers.alt
+                    && !event.keystroke.modifiers.platform
+                {
+                    if let Some(ch) = &event.keystroke.key_char {
+                        if !ch.chars().all(char::is_control) {
+                            if let Some(p) = &mut self.explorer_prompt {
+                                prompt_value_mut(p).push_str(ch);
+                                cx.notify();
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn handle_palette_key(
@@ -472,7 +742,13 @@ impl Workbench {
 
     fn palette_item_count(&self) -> usize {
         match self.palette_mode {
-            PaletteMode::Commands => self.commands.search(&self.palette_query).len(),
+            PaletteMode::Commands => self.commands.search(&self.palette_query).len().min(12),
+            PaletteMode::QuickOpen => self
+                .file_tree
+                .as_ref()
+                .map(|t| t.search_files(&self.palette_query, 12).len())
+                .unwrap_or(0),
+            PaletteMode::GoToLine => 0,
             PaletteMode::KeymapPreset => 2,
         }
     }
@@ -485,6 +761,24 @@ impl Workbench {
                 self.close_palette(window, cx);
                 if let Some(cmd_id) = chosen {
                     self.execute_command(&cmd_id, window, cx);
+                }
+            }
+            PaletteMode::QuickOpen => {
+                let chosen = self.file_tree.as_ref().and_then(|t| {
+                    t.search_files(&self.palette_query, 12)
+                        .get(self.palette_selected)
+                        .map(|(_, path)| path.clone())
+                });
+                self.close_palette(window, cx);
+                if let Some(path) = chosen {
+                    self.open_or_focus_file(path, window, cx);
+                }
+            }
+            PaletteMode::GoToLine => {
+                let (line, col) = parse_line_col(&self.palette_query);
+                self.close_palette(window, cx);
+                if let Some(line) = line {
+                    self.with_active_editor(window, cx, |e, w, cx| e.goto_line(line, col, w, cx));
                 }
             }
             PaletteMode::KeymapPreset => {
@@ -500,22 +794,30 @@ impl Workbench {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.explorer_prompt.is_some() {
+            self.handle_explorer_prompt_key(event, window, cx);
+            cx.stop_propagation();
+            return;
+        }
         if self.palette_open {
             self.handle_palette_key(event, window, cx);
             cx.stop_propagation();
             return;
         }
 
-        // Only feed modified shortcuts, function keys, or pending-chord continuations
-        // into the keymap resolver so plain typing and IME work untouched.
+        // Feed modified shortcuts, function keys, Escape (for multi-cursor collapse),
+        // or pending-chord continuations into the keymap resolver.
         let mods = event.keystroke.modifiers;
-        let is_function_key = event.keystroke.key.starts_with('f')
-            && event.keystroke.key.len() >= 2
-            && event.keystroke.key[1..].chars().all(|c| c.is_ascii_digit());
+        let key_lc = event.keystroke.key.to_ascii_lowercase();
+        let is_function_key = key_lc.starts_with('f')
+            && key_lc.len() >= 2
+            && key_lc[1..].chars().all(|c| c.is_ascii_digit());
+        let is_escape = key_lc == "escape";
         let should_resolve = mods.control
             || mods.alt
             || mods.platform
             || is_function_key
+            || is_escape
             || !self.resolver.pending().is_empty();
 
         if !should_resolve {
@@ -527,7 +829,7 @@ impl Workbench {
             alt: mods.alt,
             shift: mods.shift,
             meta: mods.platform,
-            key: event.keystroke.key.to_ascii_lowercase(),
+            key: key_lc,
         };
         let ctx = self.build_context(window, cx);
         match self.resolver.resolve(&self.keymap, chord, &ctx) {
@@ -543,6 +845,22 @@ impl Workbench {
                 cx.notify();
             }
         }
+    }
+
+    fn on_explorer_scroll(
+        &mut self,
+        event: &ScrollEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let delta_rows = match event.delta {
+            ScrollDelta::Lines(lines) => -lines.y.round() as isize * 2,
+            ScrollDelta::Pixels(pixels) => (-f32::from(pixels.y) / 22.0).round() as isize,
+        };
+        let next = (self.explorer_scroll_row as isize + delta_rows).max(0) as usize;
+        self.explorer_scroll_row = next;
+        self.clamp_explorer_scroll();
+        cx.notify();
     }
 
     fn start_resize(
@@ -714,100 +1032,118 @@ impl Workbench {
                     .px(px(12.0))
                     .flex()
                     .items_center()
+                    .justify_between()
                     .text_size(px(11.0))
                     .text_color(hsla(t.sidebar_header_fg))
-                    .child(header),
+                    .child(header)
+                    .child(self.render_explorer_toolbar(cx)),
             );
 
         match self.left_panel {
             LeftPanel::Explorer => {
-                // Open Editors section
-                content = content.child(
-                    div()
-                        .px(px(12.0))
-                        .py(px(4.0))
-                        .text_size(px(11.0))
-                        .text_color(hsla(t.sidebar_header_fg))
-                        .child("OPEN EDITORS"),
-                );
-                for (idx, editor) in self.tabs.iter().enumerate() {
-                    let view = editor.read(cx);
-                    let active = idx == self.active_tab;
-                    let label = if view.is_dirty() {
-                        format!("● {}", view.title())
-                    } else {
-                        view.title()
+                if let Some(prompt) = &self.explorer_prompt {
+                    let (tag, val) = match prompt {
+                        ExplorerPrompt::NewFile { value, .. } => ("New File:", value.as_str()),
+                        ExplorerPrompt::NewFolder { value, .. } => ("New Folder:", value.as_str()),
+                        ExplorerPrompt::Rename { value, .. } => ("Rename:", value.as_str()),
                     };
                     content = content.child(
                         div()
-                            .id(("open-editor", idx))
-                            .px(px(16.0))
-                            .py(px(3.0))
-                            .text_size(px(13.0))
-                            .cursor(CursorStyle::PointingHand)
-                            .bg(if active {
-                                hsla(t.current_line_bg)
-                            } else {
-                                hsla(t.sidebar_bg)
-                            })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _e, w, cx| {
-                                    this.switch_tab(idx, w, cx);
-                                }),
-                            )
-                            .child(label),
+                            .mx(px(8.0))
+                            .mb(px(6.0))
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .bg(hsla(t.palette_input_bg))
+                            .border_1()
+                            .border_color(hsla(t.tab_active_top_border))
+                            .text_size(px(12.0))
+                            .text_color(hsla(t.editor_fg))
+                            .child(format!("{tag} {val}|")),
                     );
                 }
 
-                // Workspace folder preview (full virtualized recursive Explorer arrives in Phase 4)
-                if let Some(root) = &self.workspace_root {
-                    let folder_name = root
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("WORKSPACE")
-                        .to_ascii_uppercase();
+                if let Some(tree) = &self.file_tree {
+                    let folder_header = tree.root_name().to_ascii_uppercase();
+                    let active_file = self
+                        .tabs
+                        .get(self.active_tab)
+                        .and_then(|e| e.read(cx).file_path().cloned());
+
                     content = content.child(
                         div()
-                            .mt(px(10.0))
                             .px(px(12.0))
                             .py(px(4.0))
                             .text_size(px(11.0))
                             .text_color(hsla(t.sidebar_header_fg))
-                            .child(folder_name),
+                            .child(folder_header),
                     );
-                    for (idx, entry) in self.root_entries.iter().enumerate() {
-                        let prefix = if entry.is_dir { "▸ " } else { "  " };
-                        let label = format!("{prefix}{}", entry.name);
-                        let path = entry.path.clone();
-                        let is_dir = entry.is_dir;
-                        content = content.child(
+
+                    let rows = tree.visible_slice(self.explorer_scroll_row, EXPLORER_VISIBLE_ROWS);
+                    let mut tree_list = div()
+                        .id("explorer-tree")
+                        .flex_1()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .on_scroll(cx.listener(Self::on_explorer_scroll));
+
+                    for (idx, row) in rows.iter().enumerate() {
+                        let is_selected = self
+                            .selected_tree_path
+                            .as_ref()
+                            .is_some_and(|p| p == &row.path)
+                            || active_file.as_ref().is_some_and(|p| p == &row.path);
+                        let indent = 10.0 + (row.depth as f32) * 14.0;
+                        let path = row.path.clone();
+                        let is_dir = row.is_dir;
+                        let badge = row.icon.badge;
+                        let badge_color = rgb(row.icon.color);
+                        let name = row.name.clone();
+
+                        tree_list = tree_list.child(
                             div()
-                                .id(("ws-entry", idx))
-                                .px(px(14.0))
-                                .py(px(3.0))
-                                .text_size(px(13.0))
+                                .id(("tree-row", self.explorer_scroll_row + idx))
+                                .h(px(22.0))
+                                .pl(px(indent))
+                                .pr(px(8.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
                                 .cursor(CursorStyle::PointingHand)
+                                .bg(if is_selected {
+                                    hsla(t.current_line_bg)
+                                } else {
+                                    hsla(t.sidebar_bg)
+                                })
+                                .text_size(px(13.0))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, _e, w, cx| {
-                                        if !is_dir {
+                                        this.selected_tree_path = Some(path.clone());
+                                        if is_dir {
+                                            if let Some(tree) = &mut this.file_tree {
+                                                tree.toggle_dir(&path);
+                                                this.clamp_explorer_scroll();
+                                            }
+                                            cx.notify();
+                                        } else {
                                             this.open_or_focus_file(path.clone(), w, cx);
                                         }
                                     }),
                                 )
-                                .child(label),
+                                .child(
+                                    div()
+                                        .w(px(18.0))
+                                        .flex_shrink_0()
+                                        .text_size(px(10.0))
+                                        .text_color(badge_color)
+                                        .child(badge),
+                                )
+                                .child(name),
                         );
                     }
-                } else {
-                    content = content.child(
-                        div()
-                            .mt(px(12.0))
-                            .px(px(12.0))
-                            .text_size(px(12.0))
-                            .text_color(hsla(t.muted_fg))
-                            .child("Pass a folder on CLI (e.g. `fastide .`) to list files. Full tree & watcher arrive in Phase 4."),
-                    );
+                    content = content.child(tree_list);
                 }
             }
             LeftPanel::Search => {
@@ -823,6 +1159,100 @@ impl Workbench {
         }
 
         content
+    }
+
+    fn render_explorer_toolbar(&self, cx: &Context<Self>) -> impl IntoElement {
+        if self.left_panel != LeftPanel::Explorer {
+            return div();
+        }
+        let t = &self.theme;
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .text_size(px(11.0))
+            .text_color(hsla(t.sidebar_fg))
+            .child(
+                div()
+                    .id("exp-new-file")
+                    .cursor(CursorStyle::PointingHand)
+                    .px(px(3.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _e, w, cx| {
+                            this.execute_command("explorer.newFile", w, cx);
+                        }),
+                    )
+                    .child("+F"),
+            )
+            .child(
+                div()
+                    .id("exp-new-dir")
+                    .cursor(CursorStyle::PointingHand)
+                    .px(px(3.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _e, w, cx| {
+                            this.execute_command("explorer.newFolder", w, cx);
+                        }),
+                    )
+                    .child("+D"),
+            )
+            .child(
+                div()
+                    .id("exp-rename")
+                    .cursor(CursorStyle::PointingHand)
+                    .px(px(3.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _e, w, cx| {
+                            if let Some(target) = this.selected_tree_path.clone() {
+                                let current = target
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or_default()
+                                    .to_string();
+                                this.start_explorer_prompt(
+                                    ExplorerPrompt::Rename {
+                                        target,
+                                        value: current,
+                                    },
+                                    w,
+                                    cx,
+                                );
+                            }
+                        }),
+                    )
+                    .child("Ren"),
+            )
+            .child(
+                div()
+                    .id("exp-delete")
+                    .cursor(CursorStyle::PointingHand)
+                    .px(px(3.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _e, _w, cx| this.delete_selected_tree_entry(cx)),
+                    )
+                    .child("Del"),
+            )
+            .child(
+                div()
+                    .id("exp-refresh")
+                    .cursor(CursorStyle::PointingHand)
+                    .px(px(3.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _e, w, cx| {
+                            this.execute_command(
+                                "workbench.files.action.refreshFilesExplorer",
+                                w,
+                                cx,
+                            );
+                        }),
+                    )
+                    .child("↻"),
+            )
     }
 
     fn render_right_sidebar(&self) -> impl IntoElement {
@@ -945,7 +1375,6 @@ impl Workbench {
             );
         }
 
-        // "+" button for a new untitled tab
         bar = bar.child(
             div()
                 .id("tab-new")
@@ -1068,14 +1497,16 @@ impl Workbench {
 
     fn render_command_palette(&self, cx: &Context<Self>) -> impl IntoElement {
         let t = &self.theme;
-        let placeholder = match self.palette_mode {
-            PaletteMode::Commands => "> Type a command (Up/Down, Enter, Esc)...",
-            PaletteMode::KeymapPreset => "Select Keybinding Map (Enter to apply)...",
+        let (prefix, placeholder) = match self.palette_mode {
+            PaletteMode::Commands => ("> ", "> Type a command (Up/Down, Enter, Esc)..."),
+            PaletteMode::QuickOpen => ("", "Search files by name (Ctrl+P)..."),
+            PaletteMode::GoToLine => (":", ":line or :line:col (Enter to jump)..."),
+            PaletteMode::KeymapPreset => ("", "Select Keybinding Map (Enter to apply)..."),
         };
         let query_display = if self.palette_query.is_empty() {
             placeholder.to_string()
         } else {
-            format!("> {}", self.palette_query)
+            format!("{prefix}{}", self.palette_query)
         };
 
         let mut list = div().flex().flex_col().max_h(px(340.0)).overflow_hidden();
@@ -1122,6 +1553,57 @@ impl Workbench {
                             ),
                     );
                 }
+            }
+            PaletteMode::QuickOpen => {
+                if let Some(tree) = &self.file_tree {
+                    let matches = tree.search_files(&self.palette_query, 12);
+                    for (idx, (rel, path)) in matches.into_iter().enumerate() {
+                        let selected = idx == self.palette_selected;
+                        let icon = workspace::icon_for_path(&path, false, false);
+                        list = list.child(
+                            div()
+                                .id(("palette-file", idx))
+                                .px(px(12.0))
+                                .py(px(6.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .cursor(CursorStyle::PointingHand)
+                                .bg(if selected {
+                                    hsla(t.palette_selected_bg)
+                                } else {
+                                    hsla(t.palette_bg)
+                                })
+                                .text_size(px(13.0))
+                                .text_color(hsla(t.editor_fg))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _e, w, cx| {
+                                        this.close_palette(w, cx);
+                                        this.open_or_focus_file(path.clone(), w, cx);
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(20.0))
+                                        .text_size(px(10.0))
+                                        .text_color(rgb(icon.color))
+                                        .child(icon.badge),
+                                )
+                                .child(rel),
+                        );
+                    }
+                }
+            }
+            PaletteMode::GoToLine => {
+                list = list.child(
+                    div()
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .text_size(px(12.0))
+                        .text_color(hsla(t.muted_fg))
+                        .child("Type a line number (e.g. 42 or 42:10) and press Enter."),
+                );
             }
             PaletteMode::KeymapPreset => {
                 let presets = [
@@ -1214,7 +1696,6 @@ impl Render for Workbench {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = &self.theme;
 
-        // Center column: Tabs + Active Editor + (optional) Bottom-center Terminal
         let mut center = div()
             .flex_1()
             .h_full()
@@ -1245,11 +1726,12 @@ impl Render for Workbench {
                     .text_color(hsla(t.muted_fg))
                     .text_size(px(13.0))
                     .child("fastIde")
+                    .child("Ctrl+P        Quick Open File")
                     .child("Ctrl+Shift+P  Command Palette")
                     .child("Ctrl+N        New Untitled File")
-                    .child("Ctrl+B        Toggle Left Sidebar")
+                    .child("Ctrl+B        Toggle Explorer")
                     .child("Ctrl+`        Toggle Terminal")
-                    .child("Ctrl+Alt+B    Toggle Right Sidebar"),
+                    .child("Ctrl+Alt+B    Toggle Source Control"),
             );
         }
 
@@ -1273,7 +1755,6 @@ impl Render for Workbench {
                 .child(self.render_terminal_panel(cx));
         }
 
-        // Main horizontal row: Activity bar | Left sidebar | Center | Right sidebar
         let mut body = div()
             .flex_1()
             .w_full()
@@ -1344,6 +1825,25 @@ impl Render for Workbench {
     }
 }
 
+fn prompt_value_mut(prompt: &mut ExplorerPrompt) -> &mut String {
+    match prompt {
+        ExplorerPrompt::NewFile { value, .. }
+        | ExplorerPrompt::NewFolder { value, .. }
+        | ExplorerPrompt::Rename { value, .. } => value,
+    }
+}
+
+fn parse_line_col(input: &str) -> (Option<usize>, usize) {
+    let trimmed = input.trim().trim_start_matches(':');
+    let mut parts = trimmed.split(':');
+    let line = parts.next().and_then(|s| s.parse::<usize>().ok());
+    let col = parts
+        .next()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(1);
+    (line, col)
+}
+
 fn user_keybindings_path() -> Option<PathBuf> {
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
         if !xdg.is_empty() {
@@ -1355,24 +1855,4 @@ fn user_keybindings_path() -> Option<PathBuf> {
             .join("fastide")
             .join("keybindings.json")
     })
-}
-
-fn read_shallow_entries(root: &std::path::Path) -> Vec<FolderEntry> {
-    let Ok(read_dir) = std::fs::read_dir(root) else {
-        return Vec::new();
-    };
-    let mut entries: Vec<FolderEntry> = read_dir
-        .filter_map(|e| e.ok())
-        .filter_map(|e| {
-            let name = e.file_name().to_str()?.to_string();
-            if name == ".git" || name == "target" {
-                return None;
-            }
-            let path = e.path();
-            let is_dir = path.is_dir();
-            Some(FolderEntry { name, path, is_dir })
-        })
-        .collect();
-    entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
-    entries
 }

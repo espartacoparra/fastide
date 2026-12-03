@@ -7,7 +7,7 @@ use gpui::{
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point,
     Render, ScrollDelta, ScrollEvent, SharedString, Styled, UTF16Selection, Window,
 };
-use text_core::{Buffer, Motion, SelectionSet};
+use text_core::{Buffer, Motion, Selection, SelectionSet};
 
 use crate::editor_element::{EditorElement, EditorLayout, LINE_HEIGHT_PX, TOP_PADDING_PX};
 use crate::theme::hsla;
@@ -154,6 +154,23 @@ impl EditorView {
         self.selections.as_slice().iter().any(|s| !s.is_empty())
     }
 
+    pub fn has_multiple_selections(&self) -> bool {
+        self.selections.len() > 1
+    }
+
+    pub fn comment_prefix(&self) -> &'static str {
+        match self
+            .file_path
+            .as_ref()
+            .and_then(|p| p.extension())
+            .and_then(|e| e.to_str())
+        {
+            Some("py" | "toml" | "yml" | "yaml" | "sh" | "bash" | "zsh") => "#",
+            Some("sql" | "lua") => "--",
+            _ => "//",
+        }
+    }
+
     pub fn cursor_line_col(&self) -> (usize, usize) {
         let head = self.selections.primary().head;
         (
@@ -227,6 +244,128 @@ impl EditorView {
             window.notify_text_input_changed(&self.focus_handle);
             cx.notify();
         }
+    }
+
+    pub fn add_next_match(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.marked_range = None;
+        self.buffer.break_undo_group();
+        if self.selections.add_next_match(&self.buffer) {
+            self.ensure_cursor_visible();
+            window.notify_text_selection_changed(&self.focus_handle);
+            cx.notify();
+        }
+    }
+
+    pub fn add_cursor_above(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.marked_range = None;
+        self.buffer.break_undo_group();
+        self.selections.add_cursor_above(&self.buffer);
+        self.ensure_cursor_visible();
+        window.notify_text_selection_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    pub fn add_cursor_below(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.marked_range = None;
+        self.buffer.break_undo_group();
+        self.selections.add_cursor_below(&self.buffer);
+        self.ensure_cursor_visible();
+        window.notify_text_selection_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    pub fn collapse_cursors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.marked_range = None;
+        self.selections.collapse_to_primary();
+        window.notify_text_selection_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    pub fn move_lines(&mut self, up: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.marked_range = None;
+        self.selections.move_lines(&mut self.buffer, up);
+        self.status_message = None;
+        self.ensure_cursor_visible();
+        self.sync_window_title(window);
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    pub fn copy_lines(&mut self, up: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.marked_range = None;
+        self.selections.copy_lines(&mut self.buffer, up);
+        self.status_message = None;
+        self.ensure_cursor_visible();
+        self.sync_window_title(window);
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    pub fn toggle_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prefix = self.comment_prefix();
+        self.marked_range = None;
+        self.selections
+            .toggle_line_comment(&mut self.buffer, prefix);
+        self.status_message = None;
+        self.sync_window_title(window);
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    pub fn indent_lines(&mut self, outdent: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.marked_range = None;
+        self.selections.indent_lines(&mut self.buffer, outdent);
+        self.status_message = None;
+        self.sync_window_title(window);
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    pub fn insert_line_below(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.marked_range = None;
+        self.selections.insert_line_below(&mut self.buffer);
+        self.status_message = None;
+        self.ensure_cursor_visible();
+        self.sync_window_title(window);
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    pub fn insert_line_above(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.marked_range = None;
+        self.selections.insert_line_above(&mut self.buffer);
+        self.status_message = None;
+        self.ensure_cursor_visible();
+        self.sync_window_title(window);
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    pub fn expand_line_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let head = self.selections.primary().head;
+        self.marked_range = None;
+        self.buffer.break_undo_group();
+        self.selections.select_line_at(&self.buffer, head);
+        window.notify_text_selection_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    pub fn goto_line(
+        &mut self,
+        line_1based: usize,
+        col_1based: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let line = line_1based.saturating_sub(1);
+        let col = col_1based.saturating_sub(1);
+        let offset = self.buffer.offset_at_line_col(line, col);
+        self.marked_range = None;
+        self.buffer.break_undo_group();
+        self.selections.set_cursor(offset);
+        self.ensure_cursor_visible();
+        window.notify_text_selection_changed(&self.focus_handle);
+        cx.notify();
     }
 
     pub fn mono_font() -> Font {
@@ -459,12 +598,16 @@ impl EditorView {
                 self.is_selecting = false;
             }
             _ => {
-                if event.modifiers.shift {
+                if event.modifiers.alt {
+                    self.selections.add(Selection::cursor(offset));
+                    self.is_selecting = false;
+                } else if event.modifiers.shift {
                     self.selections.extend_primary_to(offset);
+                    self.is_selecting = true;
                 } else {
                     self.selections.set_cursor(offset);
+                    self.is_selecting = true;
                 }
-                self.is_selecting = true;
             }
         }
         window.notify_text_selection_changed(&self.focus_handle);

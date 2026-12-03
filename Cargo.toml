@@ -5,6 +5,7 @@ members = [
     "crates/commands",
     "crates/keymap",
     "crates/theme",
+    "crates/workspace",
     "crates/app",
 ]
 

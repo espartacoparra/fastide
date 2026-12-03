@@ -276,6 +276,248 @@ impl SelectionSet {
         self.normalize();
     }
 
+    /// Collapses multi-cursor back to a single cursor at the primary head.
+    pub fn collapse_to_primary(&mut self) {
+        let head = self.sels[0].head;
+        self.set_cursor(head);
+    }
+
+    /// Adds a cursor one line above the topmost selection (`Ctrl+Alt+Up`).
+    pub fn add_cursor_above(&mut self, buf: &Buffer) {
+        let top = self.sels[0];
+        let (head, goal) = target(buf, top, Motion::Up);
+        if head != top.head {
+            let mut sel = Selection::cursor(head);
+            sel.goal_column = goal;
+            self.add(sel);
+        }
+    }
+
+    /// Adds a cursor one line below the bottommost selection (`Ctrl+Alt+Down`).
+    pub fn add_cursor_below(&mut self, buf: &Buffer) {
+        let bottom = *self.sels.last().unwrap();
+        let (head, goal) = target(buf, bottom, Motion::Down);
+        if head != bottom.head {
+            let mut sel = Selection::cursor(head);
+            sel.goal_column = goal;
+            self.add(sel);
+        }
+    }
+
+    /// VSCode `Ctrl+D`: if the primary selection is empty, selects the word at
+    /// the cursor; otherwise adds the next occurrence of the primary selected
+    /// text (wrapping around the document).
+    pub fn add_next_match(&mut self, buf: &Buffer) -> bool {
+        let primary = self.sels[0];
+        if primary.is_empty() {
+            self.select_word_at(buf, primary.head);
+            return !self.sels[0].is_empty();
+        }
+        let Ok(needle) = buf.slice(primary.range()) else {
+            return false;
+        };
+        if needle.is_empty() {
+            return false;
+        }
+        let text = buf.text();
+        let search_from = self.sels.last().map(|s| s.range().end).unwrap_or(0);
+        let found = text[search_from..]
+            .find(&needle)
+            .map(|rel| search_from + rel)
+            .or_else(|| text[..primary.range().start].find(&needle));
+
+        if let Some(start) = found {
+            let end = start + needle.len();
+            if self.sels.iter().any(|s| s.range() == (start..end)) {
+                return false;
+            }
+            self.add(Selection::new(start, end));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Moves the primary selection's line(s) up or down (`Alt+Up` / `Alt+Down`).
+    pub fn move_lines(&mut self, buf: &mut Buffer, up: bool) {
+        let r = self.sels[0].range();
+        let first_line = buf.line_index(r.start);
+        let last_line = buf.line_index(r.end);
+        let total = buf.line_count();
+
+        if up {
+            if first_line == 0 {
+                return;
+            }
+            let Some(prev_range) = buf.line_range(first_line - 1) else {
+                return;
+            };
+            let Some(block_start) = buf.line_start_offset(first_line) else {
+                return;
+            };
+            let Some(last_range) = buf.line_range(last_line) else {
+                return;
+            };
+            let Ok(prev_text) = buf.slice(prev_range.clone()) else {
+                return;
+            };
+            let Ok(block_text) = buf.slice(block_start..last_range.end) else {
+                return;
+            };
+            let replacement = format!("{block_text}\n{prev_text}");
+            let delta = block_start - prev_range.start;
+            buf.break_undo_group();
+            if buf
+                .replace(prev_range.start..last_range.end, &replacement)
+                .is_ok()
+            {
+                let s = self.sels[0];
+                self.set_selection(s.anchor - delta, s.head - delta);
+            }
+        } else {
+            if last_line + 1 >= total {
+                return;
+            }
+            let Some(block_start) = buf.line_start_offset(first_line) else {
+                return;
+            };
+            let Some(last_range) = buf.line_range(last_line) else {
+                return;
+            };
+            let Some(next_range) = buf.line_range(last_line + 1) else {
+                return;
+            };
+            let Ok(block_text) = buf.slice(block_start..last_range.end) else {
+                return;
+            };
+            let Ok(next_text) = buf.slice(next_range.clone()) else {
+                return;
+            };
+            let replacement = format!("{next_text}\n{block_text}");
+            let delta = next_text.len() + 1;
+            buf.break_undo_group();
+            if buf
+                .replace(block_start..next_range.end, &replacement)
+                .is_ok()
+            {
+                let s = self.sels[0];
+                self.set_selection(s.anchor + delta, s.head + delta);
+            }
+        }
+    }
+
+    /// Duplicates the primary selection's line(s) up or down (`Shift+Alt+Up/Down`).
+    pub fn copy_lines(&mut self, buf: &mut Buffer, up: bool) {
+        let r = self.sels[0].range();
+        let first_line = buf.line_index(r.start);
+        let last_line = buf.line_index(r.end);
+        let Some(block_start) = buf.line_start_offset(first_line) else {
+            return;
+        };
+        let Some(last_range) = buf.line_range(last_line) else {
+            return;
+        };
+        let Ok(block_text) = buf.slice(block_start..last_range.end) else {
+            return;
+        };
+        let insertion = format!("\n{block_text}");
+        buf.break_undo_group();
+        if buf.insert(last_range.end, &insertion).is_ok() && !up {
+            let delta = insertion.len();
+            let s = self.sels[0];
+            self.set_selection(s.anchor + delta, s.head + delta);
+        }
+    }
+
+    /// Toggles line comments (`Ctrl+/`) on all lines touched by the primary selection.
+    pub fn toggle_line_comment(&mut self, buf: &mut Buffer, prefix: &str) {
+        let r = self.sels[0].range();
+        let first_line = buf.line_index(r.start);
+        let last_line = buf.line_index(r.end);
+        let prefix_sp = format!("{prefix} ");
+
+        let mut all_commented = true;
+        for line in first_line..=last_line {
+            if let Some(text) = buf.line_text(line) {
+                let trimmed = text.trim_start();
+                if !trimmed.is_empty() && !trimmed.starts_with(prefix) {
+                    all_commented = false;
+                    break;
+                }
+            }
+        }
+
+        buf.begin_group();
+        for line in (first_line..=last_line).rev() {
+            let Some(start) = buf.line_start_offset(line) else {
+                continue;
+            };
+            let Some(text) = buf.line_text(line) else {
+                continue;
+            };
+            let indent = text.len() - text.trim_start().len();
+            if all_commented {
+                let after = &text[indent..];
+                if after.starts_with(&prefix_sp) {
+                    let _ = buf.delete(start + indent..start + indent + prefix_sp.len());
+                } else if after.starts_with(prefix) {
+                    let _ = buf.delete(start + indent..start + indent + prefix.len());
+                }
+            } else if !text.trim().is_empty() {
+                let _ = buf.insert(start + indent, &prefix_sp);
+            }
+        }
+        buf.end_group();
+        self.clamp(buf);
+    }
+
+    /// Indents (`Ctrl+]`) or outdents (`Ctrl+[`) lines touched by the primary selection.
+    pub fn indent_lines(&mut self, buf: &mut Buffer, outdent: bool) {
+        let r = self.sels[0].range();
+        let first_line = buf.line_index(r.start);
+        let last_line = buf.line_index(r.end);
+
+        buf.begin_group();
+        for line in (first_line..=last_line).rev() {
+            let Some(start) = buf.line_start_offset(line) else {
+                continue;
+            };
+            let Some(text) = buf.line_text(line) else {
+                continue;
+            };
+            if outdent {
+                let spaces = text.bytes().take(4).take_while(|&b| b == b' ').count();
+                if spaces > 0 {
+                    let _ = buf.delete(start..start + spaces);
+                } else if text.starts_with('\t') {
+                    let _ = buf.delete(start..start + 1);
+                }
+            } else {
+                let _ = buf.insert(start, "    ");
+            }
+        }
+        buf.end_group();
+        self.clamp(buf);
+    }
+
+    /// Inserts a blank line below the primary cursor and moves there (`Ctrl+Enter`).
+    pub fn insert_line_below(&mut self, buf: &mut Buffer) {
+        let end = buf.line_end(self.sels[0].head);
+        buf.break_undo_group();
+        if buf.insert(end, "\n").is_ok() {
+            self.set_cursor(end + 1);
+        }
+    }
+
+    /// Inserts a blank line above the primary cursor and moves there (`Ctrl+Shift+Enter`).
+    pub fn insert_line_above(&mut self, buf: &mut Buffer) {
+        let start = buf.line_start(self.sels[0].head);
+        buf.break_undo_group();
+        if buf.insert(start, "\n").is_ok() {
+            self.set_cursor(start);
+        }
+    }
+
     /// Moves every selection. With `extend`, only the head moves (Shift+arrow).
     pub fn move_all(&mut self, buf: &Buffer, motion: Motion, extend: bool) {
         for s in &mut self.sels {
@@ -575,5 +817,49 @@ mod tests {
         assert!(buf.undo());
         set.clamp(&buf);
         assert_eq!(set.primary(), Selection::cursor(1));
+    }
+
+    #[test]
+    fn vscode_multi_cursor_and_line_ops() {
+        let mut buf = Buffer::from_text("foo bar\nfoo baz\nqux");
+        let mut set = SelectionSet::new();
+
+        // Ctrl+D selects word then next match
+        assert!(set.add_next_match(&buf));
+        assert_eq!(set.selected_text(&buf), "foo");
+        assert!(set.add_next_match(&buf));
+        assert_eq!(set.len(), 2);
+        set.insert(&mut buf, "FOO").unwrap();
+        assert_eq!(buf.text(), "FOO bar\nFOO baz\nqux");
+
+        // Escape collapses to primary
+        set.collapse_to_primary();
+        assert_eq!(set.len(), 1);
+
+        // Ctrl+Alt+Down adds cursor below
+        set.set_cursor(0);
+        set.add_cursor_below(&buf);
+        assert_eq!(set.len(), 2);
+
+        // Move line down & copy line down
+        set.set_cursor(0);
+        set.move_lines(&mut buf, false);
+        assert_eq!(buf.text(), "FOO baz\nFOO bar\nqux");
+
+        set.copy_lines(&mut buf, false);
+        assert_eq!(buf.text(), "FOO baz\nFOO bar\nFOO bar\nqux");
+
+        // Toggle line comment on & off
+        set.set_cursor(0);
+        set.toggle_line_comment(&mut buf, "//");
+        assert_eq!(buf.line_text(0).as_deref(), Some("// FOO baz"));
+        set.toggle_line_comment(&mut buf, "//");
+        assert_eq!(buf.line_text(0).as_deref(), Some("FOO baz"));
+
+        // Indent & outdent
+        set.indent_lines(&mut buf, false);
+        assert_eq!(buf.line_text(0).as_deref(), Some("    FOO baz"));
+        set.indent_lines(&mut buf, true);
+        assert_eq!(buf.line_text(0).as_deref(), Some("FOO baz"));
     }
 }
