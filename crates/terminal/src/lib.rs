@@ -26,13 +26,44 @@ pub fn detect_shell() -> String {
 /// A run of identically styled terminal cells.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TermSpan {
+    /// 0-based starting column in the terminal grid.
+    pub col: u16,
+    /// Number of terminal grid cells spanned (1 per narrow char, 2 per wide char).
+    pub cols: u16,
+    /// True when every character in `text` is printable ASCII (fast-path batched shaping).
+    pub is_ascii: bool,
     pub text: String,
     /// Foreground `0xRRGGBB`, `None` = theme default.
     pub fg: Option<u32>,
     /// Background `0xRRGGBB`, `None` = transparent.
     pub bg: Option<u32>,
     pub bold: bool,
+    pub italic: bool,
     pub underline: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseButtonCode {
+    Left,
+    Middle,
+    Right,
+    WheelUp,
+    WheelDown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseEventKind {
+    Down(MouseButtonCode),
+    Up(MouseButtonCode),
+    Drag(MouseButtonCode),
+    Move,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MouseModifiers {
+    pub shift: bool,
+    pub alt: bool,
+    pub ctrl: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -74,7 +105,7 @@ fn map_color(c: vt100::Color) -> Option<u32> {
 pub struct TerminalSession {
     title: String,
     master: Box<dyn MasterPty + Send>,
-    writer: Box<dyn Write + Send>,
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
     child: Box<dyn Child + Send + Sync>,
     parser: Arc<Mutex<vt100::Parser>>,
     dirty: Arc<AtomicBool>,
@@ -82,6 +113,165 @@ pub struct TerminalSession {
     rows: u16,
     cols: u16,
     scroll_offset: usize,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum ScanState {
+    #[default]
+    Ground,
+    Esc,
+    Csi,
+    Osc,
+    OscEsc,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TerminalQuery {
+    DeviceAttributesPrimary,
+    DeviceAttributesSecondary,
+    DeviceStatus,
+    CursorPosition,
+    XtVersion,
+    OscColor { code: u8, st_bel: bool },
+}
+
+impl TerminalQuery {
+    fn response(&self, cursor: (u16, u16)) -> Vec<u8> {
+        match *self {
+            // VT220-compatible Primary Device Attributes (DA1).
+            Self::DeviceAttributesPrimary => b"\x1b[?62;c".to_vec(),
+            // Secondary Device Attributes (DA2).
+            Self::DeviceAttributesSecondary => b"\x1b[>0;0;0c".to_vec(),
+            // Device Status Report: terminal OK.
+            Self::DeviceStatus => b"\x1b[0n".to_vec(),
+            // Cursor Position Report (1-based row;col).
+            Self::CursorPosition => format!("\x1b[{};{}R", cursor.0 + 1, cursor.1 + 1).into_bytes(),
+            // Terminal version string (XTVERSION).
+            Self::XtVersion => b"\x1bP>|fastide\x1b\\".to_vec(),
+            // Dark+ default foreground / background colors.
+            Self::OscColor { code, st_bel } => {
+                let rgb = if code == 10 {
+                    "rgb:cccc/cccc/cccc"
+                } else {
+                    "rgb:1e1e/1e1e/1e1e"
+                };
+                let term = if st_bel { "\x07" } else { "\x1b\\" };
+                format!("\x1b]{code};{rgb}{term}").into_bytes()
+            }
+        }
+    }
+}
+
+/// Stateful scanner for terminal capability / status queries emitted by shells
+/// (e.g. fish, zsh, starship, neovim). Answering these immediately avoids
+/// multi-second startup timeouts while shells wait for DA1 / CPR / OSC replies.
+#[derive(Debug, Default)]
+struct QueryScanner {
+    state: ScanState,
+    buf: Vec<u8>,
+}
+
+impl QueryScanner {
+    fn feed_byte(&mut self, b: u8) -> Option<TerminalQuery> {
+        match self.state {
+            ScanState::Ground => {
+                if b == 0x1b {
+                    self.state = ScanState::Esc;
+                }
+                None
+            }
+            ScanState::Esc => {
+                match b {
+                    b'[' => {
+                        self.buf.clear();
+                        self.state = ScanState::Csi;
+                    }
+                    b']' => {
+                        self.buf.clear();
+                        self.state = ScanState::Osc;
+                    }
+                    0x1b => {}
+                    _ => self.state = ScanState::Ground,
+                }
+                None
+            }
+            ScanState::Csi => match b {
+                0x40..=0x7e => {
+                    self.state = ScanState::Ground;
+                    match (self.buf.as_slice(), b) {
+                        (b"" | b"0", b'c') => Some(TerminalQuery::DeviceAttributesPrimary),
+                        (b">" | b">0", b'c') => Some(TerminalQuery::DeviceAttributesSecondary),
+                        (b"5", b'n') => Some(TerminalQuery::DeviceStatus),
+                        (b"6", b'n') => Some(TerminalQuery::CursorPosition),
+                        (b">" | b">0", b'q') => Some(TerminalQuery::XtVersion),
+                        _ => None,
+                    }
+                }
+                0x20..=0x3f => {
+                    if self.buf.len() < 32 {
+                        self.buf.push(b);
+                    }
+                    None
+                }
+                0x1b => {
+                    self.state = ScanState::Esc;
+                    None
+                }
+                _ => {
+                    self.state = ScanState::Ground;
+                    None
+                }
+            },
+            ScanState::Osc => match b {
+                0x07 => {
+                    self.state = ScanState::Ground;
+                    self.match_osc(true)
+                }
+                0x1b => {
+                    self.state = ScanState::OscEsc;
+                    None
+                }
+                _ => {
+                    if self.buf.len() <= 64 {
+                        self.buf.push(b);
+                    }
+                    None
+                }
+            },
+            ScanState::OscEsc => match b {
+                b'\\' => {
+                    self.state = ScanState::Ground;
+                    self.match_osc(false)
+                }
+                b'[' => {
+                    self.buf.clear();
+                    self.state = ScanState::Csi;
+                    None
+                }
+                b']' => {
+                    self.buf.clear();
+                    self.state = ScanState::Osc;
+                    None
+                }
+                0x1b => {
+                    self.state = ScanState::Esc;
+                    None
+                }
+                _ => {
+                    self.state = ScanState::Ground;
+                    None
+                }
+            },
+        }
+    }
+
+    fn match_osc(&self, st_bel: bool) -> Option<TerminalQuery> {
+        match self.buf.as_slice() {
+            b"10;?" => Some(TerminalQuery::OscColor { code: 10, st_bel }),
+            b"11;?" => Some(TerminalQuery::OscColor { code: 11, st_bel }),
+            _ => None,
+        }
+    }
 }
 
 impl Drop for TerminalSession {
@@ -140,21 +330,25 @@ impl TerminalSession {
             .master
             .try_clone_reader()
             .map_err(|e| format!("pty reader failed: {e}"))?;
-        let writer = pair
-            .master
-            .take_writer()
-            .map_err(|e| format!("pty writer failed: {e}"))?;
+        let writer = Arc::new(Mutex::new(
+            pair.master
+                .take_writer()
+                .map_err(|e| format!("pty writer failed: {e}"))?,
+        ));
 
         let parser = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, 2_000)));
         let dirty = Arc::new(AtomicBool::new(true));
         let alive = Arc::new(AtomicBool::new(true));
 
         let parser_bg = Arc::clone(&parser);
+        let writer_bg = Arc::clone(&writer);
         let dirty_bg = Arc::clone(&dirty);
         let alive_bg = Arc::clone(&alive);
 
         thread::spawn(move || {
             let mut buf = [0u8; 8192];
+            let mut scanner = QueryScanner::default();
+            let mut replies: Vec<Vec<u8>> = Vec::new();
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) | Err(_) => {
@@ -163,8 +357,32 @@ impl TerminalSession {
                         break;
                     }
                     Ok(n) => {
-                        if let Ok(mut p) = parser_bg.lock() {
-                            p.process(&buf[..n]);
+                        replies.clear();
+                        let mut start = 0usize;
+                        for (i, &byte) in buf[..n].iter().enumerate() {
+                            if let Some(query) = scanner.feed_byte(byte) {
+                                let cursor = if let Ok(mut p) = parser_bg.lock() {
+                                    p.process(&buf[start..=i]);
+                                    p.screen().cursor_position()
+                                } else {
+                                    (0, 0)
+                                };
+                                start = i + 1;
+                                replies.push(query.response(cursor));
+                            }
+                        }
+                        if start < n {
+                            if let Ok(mut p) = parser_bg.lock() {
+                                p.process(&buf[start..n]);
+                            }
+                        }
+                        if !replies.is_empty() {
+                            if let Ok(mut w) = writer_bg.lock() {
+                                for reply in &replies {
+                                    let _ = w.write_all(reply);
+                                }
+                                let _ = w.flush();
+                            }
                         }
                         dirty_bg.store(true, Ordering::Release);
                     }
@@ -220,6 +438,99 @@ impl TerminalSession {
             .unwrap_or(false)
     }
 
+    /// Whether the app switched to the alternate screen buffer (typical for TUIs).
+    pub fn alternate_screen(&self) -> bool {
+        self.parser
+            .lock()
+            .map(|p| p.screen().alternate_screen())
+            .unwrap_or(false)
+    }
+
+    /// Encodes a terminal mouse event at 0-based `(row, col)` if the running app
+    /// requested mouse tracking for this event kind.
+    pub fn encode_mouse(
+        &self,
+        kind: MouseEventKind,
+        row: u16,
+        col: u16,
+        mods: MouseModifiers,
+    ) -> Option<Vec<u8>> {
+        let (mode, encoding) = {
+            let p = self.parser.lock().ok()?;
+            let s = p.screen();
+            (s.mouse_protocol_mode(), s.mouse_protocol_encoding())
+        };
+
+        use vt100::{MouseProtocolEncoding, MouseProtocolMode};
+
+        let allowed = match (mode, kind) {
+            (MouseProtocolMode::None, _) => false,
+            (MouseProtocolMode::Press, MouseEventKind::Down(_)) => true,
+            (MouseProtocolMode::Press, _) => false,
+            (
+                MouseProtocolMode::PressRelease,
+                MouseEventKind::Down(_) | MouseEventKind::Up(_),
+            ) => true,
+            (MouseProtocolMode::PressRelease, _) => false,
+            (
+                MouseProtocolMode::ButtonMotion,
+                MouseEventKind::Down(_) | MouseEventKind::Up(_) | MouseEventKind::Drag(_),
+            ) => true,
+            (MouseProtocolMode::ButtonMotion, MouseEventKind::Move) => false,
+            (MouseProtocolMode::AnyMotion, _) => true,
+        };
+        if !allowed {
+            return None;
+        }
+
+        let button_bits = |b: MouseButtonCode| -> u8 {
+            match b {
+                MouseButtonCode::Left => 0,
+                MouseButtonCode::Middle => 1,
+                MouseButtonCode::Right => 2,
+                MouseButtonCode::WheelUp => 64,
+                MouseButtonCode::WheelDown => 65,
+            }
+        };
+
+        let mut cb = match kind {
+            MouseEventKind::Down(b) => button_bits(b),
+            MouseEventKind::Up(b) => match encoding {
+                MouseProtocolEncoding::Sgr => button_bits(b),
+                _ => 3,
+            },
+            MouseEventKind::Drag(b) => button_bits(b) | 32,
+            MouseEventKind::Move => 3 | 32,
+        };
+        if mods.shift {
+            cb |= 4;
+        }
+        if mods.alt {
+            cb |= 8;
+        }
+        if mods.ctrl {
+            cb |= 16;
+        }
+
+        let x = col.saturating_add(1);
+        let y = row.saturating_add(1);
+
+        match encoding {
+            MouseProtocolEncoding::Sgr => {
+                let suffix = match kind {
+                    MouseEventKind::Up(_) => 'm',
+                    _ => 'M',
+                };
+                Some(format!("\x1b[<{cb};{x};{y}{suffix}").into_bytes())
+            }
+            MouseProtocolEncoding::Default | MouseProtocolEncoding::Utf8 => {
+                let bx = (x.min(223) as u8).saturating_add(32);
+                let by = (y.min(223) as u8).saturating_add(32);
+                Some(vec![0x1b, b'[', b'M', cb.saturating_add(32), bx, by])
+            }
+        }
+    }
+
     pub fn take_dirty(&self) -> bool {
         self.dirty.swap(false, Ordering::AcqRel)
     }
@@ -231,9 +542,13 @@ impl TerminalSession {
                 p.set_scrollback(0);
             }
         }
-        self.writer
+        let mut writer = self
+            .writer
+            .lock()
+            .map_err(|_| "pty writer lock poisoned".to_string())?;
+        writer
             .write_all(bytes)
-            .and_then(|()| self.writer.flush())
+            .and_then(|()| writer.flush())
             .map_err(|e| format!("pty write failed: {e}"))
     }
 
@@ -305,10 +620,15 @@ impl TerminalSession {
                 if cell.is_wide_continuation() {
                     continue;
                 }
+                let cell_width: u16 = if cell.is_wide() { 2 } else { 1 };
                 let mut text = cell.contents();
                 if text.is_empty() {
                     text = " ".to_string();
                 }
+                let is_ascii = cell_width == 1
+                    && text.len() == 1
+                    && text.as_bytes()[0].is_ascii()
+                    && !text.as_bytes()[0].is_ascii_control();
                 let mut fg = map_color(cell.fgcolor());
                 let mut bg = map_color(cell.bgcolor());
                 if cell.inverse() {
@@ -322,22 +642,32 @@ impl TerminalSession {
                     bg = Some(0xcccccc);
                 }
                 let bold = cell.bold();
+                let italic = cell.italic();
                 let underline = cell.underline();
 
                 match spans.last_mut() {
                     Some(last)
-                        if last.fg == fg
+                        if is_ascii
+                            && last.is_ascii
+                            && last.col + last.cols == c
+                            && last.fg == fg
                             && last.bg == bg
                             && last.bold == bold
+                            && last.italic == italic
                             && last.underline == underline =>
                     {
                         last.text.push_str(&text);
+                        last.cols += 1;
                     }
                     _ => spans.push(TermSpan {
+                        col: c,
+                        cols: cell_width,
+                        is_ascii,
                         text,
                         fg,
                         bg,
                         bold,
+                        italic,
                         underline,
                     }),
                 }
@@ -413,5 +743,84 @@ mod tests {
         assert_eq!(indexed_color(16), 0x000000);
         assert_eq!(indexed_color(231), 0xffffff);
         assert_eq!(indexed_color(232), 0x080808);
+    }
+
+    #[test]
+    fn query_scanner_detects_fish_startup_probes_across_chunks() {
+        let mut scanner = QueryScanner::default();
+        let probe = b"\x1b[?u\x1b[>0q\x1b]11;?\x1b\\\x1b[6n\x1b[0c\x1b]10;?\x07";
+        let mut found = Vec::new();
+        for &byte in probe {
+            if let Some(q) = scanner.feed_byte(byte) {
+                found.push(q);
+            }
+        }
+        assert_eq!(
+            found,
+            vec![
+                TerminalQuery::XtVersion,
+                TerminalQuery::OscColor {
+                    code: 11,
+                    st_bel: false,
+                },
+                TerminalQuery::CursorPosition,
+                TerminalQuery::DeviceAttributesPrimary,
+                TerminalQuery::OscColor {
+                    code: 10,
+                    st_bel: true,
+                },
+            ]
+        );
+        assert_eq!(
+            TerminalQuery::CursorPosition.response((2, 4)),
+            b"\x1b[3;5R"
+        );
+    }
+
+    #[test]
+    fn pty_answers_da1_query_immediately() {
+        // Ask the terminal for DA1 (ESC [ 0 c) and echo back that we got a reply.
+        let script = "stty raw -echo; printf '\\033[0c'; dd bs=1 count=7 2>/dev/null | grep -q '62;c' && echo DA1_OK";
+        let session =
+            TerminalSession::spawn_program("/bin/sh", &["-c", script], None, 12, 80).unwrap();
+        assert!(wait_for(&session, "DA1_OK"));
+    }
+
+    #[test]
+    fn screen_keeps_exact_grid_columns_for_box_drawing_and_sgr_mouse() {
+        let mut session = TerminalSession::spawn_program("/bin/sh", &[], None, 12, 40).unwrap();
+        // Enable SGR mouse tracking (1000 + 1006) and print a box-drawing line.
+        session
+            .write_input(b"printf '\\033[?1000h\\033[?1006h\\033[2J\\033[H\\xe2\\x94\\x8c\\xe2\\x94\\x80ok\\xe2\\x94\\x80\\xe2\\x94\\x90'\r")
+            .unwrap();
+        assert!(wait_for(&session, "┌─ok─┐"));
+
+        let screen = session.screen(false);
+        let row0 = &screen.rows[0];
+        let ok_span = row0.iter().find(|s| s.text == "ok").expect("ok span");
+        assert_eq!(ok_span.col, 2);
+        assert_eq!(ok_span.cols, 2);
+        assert!(ok_span.is_ascii);
+
+        let right_corner = row0.iter().find(|s| s.text == "┐").expect("right corner");
+        assert_eq!(right_corner.col, 5);
+        assert_eq!(right_corner.cols, 1);
+        assert!(!right_corner.is_ascii);
+
+        let down = session.encode_mouse(
+            MouseEventKind::Down(MouseButtonCode::Left),
+            3,
+            7,
+            MouseModifiers::default(),
+        );
+        assert_eq!(down, Some(b"\x1b[<0;8;4M".to_vec()));
+
+        let up = session.encode_mouse(
+            MouseEventKind::Up(MouseButtonCode::Left),
+            3,
+            7,
+            MouseModifiers::default(),
+        );
+        assert_eq!(up, Some(b"\x1b[<0;8;4m".to_vec()));
     }
 }

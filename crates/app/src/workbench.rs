@@ -1,16 +1,22 @@
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::Duration;
 
 use commands::{CommandRegistry, ContextMap};
-use git::{GitRepo, GitStatus};
+use git::GitRepo;
 use gpui::{
-    div, px, rgb, AppContext, Context, CursorStyle, Entity, FocusHandle, Focusable,
+    div, px, rgb, AppContext, ClipboardItem, Context, CursorStyle, Entity, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, ParentElement, Render, ScrollDelta, ScrollEvent, Styled, Window,
 };
 use keymap::{KeyChord, Keymap, KeymapResolver, Preset, ResolveOutcome};
-use lsp_client::{default_server_for_language, CompletionItem, LspClient};
+use lsp_client::{
+    server_candidates_for_language, server_key_for_language, CompletionItem, Diagnostic,
+    DiagnosticSeverity, LspClient,
+};
+use syntax::{extract_symbols, DocumentSymbol};
 use terminal::TerminalSession;
 use theme::Theme;
 use workspace::{FileTree, SearchMatch, WorkspaceWatcher};
@@ -20,9 +26,12 @@ use crate::icons;
 use crate::theme::hsla;
 
 mod git_panel;
+mod session;
 mod terminal_panel;
 
-use git_panel::GitDiffView;
+use git_panel::{GitDiffView, RepoState};
+use session::SessionState;
+use terminal_panel::TerminalLayout;
 
 const ACTIVITY_BAR_WIDTH: f32 = 48.0;
 const MENU_BAR_HEIGHT: f32 = 30.0;
@@ -59,6 +68,9 @@ enum PaletteMode {
     Commands,
     QuickOpen,
     GoToLine,
+    GoToSymbol,
+    RenameSymbol,
+    Problems,
     OpenFolder,
     KeymapPreset,
     Completion,
@@ -330,6 +342,9 @@ pub struct Workbench {
     focus_handle: FocusHandle,
     tabs: Vec<Entity<EditorView>>,
     active_tab: usize,
+    split_editor: Option<Entity<EditorView>>,
+    closed_tabs: Vec<PathBuf>,
+    zen_restore: Option<(bool, bool, bool)>,
     editor_subs: Vec<gpui::Subscription>,
     // Phase 4: Explorer + watcher
     file_tree: Option<FileTree>,
@@ -341,20 +356,27 @@ pub struct Workbench {
     terminals: Vec<TerminalSession>,
     active_terminal: usize,
     terminal_error: Option<String>,
-    // Phase 6: Git repo, status, commit box, inline diff
-    git_repo: Option<GitRepo>,
-    git_status: GitStatus,
-    git_commit_msg: String,
+    terminal_layout: Rc<Cell<Option<TerminalLayout>>>,
+    // Phase 6: Multi-repo Git state, commit boxes, inline diff
+    git_repos: Vec<RepoState>,
+    active_git_repo: usize,
+    git_loading: bool,
+    workspace_gen: u64,
     git_diff: Option<GitDiffView>,
     diff_open: bool,
-    git_feedback: Option<(String, bool)>,
-    git_confirm_discard: Option<String>,
+    git_init_feedback: Option<(String, bool)>,
     // Phase 7: LSP clients by language ID
     lsp_clients: HashMap<String, LspClient>,
     completion_items: Vec<CompletionItem>,
+    symbol_items: Vec<DocumentSymbol>,
+    problem_items: Vec<(PathBuf, Diagnostic)>,
+    last_lsp_synced_version: u64,
+    editor_font_scale: f32,
     // Phase 8: In-file Find/Replace & Global Search
     find_open: bool,
     find_with_replace: bool,
+    find_case_sensitive: bool,
+    find_whole_word: bool,
     find_query: String,
     replace_query: String,
     global_search_query: String,
@@ -426,29 +448,53 @@ impl Workbench {
             }
         }
 
-        let (file_tree, watcher) = match workspace_root.as_deref() {
+        let file_tree = match workspace_root.as_deref() {
             Some(root) => match FileTree::open(root) {
-                Ok(tree) => {
-                    let watcher = WorkspaceWatcher::watch(tree.root()).ok();
-                    (Some(tree), watcher)
-                }
+                Ok(tree) => Some(tree),
                 Err(err) => {
                     notice = Some(format!("Explorer error: {err}"));
-                    (None, None)
+                    None
                 }
             },
-            None => (None, None),
+            None => None,
         };
 
-        let git_repo = workspace_root.as_deref().and_then(GitRepo::discover);
-        let git_status = git_repo.as_ref().map(GitRepo::status).unwrap_or_default();
+        let saved_session = user_config_path("session.conf")
+            .and_then(|p| SessionState::load_from(&p))
+            .unwrap_or_default();
 
         let mut tabs = Vec::new();
-        if initial_files.is_empty() && file_tree.is_none() {
-            tabs.push(cx.new(|cx| EditorView::new(None, window, cx)));
+        let mut restored_active = 0usize;
+        if initial_files.is_empty() {
+            let same_workspace = match (workspace_root.as_deref(), saved_session.workspace.as_deref())
+            {
+                (Some(a), Some(b)) => a.canonicalize().ok() == b.canonicalize().ok(),
+                _ => false,
+            };
+            if same_workspace {
+                for p in &saved_session.tabs {
+                    if p.is_file() {
+                        tabs.push(cx.new(|cx| {
+                            let mut e = EditorView::new(Some(p.clone()), window, cx);
+                            e.font_scale = saved_session.editor_font_scale;
+                            e
+                        }));
+                    }
+                }
+                if !tabs.is_empty() {
+                    restored_active = saved_session.active_tab.min(tabs.len() - 1);
+                }
+            }
+            if tabs.is_empty() && file_tree.is_none() {
+                tabs.push(cx.new(|cx| EditorView::new(None, window, cx)));
+            }
         } else {
             for file in initial_files {
-                tabs.push(cx.new(|cx| EditorView::new(Some(file), window, cx)));
+                tabs.push(cx.new(|cx| {
+                    let mut e = EditorView::new(Some(file), window, cx);
+                    e.font_scale = saved_session.editor_font_scale;
+                    e
+                }));
             }
         }
 
@@ -460,33 +506,58 @@ impl Workbench {
             window.focus(&focus_handle, cx);
         }
 
-        // Background ticker: polls PTY dirty flag, fs watcher, and LSP diagnostics cleanly.
+        // Background ticker: polls PTY dirty flag at ~60fps, fs watcher and LSP every ~320ms.
         cx.spawn(async move |this, cx| {
             let mut tick_count: u64 = 0;
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(80))
+                    .timer(Duration::from_millis(16))
                     .await;
                 tick_count = tick_count.wrapping_add(1);
                 let keep_going = this.update_in(cx, |wb, window, cx| {
                     wb.reap_exited_terminals(window, cx);
-                    let mut changed = false;
+                    let mut changed = wb.sync_terminal_sizes_from_layout();
                     for term in &wb.terminals {
                         if term.take_dirty() {
                             changed = true;
                         }
                     }
-                    if tick_count.is_multiple_of(4) {
-                        if wb
+                    if tick_count.is_multiple_of(20) {
+                        // Debounced live LSP did_change sync while typing for real-time diagnostics.
+                        if let Some(editor) = wb.tabs.get(wb.active_tab).cloned() {
+                            let (ver, path_opt, lang_id, text) = {
+                                let v = editor.read(cx);
+                                (
+                                    v.edit_version(),
+                                    v.file_path().cloned(),
+                                    v.language().lsp_id(),
+                                    v.buffer_text(),
+                                )
+                            };
+                            if ver != wb.last_lsp_synced_version {
+                                wb.last_lsp_synced_version = ver;
+                                let server_key = server_key_for_language(lang_id);
+                                if let (Some(path), Some(client)) =
+                                    (path_opt, wb.lsp_clients.get(server_key))
+                                {
+                                    client.did_change(&path, &text);
+                                }
+                            }
+                        }
+                        if let Some(batch) = wb
                             .watcher
                             .as_ref()
-                            .is_some_and(WorkspaceWatcher::take_dirty)
+                            .and_then(WorkspaceWatcher::take_dirty_paths)
                         {
                             if let Some(tree) = &mut wb.file_tree {
                                 tree.refresh();
                                 wb.clamp_explorer_scroll();
                             }
-                            wb.refresh_git(cx);
+                            if batch.overflow {
+                                wb.refresh_git(cx);
+                            } else {
+                                wb.refresh_git_for_paths(&batch.paths, cx);
+                            }
                             changed = true;
                         }
                         let mut diag_changed = false;
@@ -518,39 +589,49 @@ impl Workbench {
             resolver: KeymapResolver::new(),
             focus_handle,
             tabs,
-            active_tab: 0,
+            active_tab: restored_active,
+            split_editor: None,
+            closed_tabs: Vec::new(),
+            zen_restore: None,
             editor_subs: Vec::new(),
             file_tree,
-            watcher,
+            watcher: None,
             selected_tree_path: None,
             explorer_scroll_row: 0,
             explorer_prompt: None,
             terminals: Vec::new(),
             active_terminal: 0,
             terminal_error: None,
-            git_repo,
-            git_status,
-            git_commit_msg: String::new(),
+            terminal_layout: Rc::new(Cell::new(None)),
+            git_repos: Vec::new(),
+            active_git_repo: 0,
+            git_loading: false,
+            workspace_gen: 0,
             git_diff: None,
             diff_open: false,
-            git_feedback: None,
-            git_confirm_discard: None,
+            git_init_feedback: None,
             lsp_clients: HashMap::new(),
             completion_items: Vec::new(),
+            symbol_items: Vec::new(),
+            problem_items: Vec::new(),
+            last_lsp_synced_version: 0,
+            editor_font_scale: saved_session.editor_font_scale,
             find_open: false,
             find_with_replace: false,
+            find_case_sensitive: false,
+            find_whole_word: false,
             find_query: String::new(),
             replace_query: String::new(),
             global_search_query: String::new(),
             global_search_results: Vec::new(),
             input_focus: InputFocus::Editor,
-            left_open: true,
+            left_open: saved_session.left_open,
             left_panel: LeftPanel::Explorer,
-            left_width: 240.0,
-            right_open: true,
-            right_width: 270.0,
+            left_width: saved_session.left_width,
+            right_open: saved_session.right_open,
+            right_width: saved_session.right_width,
             terminal_open: false, // Lazy-started on Ctrl+` (stays light at cold start!)
-            terminal_height: 190.0,
+            terminal_height: saved_session.terminal_height,
             resizing: None,
             palette_open: false,
             palette_mode: PaletteMode::Commands,
@@ -562,18 +643,179 @@ impl Workbench {
         for editor in wb.tabs.clone() {
             wb.subscribe_editor(&editor, cx);
         }
+        if let Some(root) = wb.workspace_dir().map(Path::to_path_buf) {
+            wb.start_background_workspace_load(root, cx);
+        }
         wb.refresh_active_editor_decorations(cx);
         wb.sync_title(window, cx);
         wb
     }
 
+    fn save_session(&self, cx: &Context<Self>) {
+        let Some(path) = user_config_path("session.conf") else {
+            return;
+        };
+        let state = SessionState {
+            workspace: self.workspace_dir().map(std::path::Path::to_path_buf),
+            tabs: self
+                .tabs
+                .iter()
+                .filter_map(|e| e.read(cx).file_path().cloned())
+                .collect(),
+            active_tab: self.active_tab,
+            left_open: self.left_open,
+            right_open: self.right_open,
+            left_width: self.left_width,
+            right_width: self.right_width,
+            terminal_height: self.terminal_height,
+            editor_font_scale: self.editor_font_scale,
+        };
+        state.save_to(&path);
+    }
+
+    /// Starts non-blocking background initialization for the opened workspace:
+    /// 1. Attaches the filtered filesystem watcher without blocking the UI.
+    /// 2. Discovers Git repositories (root + subprojects) and streams each
+    ///    repository's status as it completes.
+    fn start_background_workspace_load(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+        self.workspace_gen = self.workspace_gen.wrapping_add(1);
+        let gen = self.workspace_gen;
+        self.watcher = None;
+        self.git_repos.clear();
+        self.active_git_repo = 0;
+        self.git_loading = true;
+
+        // Background task 1: attach filesystem watcher off the UI thread.
+        let watch_root = root.clone();
+        cx.spawn(async move |this, cx| {
+            let watcher = cx
+                .background_executor()
+                .spawn(async move { WorkspaceWatcher::watch(&watch_root).ok() })
+                .await;
+            let _ = this.update(cx, |wb, _cx| {
+                if wb.workspace_gen == gen {
+                    wb.watcher = watcher;
+                }
+            });
+        })
+        .detach();
+
+        // Background task 2: discover repos and load each repo's status progressively.
+        self.spawn_git_discovery(root, gen, false, cx);
+    }
+
+    fn spawn_git_discovery(
+        &mut self,
+        root: PathBuf,
+        gen: u64,
+        preserve_existing: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.git_loading = true;
+        cx.spawn(async move |this, cx| {
+            let scan_root = root.clone();
+            let discovered = cx
+                .background_executor()
+                .spawn(async move { GitRepo::discover_all(&scan_root) })
+                .await;
+
+            // Phase 1: list discovered repositories immediately in Source Control.
+            let should_continue = this
+                .update(cx, |wb, cx| {
+                    if wb.workspace_gen != gen {
+                        return false;
+                    }
+                    let mut existing: HashMap<PathBuf, RepoState> = if preserve_existing {
+                        wb.git_repos
+                            .drain(..)
+                            .map(|r| (r.repo.root().to_path_buf(), r))
+                            .collect()
+                    } else {
+                        wb.git_repos.clear();
+                        HashMap::new()
+                    };
+
+                    let mut next = Vec::with_capacity(discovered.len());
+                    for repo in &discovered {
+                        let key = repo.root().to_path_buf();
+                        if let Some(mut prev) = existing.remove(&key) {
+                            prev.display_name = repo.display_name(Some(&root));
+                            prev.loading = true;
+                            prev.feedback = None;
+                            next.push(prev);
+                        } else {
+                            next.push(RepoState::new_pending(repo.clone(), Some(&root)));
+                        }
+                    }
+                    wb.git_repos = next;
+                    if wb.active_git_repo >= wb.git_repos.len() {
+                        wb.active_git_repo = 0;
+                    }
+                    wb.git_init_feedback = None;
+                    if wb.git_repos.is_empty() {
+                        wb.git_loading = false;
+                    }
+                    cx.notify();
+                    !wb.git_repos.is_empty()
+                })
+                .unwrap_or(false);
+
+            if !should_continue {
+                return;
+            }
+
+            // Phase 2: compute `git status` per repository on the background executor
+            // and stream results into the UI one repo at a time.
+            for repo in discovered {
+                let repo_root = repo.root().to_path_buf();
+                let status = cx
+                    .background_executor()
+                    .spawn(async move { repo.status() })
+                    .await;
+                let keep_going = this
+                    .update(cx, |wb, cx| {
+                        if wb.workspace_gen != gen {
+                            return false;
+                        }
+                        if let Some(idx) = wb
+                            .git_repos
+                            .iter()
+                            .position(|r| r.repo.root() == repo_root)
+                        {
+                            wb.git_repos[idx].status = status;
+                            wb.git_repos[idx].loading = false;
+                            wb.reload_git_diff_for(idx);
+                            wb.refresh_active_editor_git_markers(Some(idx), cx);
+                            cx.notify();
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    return;
+                }
+            }
+
+            let _ = this.update(cx, |wb, cx| {
+                if wb.workspace_gen == gen {
+                    wb.git_loading = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn git_repo_index_for_path(&self, path: &Path) -> Option<usize> {
+        GitRepo::find_owning_in(self.git_repos.iter().map(|r| &r.repo), path)
+    }
+
     fn subscribe_editor(&mut self, editor: &Entity<EditorView>, cx: &mut Context<Self>) {
         let sub = cx.subscribe(editor, |this, editor, _evt: &EditorEvent, cx| {
-            this.refresh_git(cx);
-            this.reload_git_diff();
-            if let Some(repo) = &this.git_repo {
-                if let Some(path) = editor.read(cx).file_path().cloned() {
-                    let markers = repo.gutter_markers(&path);
+            if let Some(path) = editor.read(cx).file_path().cloned() {
+                if let Some(repo_idx) = this.git_repo_index_for_path(&path) {
+                    this.refresh_git_repo(repo_idx, cx);
+                    let markers = this.git_repos[repo_idx].repo.gutter_markers(&path);
                     editor.update(cx, |e, cx| e.set_git_markers(markers, cx));
                 }
             }
@@ -586,10 +828,95 @@ impl Workbench {
         self.subscribe_editor(&editor, cx);
     }
 
+    /// Refreshes ONLY the single repository at `repo_idx` off the UI thread
+    /// (and updates its open diff / active editor gutter markers if applicable),
+    /// leaving all other repos untouched.
+    pub(super) fn refresh_git_repo(&mut self, repo_idx: usize, cx: &mut Context<Self>) {
+        let Some(state) = self.git_repos.get(repo_idx) else {
+            return;
+        };
+        let repo = state.repo.clone();
+        let repo_root = repo.root().to_path_buf();
+        let gen = self.workspace_gen;
+        cx.spawn(async move |this, cx| {
+            let status = cx
+                .background_executor()
+                .spawn(async move { repo.status() })
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                if wb.workspace_gen != gen {
+                    return;
+                }
+                if let Some(idx) = wb
+                    .git_repos
+                    .iter()
+                    .position(|r| r.repo.root() == repo_root)
+                {
+                    wb.git_repos[idx].status = status;
+                    wb.git_repos[idx].loading = false;
+                    wb.reload_git_diff_for(idx);
+                    wb.refresh_active_editor_git_markers(Some(idx), cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Refreshes ONLY the repository that owns `path`.
+    fn refresh_git_for_path(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if let Some(repo_idx) = self.git_repo_index_for_path(path) {
+            self.refresh_git_repo(repo_idx, cx);
+        }
+    }
+
+    /// Refreshes ONLY the distinct repositories affected by `paths`.
+    fn refresh_git_for_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        let mut affected = HashSet::new();
+        for path in paths {
+            if let Some(idx) = self.git_repo_index_for_path(path) {
+                affected.insert(idx);
+            }
+        }
+        for idx in affected {
+            self.refresh_git_repo(idx, cx);
+        }
+    }
+
     fn refresh_git(&mut self, cx: &mut Context<Self>) {
-        if let Some(repo) = &self.git_repo {
-            self.git_status = repo.status();
-            self.refresh_active_editor_decorations(cx);
+        let count = self.git_repos.len();
+        for idx in 0..count {
+            self.refresh_git_repo(idx, cx);
+        }
+    }
+
+    pub(super) fn rediscover_and_refresh_git(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.workspace_dir().map(Path::to_path_buf) else {
+            self.git_repos.clear();
+            self.active_git_repo = 0;
+            self.git_loading = false;
+            return;
+        };
+        let gen = self.workspace_gen;
+        self.spawn_git_discovery(root, gen, true, cx);
+    }
+
+    fn refresh_active_editor_git_markers(
+        &mut self,
+        only_repo_idx: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(editor) = self.tabs.get(self.active_tab).cloned() else {
+            return;
+        };
+        let Some(path) = editor.read(cx).file_path().cloned() else {
+            return;
+        };
+        if let Some(repo_idx) = self.git_repo_index_for_path(&path) {
+            if only_repo_idx.is_none_or(|target| target == repo_idx) {
+                let markers = self.git_repos[repo_idx].repo.gutter_markers(&path);
+                editor.update(cx, |e, cx| e.set_git_markers(markers, cx));
+            }
         }
     }
 
@@ -601,8 +928,8 @@ impl Workbench {
         let Some(path) = path_opt else {
             return;
         };
-        if let Some(repo) = &self.git_repo {
-            let markers = repo.gutter_markers(&path);
+        if let Some(repo_idx) = self.git_repo_index_for_path(&path) {
+            let markers = self.git_repos[repo_idx].repo.gutter_markers(&path);
             editor.update(cx, |e, cx| e.set_git_markers(markers, cx));
         }
         self.ensure_lsp_for_editor(&editor, cx);
@@ -615,18 +942,22 @@ impl Workbench {
             return;
         };
         let lang_id = view.language().lsp_id();
-        let Some((bin, args)) = default_server_for_language(lang_id) else {
+        let server_key = server_key_for_language(lang_id);
+        if server_key.is_empty() {
             return;
-        };
-        if !self.lsp_clients.contains_key(lang_id) {
+        }
+        if !self.lsp_clients.contains_key(server_key) {
             let Some(root) = self.workspace_dir() else {
                 return;
             };
-            if let Ok(client) = LspClient::start(bin, args, root) {
-                self.lsp_clients.insert(lang_id.to_string(), client);
+            for (bin, args) in server_candidates_for_language(lang_id, Some(root)) {
+                if let Ok(client) = LspClient::start(&bin, args, root) {
+                    self.lsp_clients.insert(server_key.to_string(), client);
+                    break;
+                }
             }
         }
-        if let Some(client) = self.lsp_clients.get(lang_id) {
+        if let Some(client) = self.lsp_clients.get(server_key) {
             client.did_open(&path, lang_id, &view.buffer_text());
         }
     }
@@ -639,7 +970,8 @@ impl Workbench {
             let v = editor.read(cx);
             (v.file_path().cloned(), v.language().lsp_id())
         };
-        if let (Some(path), Some(client)) = (path_opt, self.lsp_clients.get(lang_id)) {
+        let server_key = server_key_for_language(lang_id);
+        if let (Some(path), Some(client)) = (path_opt, self.lsp_clients.get(server_key)) {
             let diags = client.diagnostics_for(&path);
             editor.update(cx, |e, cx| e.set_diagnostics(diags, cx));
         }
@@ -700,7 +1032,11 @@ impl Workbench {
             cx.notify();
             return;
         }
-        let editor = cx.new(|cx| EditorView::new(Some(path), window, cx));
+        let editor = cx.new(|cx| {
+            let mut e = EditorView::new(Some(path), window, cx);
+            e.font_scale = self.editor_font_scale;
+            e
+        });
         self.tabs.push(editor.clone());
         self.track_editor(editor, cx);
         self.active_tab = self.tabs.len() - 1;
@@ -708,6 +1044,7 @@ impl Workbench {
         self.focus_active_editor(window, cx);
         self.refresh_active_editor_decorations(cx);
         self.sync_title(window, cx);
+        self.save_session(cx);
         cx.notify();
     }
 
@@ -726,6 +1063,9 @@ impl Workbench {
         if idx >= self.tabs.len() {
             return;
         }
+        if let Some(path) = self.tabs[idx].read(cx).file_path().cloned() {
+            self.closed_tabs.push(path);
+        }
         self.tabs.remove(idx);
         if self.tabs.is_empty() {
             self.active_tab = 0;
@@ -735,6 +1075,7 @@ impl Workbench {
         self.focus_active_editor(window, cx);
         self.refresh_active_editor_decorations(cx);
         self.sync_title(window, cx);
+        self.save_session(cx);
         cx.notify();
     }
 
@@ -745,6 +1086,7 @@ impl Workbench {
             self.focus_active_editor(window, cx);
             self.refresh_active_editor_decorations(cx);
             self.sync_title(window, cx);
+            self.save_session(cx);
             cx.notify();
         }
     }
@@ -844,19 +1186,10 @@ impl Workbench {
                 return;
             }
         };
-        let watcher = WorkspaceWatcher::watch(tree.root()).ok();
-        let git_repo = GitRepo::discover(&root);
-        let git_status = git_repo.as_ref().map(GitRepo::status).unwrap_or_default();
-
         self.file_tree = Some(tree);
-        self.watcher = watcher;
-        self.git_repo = git_repo;
-        self.git_status = git_status;
-        self.git_commit_msg.clear();
         self.git_diff = None;
         self.diff_open = false;
-        self.git_feedback = None;
-        self.git_confirm_discard = None;
+        self.git_init_feedback = None;
         self.selected_tree_path = None;
         self.explorer_scroll_row = 0;
         self.explorer_prompt = None;
@@ -864,6 +1197,8 @@ impl Workbench {
         self.global_search_results.clear();
         self.tabs.clear();
         self.editor_subs.clear();
+
+        self.start_background_workspace_load(root, cx);
 
         let editor = cx.new(|cx| EditorView::new(None, window, cx));
         self.tabs.push(editor.clone());
@@ -895,9 +1230,11 @@ impl Workbench {
         let Some(tree) = &mut self.file_tree else {
             return;
         };
+        let mut changed_paths = Vec::new();
         match prompt {
             ExplorerPrompt::NewFile { parent, value } => match tree.create_file(&parent, &value) {
                 Ok(path) => {
+                    changed_paths.push(path.clone());
                     self.selected_tree_path = Some(path.clone());
                     self.open_or_focus_file(path, window, cx);
                 }
@@ -906,17 +1243,24 @@ impl Workbench {
             ExplorerPrompt::NewFolder { parent, value } => match tree.create_dir(&parent, &value) {
                 Ok(path) => {
                     tree.expand_dir(&path);
+                    changed_paths.push(path.clone());
                     self.selected_tree_path = Some(path);
                 }
                 Err(err) => self.notice = Some(format!("New folder failed: {err}")),
             },
             ExplorerPrompt::Rename { target, value } => match tree.rename(&target, &value) {
-                Ok(new_path) => self.selected_tree_path = Some(new_path),
+                Ok(new_path) => {
+                    changed_paths.push(target);
+                    changed_paths.push(new_path.clone());
+                    self.selected_tree_path = Some(new_path);
+                }
                 Err(err) => self.notice = Some(format!("Rename failed: {err}")),
             },
         }
         self.clamp_explorer_scroll();
-        self.refresh_git(cx);
+        if !changed_paths.is_empty() {
+            self.refresh_git_for_paths(&changed_paths, cx);
+        }
         self.focus_active_editor(window, cx);
         cx.notify();
     }
@@ -934,7 +1278,7 @@ impl Workbench {
             Ok(()) => {
                 self.selected_tree_path = None;
                 self.clamp_explorer_scroll();
-                self.refresh_git(cx);
+                self.refresh_git_for_path(&target, cx);
                 self.notice = Some("Deleted".to_string());
             }
             Err(err) => self.notice = Some(format!("Delete failed: {err}")),
@@ -982,6 +1326,52 @@ impl Workbench {
             "workbench.action.gotoLine" => {
                 self.open_palette(PaletteMode::GoToLine, window, cx);
             }
+            "workbench.action.gotoSymbol" => {
+                if let Some(editor) = self.tabs.get(self.active_tab) {
+                    let v = editor.read(cx);
+                    self.symbol_items = extract_symbols(&v.buffer_text(), v.language());
+                } else {
+                    self.symbol_items.clear();
+                }
+                self.open_palette(PaletteMode::GoToSymbol, window, cx);
+            }
+            "workbench.actions.view.problems" => {
+                let mut problems = Vec::new();
+                for client in self.lsp_clients.values() {
+                    problems.extend(client.all_diagnostics());
+                }
+                problems.sort_by(|a, b| {
+                    a.0.cmp(&b.0)
+                        .then_with(|| a.1.line.cmp(&b.1.line))
+                        .then_with(|| a.1.start_col.cmp(&b.1.start_col))
+                });
+                self.problem_items = problems;
+                self.open_palette(PaletteMode::Problems, window, cx);
+            }
+            "workbench.action.zoomIn" => {
+                self.editor_font_scale = (self.editor_font_scale + 0.1).clamp(0.6, 2.2);
+                for editor in self.tabs.clone() {
+                    editor.update(cx, |e, cx| e.set_font_scale(self.editor_font_scale, cx));
+                }
+                self.notice = Some(format!("Zoom: {}%", (self.editor_font_scale * 100.0).round() as i32));
+                cx.notify();
+            }
+            "workbench.action.zoomOut" => {
+                self.editor_font_scale = (self.editor_font_scale - 0.1).clamp(0.6, 2.2);
+                for editor in self.tabs.clone() {
+                    editor.update(cx, |e, cx| e.set_font_scale(self.editor_font_scale, cx));
+                }
+                self.notice = Some(format!("Zoom: {}%", (self.editor_font_scale * 100.0).round() as i32));
+                cx.notify();
+            }
+            "workbench.action.zoomReset" => {
+                self.editor_font_scale = 1.0;
+                for editor in self.tabs.clone() {
+                    editor.update(cx, |e, cx| e.set_font_scale(1.0, cx));
+                }
+                self.notice = Some("Zoom: 100%".to_string());
+                cx.notify();
+            }
             "workbench.action.selectKeymap" => {
                 self.open_palette(PaletteMode::KeymapPreset, window, cx);
             }
@@ -1020,9 +1410,14 @@ impl Workbench {
             "workbench.action.terminal.kill" => {
                 self.kill_terminal(self.active_terminal, window, cx);
             }
+            "workbench.action.terminal.clear" => {
+                if let Some(term) = self.terminals.get_mut(self.active_terminal) {
+                    let _ = term.write_input(b"\x0c");
+                    cx.notify();
+                }
+            }
             "git.refresh" => {
-                self.git_feedback = None;
-                self.refresh_git(cx);
+                self.rediscover_and_refresh_git(cx);
                 cx.notify();
             }
             "git.stageAll" => {
@@ -1112,18 +1507,139 @@ impl Workbench {
                             v.buffer_text(),
                         )
                     };
-                    if let (Some(path), Some(client)) = (path_opt, self.lsp_clients.get(lang_id)) {
+                    let server_key = server_key_for_language(lang_id);
+                    if let (Some(path), Some(client)) =
+                        (path_opt, self.lsp_clients.get(server_key))
+                    {
                         client.did_change(&path, &text);
                         client.did_save(&path);
                     }
-                    self.refresh_git(cx);
                     self.sync_title(window, cx);
                     cx.notify();
                 }
             }
+            "workbench.action.files.saveAll" => {
+                for editor in self.tabs.clone() {
+                    if editor.read(cx).file_path().is_some() {
+                        editor.update(cx, |e, cx| e.save_file(window, cx));
+                        let (path_opt, lang_id, text) = {
+                            let v = editor.read(cx);
+                            (
+                                v.file_path().cloned(),
+                                v.language().lsp_id(),
+                                v.buffer_text(),
+                            )
+                        };
+                        let server_key = server_key_for_language(lang_id);
+                        if let (Some(path), Some(client)) =
+                            (path_opt, self.lsp_clients.get(server_key))
+                        {
+                            client.did_change(&path, &text);
+                            client.did_save(&path);
+                        }
+                    }
+                }
+                self.sync_title(window, cx);
+                self.notice = Some("Saved all open files".to_string());
+                cx.notify();
+            }
             "workbench.action.closeActiveEditor" => {
                 let idx = self.active_tab;
                 self.close_tab(idx, window, cx);
+            }
+            "workbench.action.closeAllEditors" => {
+                for editor in &self.tabs {
+                    if let Some(path) = editor.read(cx).file_path().cloned() {
+                        self.closed_tabs.push(path);
+                    }
+                }
+                self.tabs.clear();
+                self.editor_subs.clear();
+                self.active_tab = 0;
+                self.focus_active_editor(window, cx);
+                self.sync_title(window, cx);
+                cx.notify();
+            }
+            "workbench.action.reopenClosedEditor" => {
+                if let Some(path) = self.closed_tabs.pop() {
+                    self.open_or_focus_file(path, window, cx);
+                }
+            }
+            "workbench.action.splitEditor" => {
+                if self.split_editor.is_some() {
+                    self.split_editor = None;
+                    self.focus_active_editor(window, cx);
+                } else {
+                    let path = self
+                        .tabs
+                        .get(self.active_tab)
+                        .and_then(|e| e.read(cx).file_path().cloned());
+                    let scale = self.editor_font_scale;
+                    let split = cx.new(|cx| {
+                        let mut e = EditorView::new(path, window, cx);
+                        e.font_scale = scale;
+                        e
+                    });
+                    let fh = split.read(cx).focus_handle(cx);
+                    self.split_editor = Some(split);
+                    self.input_focus = InputFocus::Editor;
+                    window.focus(&fh, cx);
+                }
+                cx.notify();
+            }
+            "workbench.action.focusFirstEditorGroup" => {
+                self.focus_active_editor(window, cx);
+                cx.notify();
+            }
+            "workbench.action.focusSecondEditorGroup" => {
+                if let Some(split) = &self.split_editor {
+                    let fh = split.read(cx).focus_handle(cx);
+                    self.input_focus = InputFocus::Editor;
+                    window.focus(&fh, cx);
+                    cx.notify();
+                }
+            }
+            "workbench.action.toggleZenMode" => {
+                if let Some((left, right, term)) = self.zen_restore.take() {
+                    self.left_open = left;
+                    self.right_open = right;
+                    self.terminal_open = term;
+                } else {
+                    self.zen_restore = Some((self.left_open, self.right_open, self.terminal_open));
+                    self.left_open = false;
+                    self.right_open = false;
+                    self.terminal_open = false;
+                }
+                self.focus_active_editor(window, cx);
+                cx.notify();
+            }
+            "copyFilePath" => {
+                if let Some(path) = self
+                    .tabs
+                    .get(self.active_tab)
+                    .and_then(|e| e.read(cx).file_path().cloned())
+                {
+                    let s = path.display().to_string();
+                    cx.write_to_clipboard(ClipboardItem::new_string(s.clone()));
+                    self.notice = Some(format!("Copied: {s}"));
+                    cx.notify();
+                }
+            }
+            "copyRelativeFilePath" => {
+                if let Some(path) = self
+                    .tabs
+                    .get(self.active_tab)
+                    .and_then(|e| e.read(cx).file_path().cloned())
+                {
+                    let rel = self
+                        .workspace_dir()
+                        .and_then(|root| path.strip_prefix(root).ok())
+                        .unwrap_or(path.as_path());
+                    let s = rel.display().to_string();
+                    cx.write_to_clipboard(ClipboardItem::new_string(s.clone()));
+                    self.notice = Some(format!("Copied: {s}"));
+                    cx.notify();
+                }
             }
             "workbench.action.nextEditor" => {
                 if !self.tabs.is_empty() {
@@ -1141,6 +1657,15 @@ impl Workbench {
                     self.switch_tab(prev, window, cx);
                 }
             }
+            "workbench.action.openEditorAtIndex1" => self.switch_tab(0, window, cx),
+            "workbench.action.openEditorAtIndex2" => self.switch_tab(1, window, cx),
+            "workbench.action.openEditorAtIndex3" => self.switch_tab(2, window, cx),
+            "workbench.action.openEditorAtIndex4" => self.switch_tab(3, window, cx),
+            "workbench.action.openEditorAtIndex5" => self.switch_tab(4, window, cx),
+            "workbench.action.openEditorAtIndex6" => self.switch_tab(5, window, cx),
+            "workbench.action.openEditorAtIndex7" => self.switch_tab(6, window, cx),
+            "workbench.action.openEditorAtIndex8" => self.switch_tab(7, window, cx),
+            "workbench.action.openEditorAtIndex9" => self.switch_tab(8, window, cx),
             // Phase 8: In-file Find / Replace
             "actions.find" => {
                 self.find_open = true;
@@ -1156,18 +1681,29 @@ impl Workbench {
                 window.focus(&self.focus_handle, cx);
                 cx.notify();
             }
+            "editor.action.nextMatchFindAction" => {
+                self.with_active_editor(window, cx, |e, w, cx| e.find_step(false, w, cx));
+            }
+            "editor.action.previousMatchFindAction" => {
+                self.with_active_editor(window, cx, |e, w, cx| e.find_step(true, w, cx));
+            }
             // Phase 7: LSP Go to Definition & Completion
             "editor.action.revealDefinition" => {
                 if let Some(editor) = self.tabs.get(self.active_tab).cloned() {
-                    let (path_opt, lang_id, (ln, col)) = {
+                    let (path_opt, lang_id, text, (ln, col)) = {
                         let v = editor.read(cx);
                         (
                             v.file_path().cloned(),
                             v.language().lsp_id(),
+                            v.buffer_text(),
                             v.cursor_line_col(),
                         )
                     };
-                    if let (Some(path), Some(client)) = (path_opt, self.lsp_clients.get(lang_id)) {
+                    let server_key = server_key_for_language(lang_id);
+                    if let (Some(path), Some(client)) =
+                        (path_opt, self.lsp_clients.get(server_key))
+                    {
+                        client.did_change(&path, &text);
                         if let Some(loc) = client.definition(&path, ln - 1, col - 1) {
                             self.open_or_focus_file(loc.path, window, cx);
                             self.with_active_editor(window, cx, |e, w, cx| {
@@ -1182,27 +1718,87 @@ impl Workbench {
                     cx.notify();
                 }
             }
-            "editor.action.triggerSuggest" => {
+            "editor.action.showHover" => {
                 if let Some(editor) = self.tabs.get(self.active_tab).cloned() {
-                    let (path_opt, lang_id, (ln, col)) = {
+                    let (path_opt, lang_id, text, (ln, col), diag_msg) = {
                         let v = editor.read(cx);
                         (
                             v.file_path().cloned(),
                             v.language().lsp_id(),
+                            v.buffer_text(),
                             v.cursor_line_col(),
+                            v.diagnostic_at_cursor().map(|d| d.message.clone()),
                         )
                     };
-                    if let (Some(path), Some(client)) = (path_opt, self.lsp_clients.get(lang_id)) {
-                        let items = client.completion(&path, ln - 1, col - 1);
-                        if !items.is_empty() {
-                            self.completion_items = items;
-                            self.open_palette(PaletteMode::Completion, window, cx);
-                        } else {
-                            self.notice = Some("No completions available".to_string());
-                            cx.notify();
-                        }
+                    let server_key = server_key_for_language(lang_id);
+                    let hover = if let (Some(path), Some(client)) =
+                        (path_opt, self.lsp_clients.get(server_key))
+                    {
+                        client.did_change(&path, &text);
+                        client.hover(&path, ln - 1, col - 1)
                     } else {
-                        self.notice = Some("No LSP server active for this file".to_string());
+                        None
+                    };
+                    if let Some(doc) = hover {
+                        let first_line = doc.lines().next().unwrap_or(&doc);
+                        self.notice = Some(first_line.to_string());
+                    } else if let Some(msg) = diag_msg {
+                        self.notice = Some(msg);
+                    } else {
+                        self.notice = Some("No hover information available".to_string());
+                    }
+                    cx.notify();
+                }
+            }
+            "editor.action.rename" => {
+                if let Some(editor) = self.tabs.get(self.active_tab) {
+                    let (_, current) = editor.read(cx).word_prefix_at_cursor();
+                    self.open_palette(PaletteMode::RenameSymbol, window, cx);
+                    self.palette_query = current;
+                    cx.notify();
+                }
+            }
+            "editor.action.triggerSuggest" => {
+                if let Some(editor) = self.tabs.get(self.active_tab).cloned() {
+                    let (path_opt, lang_id, text, (ln, col), prefix, local_items) = {
+                        let v = editor.read(cx);
+                        let (_, prefix) = v.word_prefix_at_cursor();
+                        let local = v.local_completions(&prefix);
+                        (
+                            v.file_path().cloned(),
+                            v.language().lsp_id(),
+                            v.buffer_text(),
+                            v.cursor_line_col(),
+                            prefix,
+                            local,
+                        )
+                    };
+                    let server_key = server_key_for_language(lang_id);
+                    let mut items = Vec::new();
+                    let mut seen = std::collections::HashSet::new();
+                    if let (Some(path), Some(client)) =
+                        (path_opt, self.lsp_clients.get(server_key))
+                    {
+                        client.did_change(&path, &text);
+                        for item in client.completion(&path, ln - 1, col - 1) {
+                            if seen.insert(item.label.clone()) {
+                                items.push(item);
+                            }
+                        }
+                    }
+                    for item in local_items {
+                        if seen.insert(item.label.clone()) {
+                            items.push(item);
+                        }
+                    }
+                    if !items.is_empty() {
+                        self.completion_items = items;
+                        self.open_palette(PaletteMode::Completion, window, cx);
+                        self.palette_query = prefix;
+                        self.palette_selected = 0;
+                        cx.notify();
+                    } else {
+                        self.notice = Some("No completions available".to_string());
                         cx.notify();
                     }
                 }
@@ -1240,6 +1836,15 @@ impl Workbench {
             "editor.action.commentLine" => {
                 self.with_active_editor(window, cx, |e, w, cx| e.toggle_comment(w, cx))
             }
+            "editor.action.addCommentLine" => {
+                self.with_active_editor(window, cx, |e, w, cx| e.set_line_comment(true, w, cx))
+            }
+            "editor.action.removeCommentLine" => {
+                self.with_active_editor(window, cx, |e, w, cx| e.set_line_comment(false, w, cx))
+            }
+            "editor.action.blockComment" => {
+                self.with_active_editor(window, cx, |e, w, cx| e.toggle_block_comment(w, cx))
+            }
             "editor.action.insertLineAfter" => {
                 self.with_active_editor(window, cx, |e, w, cx| e.insert_line_below(w, cx))
             }
@@ -1252,17 +1857,53 @@ impl Workbench {
             "editor.action.outdentLines" => {
                 self.with_active_editor(window, cx, |e, w, cx| e.indent_lines(true, w, cx))
             }
+            "editor.action.joinLines" => {
+                self.with_active_editor(window, cx, |e, w, cx| e.join_lines(w, cx))
+            }
+            "editor.action.sortLinesAscending" => {
+                self.with_active_editor(window, cx, |e, w, cx| e.sort_lines(false, w, cx))
+            }
+            "editor.action.sortLinesDescending" => {
+                self.with_active_editor(window, cx, |e, w, cx| e.sort_lines(true, w, cx))
+            }
+            "editor.action.trimTrailingWhitespace" => {
+                self.with_active_editor(window, cx, |e, w, cx| e.trim_trailing_whitespace(w, cx))
+            }
+            "editor.action.transformToUppercase" => {
+                self.with_active_editor(window, cx, |e, w, cx| e.transform_case(true, w, cx))
+            }
+            "editor.action.transformToLowercase" => {
+                self.with_active_editor(window, cx, |e, w, cx| e.transform_case(false, w, cx))
+            }
+            "editor.action.duplicateSelection" => {
+                self.with_active_editor(window, cx, |e, w, cx| e.duplicate_selection(w, cx))
+            }
             "expandLineSelection" => {
                 self.with_active_editor(window, cx, |e, w, cx| e.expand_line_selection(w, cx))
             }
             "editor.action.addSelectionToNextFindMatch" => {
                 self.with_active_editor(window, cx, |e, w, cx| e.add_next_match(w, cx))
             }
+            "editor.action.selectHighlights" | "editor.action.changeAll" => {
+                self.with_active_editor(window, cx, |e, w, cx| e.select_all_occurrences(w, cx))
+            }
             "editor.action.insertCursorAbove" => {
                 self.with_active_editor(window, cx, |e, w, cx| e.add_cursor_above(w, cx))
             }
             "editor.action.insertCursorBelow" => {
                 self.with_active_editor(window, cx, |e, w, cx| e.add_cursor_below(w, cx))
+            }
+            "editor.action.insertCursorAtEndOfEachLineSelected" => {
+                self.with_active_editor(window, cx, |e, w, cx| e.add_cursors_to_line_ends(w, cx))
+            }
+            "editor.action.jumpToBracket" => {
+                self.with_active_editor(window, cx, |e, w, cx| e.jump_to_matching_bracket(w, cx))
+            }
+            "scrollLineUp" => {
+                self.with_active_editor(window, cx, |e, _w, cx| e.scroll_lines(-1, cx))
+            }
+            "scrollLineDown" => {
+                self.with_active_editor(window, cx, |e, _w, cx| e.scroll_lines(1, cx))
             }
             "removeSecondaryCursors" => {
                 self.with_active_editor(window, cx, |e, w, cx| e.collapse_cursors(w, cx))
@@ -1451,6 +2092,49 @@ impl Workbench {
         }
     }
 
+    fn filtered_completions(&self) -> Vec<&CompletionItem> {
+        let q = self.palette_query.trim().to_ascii_lowercase();
+        let mut matches: Vec<&CompletionItem> = if q.is_empty() {
+            self.completion_items.iter().collect()
+        } else {
+            self.completion_items
+                .iter()
+                .filter(|c| c.label.to_ascii_lowercase().contains(&q))
+                .collect()
+        };
+        if !q.is_empty() {
+            matches.sort_by(|a, b| {
+                let a_starts = a.label.to_ascii_lowercase().starts_with(&q);
+                let b_starts = b.label.to_ascii_lowercase().starts_with(&q);
+                b_starts.cmp(&a_starts)
+            });
+        }
+        matches.truncate(12);
+        matches
+    }
+
+    fn filtered_symbols(&self) -> Vec<&DocumentSymbol> {
+        let q = self.palette_query.trim().to_ascii_lowercase();
+        self.symbol_items
+            .iter()
+            .filter(|s| q.is_empty() || s.name.to_ascii_lowercase().contains(&q))
+            .take(12)
+            .collect()
+    }
+
+    fn filtered_problems(&self) -> Vec<&(PathBuf, Diagnostic)> {
+        let q = self.palette_query.trim().to_ascii_lowercase();
+        self.problem_items
+            .iter()
+            .filter(|(p, d)| {
+                q.is_empty()
+                    || d.message.to_ascii_lowercase().contains(&q)
+                    || p.to_string_lossy().to_ascii_lowercase().contains(&q)
+            })
+            .take(12)
+            .collect()
+    }
+
     fn palette_item_count(&self) -> usize {
         match self.palette_mode {
             PaletteMode::Commands => self.commands.search(&self.palette_query).len().min(12),
@@ -1459,10 +2143,12 @@ impl Workbench {
                 .as_ref()
                 .map(|t| t.search_files(&self.palette_query, 12).len())
                 .unwrap_or(0),
-            PaletteMode::GoToLine => 0,
+            PaletteMode::GoToLine | PaletteMode::RenameSymbol => 0,
+            PaletteMode::GoToSymbol => self.filtered_symbols().len(),
+            PaletteMode::Problems => self.filtered_problems().len(),
             PaletteMode::OpenFolder => self.open_folder_matches().len(),
             PaletteMode::KeymapPreset => 2,
-            PaletteMode::Completion => self.completion_items.len().min(12),
+            PaletteMode::Completion => self.filtered_completions().len(),
         }
     }
 
@@ -1491,6 +2177,39 @@ impl Workbench {
                 let (line, col) = parse_line_col(&self.palette_query);
                 self.close_palette(window, cx);
                 if let Some(line) = line {
+                    self.with_active_editor(window, cx, |e, w, cx| e.goto_line(line, col, w, cx));
+                }
+            }
+            PaletteMode::GoToSymbol => {
+                let target_line = self
+                    .filtered_symbols()
+                    .get(self.palette_selected)
+                    .map(|s| s.line);
+                self.close_palette(window, cx);
+                if let Some(line) = target_line {
+                    self.with_active_editor(window, cx, |e, w, cx| e.goto_line(line, 1, w, cx));
+                }
+            }
+            PaletteMode::RenameSymbol => {
+                let new_name = self.palette_query.trim().to_string();
+                self.close_palette(window, cx);
+                if !new_name.is_empty() {
+                    let mut count = 0;
+                    self.with_active_editor(window, cx, |e, w, cx| {
+                        count = e.rename_symbol_in_buffer(&new_name, w, cx);
+                    });
+                    self.notice = Some(format!("Renamed {count} occurrence(s) to '{new_name}'"));
+                    cx.notify();
+                }
+            }
+            PaletteMode::Problems => {
+                let chosen = self
+                    .filtered_problems()
+                    .get(self.palette_selected)
+                    .map(|(p, d)| (p.clone(), d.line + 1, d.start_col + 1));
+                self.close_palette(window, cx);
+                if let Some((path, line, col)) = chosen {
+                    self.open_or_focus_file(path, window, cx);
                     self.with_active_editor(window, cx, |e, w, cx| e.goto_line(line, col, w, cx));
                 }
             }
@@ -1524,15 +2243,13 @@ impl Workbench {
             }
             PaletteMode::Completion => {
                 let chosen = self
-                    .completion_items
+                    .filtered_completions()
                     .get(self.palette_selected)
                     .map(|c| c.label.clone());
                 self.close_palette(window, cx);
                 if let Some(label) = chosen {
                     self.with_active_editor(window, cx, |e, w, cx| {
-                        let _ = e.selections.insert(&mut e.buffer, &label);
-                        w.notify_text_input_changed(&e.focus_handle);
-                        cx.notify();
+                        e.accept_completion(&label, w, cx);
                     });
                 }
             }
@@ -1566,12 +2283,22 @@ impl Workbench {
             return;
         }
 
-        // Terminal focus: skip-shell list still goes to workbench; everything else goes to PTY!
+        if event.keystroke.key == "escape" {
+            if let Some(editor) = self.tabs.get(self.active_tab).cloned() {
+                if editor.update(cx, |e, cx| e.dismiss_inline_completions(cx)) {
+                    cx.stop_propagation();
+                    return;
+                }
+            }
+        }
+
+        // Terminal focus: only global terminal/palette shortcuts bypass the PTY so TUIs
+        // (herdr, tmux, vim, lazygit) receive Ctrl+B, Ctrl+P, F1..F12, Alt+keys, etc.
         if self.input_focus == InputFocus::Terminal && self.terminal_open {
             let mods = event.keystroke.modifiers;
             let key_lc = event.keystroke.key.to_ascii_lowercase();
-            let is_skip_shell =
-                (mods.control && matches!(key_lc.as_str(), "`" | "p" | "b")) || key_lc == "f1";
+            let is_skip_shell = (mods.control && !mods.alt && key_lc == "`")
+                || (mods.control && mods.shift && !mods.alt && key_lc == "p");
             if !is_skip_shell {
                 self.handle_terminal_key(event, cx);
                 cx.stop_propagation();
@@ -1618,27 +2345,9 @@ impl Workbench {
 
         // Git Commit message input focus
         if self.input_focus == InputFocus::GitCommit {
-            if event.keystroke.modifiers.control && event.keystroke.key == "enter" {
-                self.commit_git(cx);
+            if self.handle_commit_input_key(event, window, cx) {
                 cx.stop_propagation();
                 return;
-            }
-            let mut msg = std::mem::take(&mut self.git_commit_msg);
-            let res = Self::handle_simple_text_input(&mut msg, event);
-            self.git_commit_msg = msg;
-            match res {
-                Some("escape") => {
-                    self.focus_active_editor(window, cx);
-                    cx.notify();
-                    cx.stop_propagation();
-                    return;
-                }
-                Some("changed") => {
-                    cx.notify();
-                    cx.stop_propagation();
-                    return;
-                }
-                _ => {}
             }
         }
 
@@ -2522,6 +3231,72 @@ impl Workbench {
             )
             .child(
                 div()
+                    .id("find-case-btn")
+                    .px(px(6.0))
+                    .py(px(3.0))
+                    .cursor(CursorStyle::PointingHand)
+                    .border_1()
+                    .border_color(if self.find_case_sensitive {
+                        hsla(t.tab_active_top_border)
+                    } else {
+                        hsla(t.panel_border)
+                    })
+                    .bg(if self.find_case_sensitive {
+                        hsla(t.palette_selected_bg)
+                    } else {
+                        hsla(t.palette_input_bg)
+                    })
+                    .text_color(hsla(t.editor_fg))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _e, w, cx| {
+                            this.find_case_sensitive = !this.find_case_sensitive;
+                            let cs = this.find_case_sensitive;
+                            let ww = this.find_whole_word;
+                            let q = this.find_query.clone();
+                            this.with_active_editor(w, cx, |e, _w, cx| {
+                                e.set_find_options(cs, ww, &q, cx);
+                            });
+                            cx.notify();
+                        }),
+                    )
+                    .child("Aa"),
+            )
+            .child(
+                div()
+                    .id("find-word-btn")
+                    .px(px(6.0))
+                    .py(px(3.0))
+                    .cursor(CursorStyle::PointingHand)
+                    .border_1()
+                    .border_color(if self.find_whole_word {
+                        hsla(t.tab_active_top_border)
+                    } else {
+                        hsla(t.panel_border)
+                    })
+                    .bg(if self.find_whole_word {
+                        hsla(t.palette_selected_bg)
+                    } else {
+                        hsla(t.palette_input_bg)
+                    })
+                    .text_color(hsla(t.editor_fg))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _e, w, cx| {
+                            this.find_whole_word = !this.find_whole_word;
+                            let cs = this.find_case_sensitive;
+                            let ww = this.find_whole_word;
+                            let q = this.find_query.clone();
+                            this.with_active_editor(w, cx, |e, _w, cx| {
+                                e.set_find_options(cs, ww, &q, cx);
+                            });
+                            cx.notify();
+                        }),
+                    )
+                    .child("ab"),
+            )
+            .child(
+                div()
                     .text_color(hsla(t.muted_fg))
                     .child(format!("{match_count} match(es)")),
             );
@@ -2610,10 +3385,24 @@ impl Workbench {
             hsla(t.status_bar_bg)
         };
 
-        let branch = if self.git_status.branch.is_empty() {
-            "no-git"
-        } else {
-            self.git_status.branch.as_str()
+        let status_repo = self
+            .tabs
+            .get(self.active_tab)
+            .and_then(|e| e.read(cx).file_path().cloned())
+            .and_then(|p| self.git_repo_index_for_path(&p))
+            .and_then(|idx| self.git_repos.get(idx))
+            .or_else(|| self.git_repos.get(self.active_git_repo))
+            .or_else(|| self.git_repos.first());
+
+        let branch = match status_repo {
+            Some(r) if !r.status.branch.is_empty() => {
+                if self.git_repos.len() > 1 {
+                    format!("{}: {}", r.display_name, r.status.branch)
+                } else {
+                    r.status.branch.clone()
+                }
+            }
+            _ => "no-git".to_string(),
         };
 
         let (mut errors, mut warnings) = (0usize, 0usize);
@@ -2666,8 +3455,30 @@ impl Workbench {
             .bg(bg)
             .text_color(hsla(t.status_bar_fg))
             .text_size(px(12.0))
-            .child(left_text)
-            .child(right_text)
+            .child(
+                div()
+                    .id("status-left")
+                    .cursor(CursorStyle::PointingHand)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _e, w, cx| {
+                            this.execute_command("workbench.actions.view.problems", w, cx);
+                        }),
+                    )
+                    .child(left_text),
+            )
+            .child(
+                div()
+                    .id("status-right")
+                    .cursor(CursorStyle::PointingHand)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _e, w, cx| {
+                            this.execute_command("workbench.action.gotoLine", w, cx);
+                        }),
+                    )
+                    .child(right_text),
+            )
     }
 
     fn render_command_palette(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -2676,6 +3487,9 @@ impl Workbench {
             PaletteMode::Commands => ("> ", "> Type a command (Up/Down, Enter, Esc)..."),
             PaletteMode::QuickOpen => ("", "Search files by name (Ctrl+P)..."),
             PaletteMode::GoToLine => (":", ":line or :line:col (Enter to jump)..."),
+            PaletteMode::GoToSymbol => ("@ ", "@ Filter symbols in file (Ctrl+Shift+O)..."),
+            PaletteMode::RenameSymbol => ("Rename → ", "Type new symbol name (Enter to rename)..."),
+            PaletteMode::Problems => ("", "Filter problems / diagnostics (Ctrl+Shift+M)..."),
             PaletteMode::OpenFolder => (
                 "",
                 "Open folder: type or pick a path (Enter to open, Esc to cancel)",
@@ -2785,6 +3599,138 @@ impl Workbench {
                         .child("Type a line number (e.g. 42 or 42:10) and press Enter."),
                 );
             }
+            PaletteMode::RenameSymbol => {
+                list = list.child(
+                    div()
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .text_size(px(12.0))
+                        .text_color(hsla(t.muted_fg))
+                        .child("Press Enter to rename all matching whole-word occurrences in this file."),
+                );
+            }
+            PaletteMode::GoToSymbol => {
+                let syms = self.filtered_symbols();
+                if syms.is_empty() {
+                    list = list.child(
+                        div()
+                            .px(px(12.0))
+                            .py(px(8.0))
+                            .text_size(px(12.0))
+                            .text_color(hsla(t.muted_fg))
+                            .child("No symbols found in active file."),
+                    );
+                }
+                for (idx, sym) in syms.into_iter().enumerate() {
+                    let selected = idx == self.palette_selected;
+                    let line = sym.line;
+                    list = list.child(
+                        div()
+                            .id(("palette-sym", idx))
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .cursor(CursorStyle::PointingHand)
+                            .bg(if selected {
+                                hsla(t.palette_selected_bg)
+                            } else {
+                                hsla(t.palette_bg)
+                            })
+                            .text_size(px(13.0))
+                            .text_color(hsla(t.editor_fg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _e, w, cx| {
+                                    this.close_palette(w, cx);
+                                    this.with_active_editor(w, cx, |e, w, cx| {
+                                        e.goto_line(line, 1, w, cx)
+                                    });
+                                }),
+                            )
+                            .child(format!("{}  {}", sym.kind, sym.name))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(hsla(t.muted_fg))
+                                    .child(format!("Ln {line}")),
+                            ),
+                    );
+                }
+            }
+            PaletteMode::Problems => {
+                let probs = self.filtered_problems();
+                if probs.is_empty() {
+                    list = list.child(
+                        div()
+                            .px(px(12.0))
+                            .py(px(8.0))
+                            .text_size(px(12.0))
+                            .text_color(hsla(t.muted_fg))
+                            .child("No problems detected by active LSP servers."),
+                    );
+                }
+                for (idx, (path, diag)) in probs.into_iter().enumerate() {
+                    let selected = idx == self.palette_selected;
+                    let target_path = path.clone();
+                    let line = diag.line + 1;
+                    let col = diag.start_col + 1;
+                    let file_name = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let badge_color = match diag.severity {
+                        DiagnosticSeverity::Error => rgb(0xf48771),
+                        DiagnosticSeverity::Warning => rgb(0xcca700),
+                        _ => rgb(0x75beff),
+                    };
+                    list = list.child(
+                        div()
+                            .id(("palette-prob", idx))
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .cursor(CursorStyle::PointingHand)
+                            .bg(if selected {
+                                hsla(t.palette_selected_bg)
+                            } else {
+                                hsla(t.palette_bg)
+                            })
+                            .text_size(px(12.0))
+                            .text_color(hsla(t.editor_fg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _e, w, cx| {
+                                    this.close_palette(w, cx);
+                                    this.open_or_focus_file(target_path.clone(), w, cx);
+                                    this.with_active_editor(w, cx, |e, w, cx| {
+                                        e.goto_line(line, col, w, cx)
+                                    });
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_color(badge_color)
+                                    .child(diag.message.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(11.0))
+                                    .text_color(hsla(t.muted_fg))
+                                    .child(format!("{file_name}:{line}")),
+                            ),
+                    );
+                }
+            }
             PaletteMode::OpenFolder => {
                 list = list.child(
                     div()
@@ -2891,7 +3837,7 @@ impl Workbench {
                 }
             }
             PaletteMode::Completion => {
-                for (idx, item) in self.completion_items.iter().take(12).enumerate() {
+                for (idx, item) in self.filtered_completions().into_iter().enumerate() {
                     let selected = idx == self.palette_selected;
                     let label = item.label.clone();
                     let detail = item.detail.clone().unwrap_or_default();
@@ -2916,9 +3862,7 @@ impl Workbench {
                                 cx.listener(move |this, _e, w, cx| {
                                     this.close_palette(w, cx);
                                     this.with_active_editor(w, cx, |e, w, cx| {
-                                        let _ = e.selections.insert(&mut e.buffer, &label);
-                                        w.notify_text_input_changed(&e.focus_handle);
-                                        cx.notify();
+                                        e.accept_completion(&label, w, cx);
                                     });
                                 }),
                             )
@@ -2987,6 +3931,55 @@ impl Render for Workbench {
             .bg(hsla(t.editor_bg))
             .child(self.render_tabs_bar(cx));
 
+        // Breadcrumbs bar (file path segments + active cursor diagnostic)
+        if !self.diff_open {
+            if let Some(editor) = self.tabs.get(self.active_tab) {
+                let view = editor.read(cx);
+                let crumb = if let Some(path) = view.file_path() {
+                    let rel = self
+                        .workspace_dir()
+                        .and_then(|root| path.strip_prefix(root).ok())
+                        .unwrap_or(path.as_path());
+                    rel.components()
+                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .join(" › ")
+                } else {
+                    view.title()
+                };
+                let cursor_diag = view.diagnostic_at_cursor().map(|d| (d.severity, d.message.clone()));
+                center = center.child(
+                    div()
+                        .h(px(22.0))
+                        .w_full()
+                        .px(px(12.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .flex_shrink_0()
+                        .bg(hsla(t.editor_bg))
+                        .border_b_1()
+                        .border_color(hsla(t.panel_border))
+                        .text_size(px(11.0))
+                        .text_color(hsla(t.muted_fg))
+                        .child(crumb)
+                        .children(cursor_diag.map(|(sev, msg)| {
+                            let color = match sev {
+                                DiagnosticSeverity::Error => rgb(0xf48771),
+                                DiagnosticSeverity::Warning => rgb(0xcca700),
+                                _ => rgb(0x75beff),
+                            };
+                            div()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_color(color)
+                                .child(msg)
+                        })),
+                );
+            }
+        }
+
         if self.find_open && !self.diff_open {
             center = center.child(self.render_find_bar(cx));
         }
@@ -2994,19 +3987,92 @@ impl Render for Workbench {
         if self.diff_open && self.git_diff.is_some() {
             center = center.child(self.render_diff_editor(cx));
         } else if let Some(active_editor) = self.tabs.get(self.active_tab).cloned() {
-            center = center.child(
-                div()
-                    .flex_1()
-                    .w_full()
-                    .overflow_hidden()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _e, _w, _cx| {
-                            this.input_focus = InputFocus::Editor;
-                        }),
+            let mut editor_row = div()
+                .flex_1()
+                .w_full()
+                .flex()
+                .flex_row()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .overflow_hidden()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _e, _w, _cx| {
+                                this.input_focus = InputFocus::Editor;
+                            }),
+                        )
+                        .child(active_editor),
+                );
+
+            if let Some(split) = self.split_editor.clone() {
+                let split_title = split.read(cx).title();
+                editor_row = editor_row
+                    .child(
+                        div()
+                            .w(px(2.0))
+                            .h_full()
+                            .flex_shrink_0()
+                            .bg(hsla(t.panel_border)),
                     )
-                    .child(active_editor),
-            );
+                    .child(
+                        div()
+                            .flex_1()
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h(px(24.0))
+                                    .w_full()
+                                    .px(px(10.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .flex_shrink_0()
+                                    .bg(hsla(t.tabs_bg))
+                                    .border_b_1()
+                                    .border_color(hsla(t.panel_border))
+                                    .text_size(px(11.0))
+                                    .text_color(hsla(t.tab_active_fg))
+                                    .child(format!("Split · {split_title}"))
+                                    .child(
+                                        div()
+                                            .id("split-close")
+                                            .cursor(CursorStyle::PointingHand)
+                                            .px(px(4.0))
+                                            .text_color(hsla(t.muted_fg))
+                                            .hover(|s| s.text_color(hsla(t.tab_active_fg)))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _e, w, cx| {
+                                                    this.split_editor = None;
+                                                    this.focus_active_editor(w, cx);
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child("×"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .w_full()
+                                    .overflow_hidden()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _e, _w, _cx| {
+                                            this.input_focus = InputFocus::Editor;
+                                        }),
+                                    )
+                                    .child(split),
+                            ),
+                    );
+            }
+            center = center.child(editor_row);
         } else {
             center = center.child(
                 div()

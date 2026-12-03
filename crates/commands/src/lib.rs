@@ -208,6 +208,16 @@ pub const BUILTIN_COMMANDS: &[CommandMeta] = &[
         "Terminal",
         "Kill the Active Terminal Instance",
     ),
+    CommandMeta::new(
+        "workbench.action.terminal.clear",
+        "Terminal",
+        "Clear Terminal",
+    ),
+    CommandMeta::new(
+        "workbench.action.focusSecondEditorGroup",
+        "View",
+        "Focus Second Editor Group",
+    ),
     CommandMeta::new("git.refresh", "Git", "Refresh"),
     CommandMeta::new("git.stageAll", "Git", "Stage All Changes"),
     CommandMeta::new("git.unstageAll", "Git", "Unstage All Changes"),
@@ -232,13 +242,41 @@ pub const BUILTIN_COMMANDS: &[CommandMeta] = &[
     ),
     CommandMeta::new("workbench.action.files.openFolder", "File", "Open Folder"),
     CommandMeta::new("workbench.action.files.save", "File", "Save"),
+    CommandMeta::new("workbench.action.files.saveAll", "File", "Save All"),
     CommandMeta::new("workbench.action.closeActiveEditor", "View", "Close Editor"),
+    CommandMeta::new("workbench.action.closeAllEditors", "View", "Close All Editors"),
+    CommandMeta::new(
+        "workbench.action.reopenClosedEditor",
+        "View",
+        "Reopen Closed Editor",
+    ),
     CommandMeta::new("workbench.action.splitEditor", "View", "Split Editor"),
     CommandMeta::new("workbench.action.nextEditor", "View", "Open Next Editor"),
     CommandMeta::new(
         "workbench.action.previousEditor",
         "View",
         "Open Previous Editor",
+    ),
+    CommandMeta::new("workbench.action.openEditorAtIndex1", "View", "Open Editor 1"),
+    CommandMeta::new("workbench.action.openEditorAtIndex2", "View", "Open Editor 2"),
+    CommandMeta::new("workbench.action.openEditorAtIndex3", "View", "Open Editor 3"),
+    CommandMeta::new("workbench.action.openEditorAtIndex4", "View", "Open Editor 4"),
+    CommandMeta::new("workbench.action.openEditorAtIndex5", "View", "Open Editor 5"),
+    CommandMeta::new("workbench.action.openEditorAtIndex6", "View", "Open Editor 6"),
+    CommandMeta::new("workbench.action.openEditorAtIndex7", "View", "Open Editor 7"),
+    CommandMeta::new("workbench.action.openEditorAtIndex8", "View", "Open Editor 8"),
+    CommandMeta::new("workbench.action.openEditorAtIndex9", "View", "Open Editor 9"),
+    CommandMeta::new(
+        "workbench.action.focusFirstEditorGroup",
+        "View",
+        "Focus First Editor Group",
+    ),
+    CommandMeta::new("workbench.action.toggleZenMode", "View", "Toggle Zen Mode"),
+    CommandMeta::new("copyFilePath", "File", "Copy Path of Active File"),
+    CommandMeta::new(
+        "copyRelativeFilePath",
+        "File",
+        "Copy Relative Path of Active File",
     ),
     // Editor — basic & clipboard
     CommandMeta::new("undo", "Edit", "Undo"),
@@ -247,7 +285,7 @@ pub const BUILTIN_COMMANDS: &[CommandMeta] = &[
     CommandMeta::new("editor.action.clipboardCutAction", "Edit", "Cut"),
     CommandMeta::new("editor.action.clipboardPasteAction", "Edit", "Paste"),
     CommandMeta::new("editor.action.selectAll", "Selection", "Select All"),
-    // Editor — lines & multi-cursor
+    // Editor — lines, comments & multi-cursor
     CommandMeta::new("editor.action.deleteLines", "Edit", "Delete Line"),
     CommandMeta::new("editor.action.moveLinesUpAction", "Edit", "Move Line Up"),
     CommandMeta::new(
@@ -262,6 +300,13 @@ pub const BUILTIN_COMMANDS: &[CommandMeta] = &[
         "Copy Line Down",
     ),
     CommandMeta::new("editor.action.commentLine", "Edit", "Toggle Line Comment"),
+    CommandMeta::new("editor.action.addCommentLine", "Edit", "Add Line Comment"),
+    CommandMeta::new(
+        "editor.action.removeCommentLine",
+        "Edit",
+        "Remove Line Comment",
+    ),
+    CommandMeta::new("editor.action.blockComment", "Edit", "Toggle Block Comment"),
     CommandMeta::new("editor.action.insertLineAfter", "Edit", "Insert Line Below"),
     CommandMeta::new(
         "editor.action.insertLineBefore",
@@ -270,12 +315,49 @@ pub const BUILTIN_COMMANDS: &[CommandMeta] = &[
     ),
     CommandMeta::new("editor.action.indentLines", "Edit", "Indent Line"),
     CommandMeta::new("editor.action.outdentLines", "Edit", "Outdent Line"),
+    CommandMeta::new("editor.action.joinLines", "Edit", "Join Lines"),
+    CommandMeta::new(
+        "editor.action.sortLinesAscending",
+        "Edit",
+        "Sort Lines Ascending",
+    ),
+    CommandMeta::new(
+        "editor.action.sortLinesDescending",
+        "Edit",
+        "Sort Lines Descending",
+    ),
+    CommandMeta::new(
+        "editor.action.trimTrailingWhitespace",
+        "Edit",
+        "Trim Trailing Whitespace",
+    ),
+    CommandMeta::new(
+        "editor.action.transformToUppercase",
+        "Transform",
+        "Transform to Uppercase",
+    ),
+    CommandMeta::new(
+        "editor.action.transformToLowercase",
+        "Transform",
+        "Transform to Lowercase",
+    ),
+    CommandMeta::new(
+        "editor.action.duplicateSelection",
+        "Selection",
+        "Duplicate Selection",
+    ),
     CommandMeta::new("expandLineSelection", "Selection", "Expand Line Selection"),
     CommandMeta::new(
         "editor.action.addSelectionToNextFindMatch",
         "Selection",
         "Add Selection To Next Find Match",
     ),
+    CommandMeta::new(
+        "editor.action.selectHighlights",
+        "Selection",
+        "Select All Occurrences of Find Match",
+    ),
+    CommandMeta::new("editor.action.changeAll", "Edit", "Change All Occurrences"),
     CommandMeta::new(
         "editor.action.insertCursorAbove",
         "Selection",
@@ -287,17 +369,40 @@ pub const BUILTIN_COMMANDS: &[CommandMeta] = &[
         "Add Cursor Below",
     ),
     CommandMeta::new(
+        "editor.action.insertCursorAtEndOfEachLineSelected",
+        "Selection",
+        "Add Cursors to Line Ends",
+    ),
+    CommandMeta::new(
         "removeSecondaryCursors",
         "Selection",
         "Remove Secondary Cursors",
     ),
+    CommandMeta::new("editor.action.jumpToBracket", "Go", "Go to Bracket"),
+    CommandMeta::new("scrollLineUp", "View", "Scroll Line Up"),
+    CommandMeta::new("scrollLineDown", "View", "Scroll Line Down"),
     // Search & LSP
     CommandMeta::new("actions.find", "Edit", "Find"),
     CommandMeta::new("editor.action.startFindReplaceAction", "Edit", "Replace"),
+    CommandMeta::new("editor.action.nextMatchFindAction", "Edit", "Find Next"),
+    CommandMeta::new(
+        "editor.action.previousMatchFindAction",
+        "Edit",
+        "Find Previous",
+    ),
     CommandMeta::new("editor.action.revealDefinition", "Go", "Go to Definition"),
+    CommandMeta::new("editor.action.showHover", "Edit", "Show Hover"),
     CommandMeta::new("editor.action.rename", "Edit", "Rename Symbol"),
     CommandMeta::new("editor.action.quickFix", "Edit", "Quick Fix..."),
     CommandMeta::new("editor.action.triggerSuggest", "Edit", "Trigger Suggest"),
+    CommandMeta::new(
+        "workbench.actions.view.problems",
+        "View",
+        "Toggle Problems Panel",
+    ),
+    CommandMeta::new("workbench.action.zoomIn", "View", "Zoom In"),
+    CommandMeta::new("workbench.action.zoomOut", "View", "Zoom Out"),
+    CommandMeta::new("workbench.action.zoomReset", "View", "Reset Zoom"),
     // Preferences
     CommandMeta::new(
         "workbench.action.selectKeymap",

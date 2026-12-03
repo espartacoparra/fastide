@@ -44,13 +44,78 @@ pub struct CompletionItem {
     pub detail: Option<String>,
 }
 
+/// Canonical server pool key so related language IDs (e.g. ts/tsx/js/jsx)
+/// share a single LSP process just like VS Code.
+pub fn server_key_for_language(lang_id: &str) -> &'static str {
+    match lang_id {
+        "typescript" | "typescriptreact" | "javascript" | "javascriptreact" => "ts_js",
+        "html" => "html",
+        "css" | "scss" | "less" => "css",
+        "json" | "jsonc" => "json",
+        "rust" => "rust",
+        "python" => "python",
+        "go" => "go",
+        _ => "",
+    }
+}
+
+/// Ordered candidate LSP server commands for `lang_id`, checking workspace-local
+/// `node_modules/.bin` before global `PATH`.
+pub fn server_candidates_for_language(
+    lang_id: &str,
+    workspace_root: Option<&Path>,
+) -> Vec<(String, &'static [&'static str])> {
+    let specs: &[(&str, &[&str], bool)] = match lang_id {
+        "typescript" | "typescriptreact" | "javascript" | "javascriptreact" => &[
+            ("vtsls", &["--stdio"], true),
+            ("typescript-language-server", &["--stdio"], true),
+        ],
+        "html" => &[
+            ("vscode-html-language-server", &["--stdio"], true),
+            ("superhtml", &["lsp"], false),
+        ],
+        "css" | "scss" | "less" => &[("vscode-css-language-server", &["--stdio"], true)],
+        "json" | "jsonc" => &[("vscode-json-language-server", &["--stdio"], true)],
+        "rust" => &[("rust-analyzer", &[], false)],
+        "python" => &[
+            ("basedpyright-langserver", &["--stdio"], false),
+            ("pyright-langserver", &["--stdio"], false),
+            ("pylsp", &[], false),
+        ],
+        "go" => &[("gopls", &[], false)],
+        _ => &[],
+    };
+
+    let mut out = Vec::new();
+    if let Some(root) = workspace_root {
+        let local_bin = root.join("node_modules").join(".bin");
+        for &(bin, args, check_node_modules) in specs {
+            if check_node_modules {
+                let candidate = local_bin.join(bin);
+                if candidate.is_file() {
+                    out.push((candidate.to_string_lossy().into_owned(), args));
+                }
+            }
+        }
+    }
+    for &(bin, args, _) in specs {
+        out.push((bin.to_string(), args));
+    }
+    out
+}
+
 /// Maps a language ID to its default LSP server binary + args.
 pub fn default_server_for_language(
     lang_id: &str,
 ) -> Option<(&'static str, &'static [&'static str])> {
     match lang_id {
         "rust" => Some(("rust-analyzer", &[])),
-        "typescript" | "javascript" => Some(("typescript-language-server", &["--stdio"])),
+        "typescript" | "typescriptreact" | "javascript" | "javascriptreact" => {
+            Some(("typescript-language-server", &["--stdio"]))
+        }
+        "html" => Some(("vscode-html-language-server", &["--stdio"])),
+        "css" | "scss" | "less" => Some(("vscode-css-language-server", &["--stdio"])),
+        "json" | "jsonc" => Some(("vscode-json-language-server", &["--stdio"])),
         "python" => Some(("pyright-langserver", &["--stdio"])),
         "go" => Some(("gopls", &[])),
         _ => None,
@@ -175,6 +240,10 @@ impl LspClient {
 
         // Fire-and-forget initialize + initialized handshake (non-blocking for startup budget)
         let root_uri = path_to_uri(root_dir);
+        let root_name = root_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("workspace");
         let _ = client.send_raw(&json!({
             "jsonrpc": "2.0",
             "id": client.next_id.fetch_add(1, Ordering::Relaxed),
@@ -182,6 +251,7 @@ impl LspClient {
             "params": {
                 "processId": std::process::id(),
                 "rootUri": root_uri,
+                "workspaceFolders": [{ "uri": root_uri, "name": root_name }],
                 "capabilities": {
                     "textDocument": {
                         "completion": { "completionItem": { "snippetSupport": false } },
@@ -293,7 +363,7 @@ impl LspClient {
         items
             .map(|arr| {
                 arr.iter()
-                    .take(20)
+                    .take(40)
                     .filter_map(|item| {
                         Some(CompletionItem {
                             label: item.get("label")?.as_str()?.to_string(),
@@ -306,6 +376,55 @@ impl LspClient {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    pub fn hover(&self, path: &Path, line: usize, col: usize) -> Option<String> {
+        let resp = self
+            .request(
+                "textDocument/hover",
+                json!({
+                    "textDocument": { "uri": path_to_uri(path) },
+                    "position": { "line": line, "character": col }
+                }),
+                std::time::Duration::from_millis(800),
+            )
+            .ok()?;
+        let contents = resp.get("result")?.get("contents")?;
+        if let Some(s) = contents.as_str() {
+            return Some(s.trim().to_string());
+        }
+        if let Some(v) = contents.get("value").and_then(Value::as_str) {
+            return Some(v.trim().to_string());
+        }
+        if let Some(arr) = contents.as_array() {
+            let joined: Vec<&str> = arr
+                .iter()
+                .filter_map(|item| {
+                    item.as_str()
+                        .or_else(|| item.get("value").and_then(Value::as_str))
+                })
+                .collect();
+            if !joined.is_empty() {
+                return Some(joined.join("\n").trim().to_string());
+            }
+        }
+        None
+    }
+
+    /// Returns all currently published diagnostics across all files known to this server.
+    pub fn all_diagnostics(&self) -> Vec<(PathBuf, Diagnostic)> {
+        let Ok(map) = self.diagnostics.lock() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (uri, list) in map.iter() {
+            if let Some(path) = uri_to_path(uri) {
+                for d in list {
+                    out.push((path.clone(), d.clone()));
+                }
+            }
+        }
+        out
     }
 
     pub fn take_diagnostics_dirty(&self) -> bool {

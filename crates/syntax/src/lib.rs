@@ -9,7 +9,11 @@ use std::path::Path;
 pub enum Language {
     Rust,
     TypeScript,
+    TypeScriptReact,
     JavaScript,
+    JavaScriptReact,
+    Html,
+    Css,
     Python,
     Go,
     Json,
@@ -25,8 +29,12 @@ impl Language {
         };
         match ext {
             "rs" => Self::Rust,
-            "ts" | "tsx" => Self::TypeScript,
-            "js" | "jsx" | "mjs" | "cjs" => Self::JavaScript,
+            "ts" | "mts" | "cts" => Self::TypeScript,
+            "tsx" => Self::TypeScriptReact,
+            "js" | "mjs" | "cjs" => Self::JavaScript,
+            "jsx" => Self::JavaScriptReact,
+            "html" | "htm" | "xml" | "svg" => Self::Html,
+            "css" | "scss" | "less" => Self::Css,
             "py" => Self::Python,
             "go" => Self::Go,
             "json" | "jsonc" => Self::Json,
@@ -40,7 +48,11 @@ impl Language {
         match self {
             Self::Rust => "rust",
             Self::TypeScript => "typescript",
+            Self::TypeScriptReact => "typescriptreact",
             Self::JavaScript => "javascript",
+            Self::JavaScriptReact => "javascriptreact",
+            Self::Html => "html",
+            Self::Css => "css",
             Self::Python => "python",
             Self::Go => "go",
             Self::Json => "json",
@@ -48,6 +60,13 @@ impl Language {
             Self::Markdown => "markdown",
             Self::PlainText => "plaintext",
         }
+    }
+
+    pub fn is_markup_or_jsx(self) -> bool {
+        matches!(
+            self,
+            Self::Html | Self::TypeScriptReact | Self::JavaScriptReact
+        )
     }
 }
 
@@ -102,6 +121,12 @@ pub fn highlight_line(line: &str, lang: Language) -> Vec<HighlightSpan> {
     if lang == Language::Markdown {
         return highlight_markdown(line);
     }
+    if lang == Language::Html {
+        return highlight_html(line);
+    }
+    if lang == Language::Css {
+        return highlight_css(line);
+    }
 
     let bytes = line.as_bytes();
     let len = bytes.len();
@@ -114,7 +139,9 @@ pub fn highlight_line(line: &str, lang: Language) -> Vec<HighlightSpan> {
             lang,
             Language::Rust
                 | Language::TypeScript
+                | Language::TypeScriptReact
                 | Language::JavaScript
+                | Language::JavaScriptReact
                 | Language::Go
                 | Language::Json
         ) && bytes[i] == b'/'
@@ -152,7 +179,11 @@ pub fn highlight_line(line: &str, lang: Language) -> Vec<HighlightSpan> {
             || (bytes[i] == b'`'
                 && matches!(
                     lang,
-                    Language::TypeScript | Language::JavaScript | Language::Go
+                    Language::TypeScript
+                        | Language::TypeScriptReact
+                        | Language::JavaScript
+                        | Language::JavaScriptReact
+                        | Language::Go
                 ))
         {
             let quote = bytes[i];
@@ -247,6 +278,179 @@ fn highlight_markdown(line: &str) -> Vec<HighlightSpan> {
     }]
 }
 
+fn highlight_html(line: &str) -> Vec<HighlightSpan> {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut spans = Vec::new();
+    let mut i = 0;
+
+    while i < len {
+        // HTML comment <!-- ... -->
+        if line[i..].starts_with("<!--") {
+            let start = i;
+            if let Some(end_rel) = line[i + 4..].find("-->") {
+                i = i + 4 + end_rel + 3;
+            } else {
+                i = len;
+            }
+            push_span(&mut spans, start..i, TokenKind::Comment);
+            continue;
+        }
+        // Tag <tag attr="val"> or </tag>
+        if bytes[i] == b'<' {
+            push_span(&mut spans, i..i + 1, TokenKind::Plain);
+            i += 1;
+            if i < len && (bytes[i] == b'/' || bytes[i] == b'!') {
+                push_span(&mut spans, i..i + 1, TokenKind::Plain);
+                i += 1;
+            }
+            let tag_start = i;
+            while i < len
+                && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'_' | b':'))
+            {
+                i += 1;
+            }
+            push_span(&mut spans, tag_start..i, TokenKind::Keyword);
+
+            while i < len && bytes[i] != b'>' {
+                if bytes[i] == b'"' || bytes[i] == b'\'' {
+                    let q = bytes[i];
+                    let start = i;
+                    i += 1;
+                    while i < len && bytes[i] != q {
+                        i += 1;
+                    }
+                    if i < len {
+                        i += 1;
+                    }
+                    push_span(&mut spans, start..i, TokenKind::String);
+                } else if bytes[i].is_ascii_alphabetic() || bytes[i] == b'@' || bytes[i] == b':' {
+                    let start = i;
+                    while i < len
+                        && (bytes[i].is_ascii_alphanumeric()
+                            || matches!(bytes[i], b'-' | b'_' | b':' | b'.' | b'@'))
+                    {
+                        i += 1;
+                    }
+                    push_span(&mut spans, start..i, TokenKind::Type);
+                } else {
+                    let start = i;
+                    let ch_len = line[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+                    i += ch_len;
+                    push_span(&mut spans, start..i, TokenKind::Plain);
+                }
+            }
+            if i < len && bytes[i] == b'>' {
+                push_span(&mut spans, i..i + 1, TokenKind::Plain);
+                i += 1;
+            }
+            continue;
+        }
+        let start = i;
+        let ch_len = line[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+        i += ch_len;
+        push_span(&mut spans, start..i, TokenKind::Plain);
+    }
+
+    spans
+}
+
+fn highlight_css(line: &str) -> Vec<HighlightSpan> {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut spans = Vec::new();
+    let mut i = 0;
+
+    while i < len {
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            let start = i;
+            if let Some(end_rel) = line[i + 2..].find("*/") {
+                i = i + 2 + end_rel + 2;
+            } else {
+                i = len;
+            }
+            push_span(&mut spans, start..i, TokenKind::Comment);
+            continue;
+        }
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            push_span(&mut spans, i..len, TokenKind::Comment);
+            break;
+        }
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let q = bytes[i];
+            let start = i;
+            i += 1;
+            while i < len && bytes[i] != q {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+            }
+            if i < len {
+                i += 1;
+            }
+            push_span(&mut spans, start..i, TokenKind::String);
+            continue;
+        }
+        if bytes[i] == b'@' {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-') {
+                i += 1;
+            }
+            push_span(&mut spans, start..i, TokenKind::Attribute);
+            continue;
+        }
+        if bytes[i] == b'#' {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b'_') {
+                i += 1;
+            }
+            push_span(&mut spans, start..i, TokenKind::Number);
+            continue;
+        }
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < len
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'.' || bytes[i] == b'%')
+            {
+                i += 1;
+            }
+            push_span(&mut spans, start..i, TokenKind::Number);
+            continue;
+        }
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'-' || bytes[i] == b'_' {
+            let start = i;
+            while i < len
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b'_')
+            {
+                i += 1;
+            }
+            let next_non_ws = bytes[i..]
+                .iter()
+                .find(|&&b| !b.is_ascii_whitespace())
+                .copied();
+            let kind = if next_non_ws == Some(b':') {
+                TokenKind::Type
+            } else if next_non_ws == Some(b'(') {
+                TokenKind::Function
+            } else {
+                TokenKind::Keyword
+            };
+            push_span(&mut spans, start..i, kind);
+            continue;
+        }
+        let start = i;
+        let ch_len = line[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+        i += ch_len;
+        push_span(&mut spans, start..i, TokenKind::Plain);
+    }
+
+    spans
+}
+
 fn push_span(spans: &mut Vec<HighlightSpan>, range: Range<usize>, kind: TokenKind) {
     if range.is_empty() {
         return;
@@ -301,7 +505,10 @@ fn is_keyword(w: &str, lang: Language) -> bool {
                 | "where"
                 | "while"
         ),
-        Language::TypeScript | Language::JavaScript => matches!(
+        Language::TypeScript
+        | Language::TypeScriptReact
+        | Language::JavaScript
+        | Language::JavaScriptReact => matches!(
             w,
             "async"
                 | "await"
@@ -422,7 +629,7 @@ fn is_keyword(w: &str, lang: Language) -> bool {
         ),
         Language::Json => matches!(w, "true" | "false" | "null"),
         Language::Toml => matches!(w, "true" | "false"),
-        Language::Markdown | Language::PlainText => false,
+        Language::Markdown | Language::PlainText | Language::Html | Language::Css => false,
     }
 }
 
@@ -448,7 +655,7 @@ fn is_builtin_type(w: &str, lang: Language) -> bool {
                 | "f32"
                 | "f64"
         ),
-        Language::TypeScript => matches!(
+        Language::TypeScript | Language::TypeScriptReact => matches!(
             w,
             "string" | "number" | "boolean" | "any" | "unknown" | "never" | "object"
         ),
@@ -514,6 +721,202 @@ pub fn matching_bracket(text: &str, offset: usize) -> Option<usize> {
     None
 }
 
+/// A navigable symbol inside a document (`Ctrl+Shift+O` Go to Symbol).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocumentSymbol {
+    pub name: String,
+    pub kind: &'static str,
+    /// 1-based line number.
+    pub line: usize,
+}
+
+fn next_ident(s: &str) -> Option<&str> {
+    let trimmed = s.trim_start();
+    let end = trimmed
+        .find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$')))
+        .unwrap_or(trimmed.len());
+    if end == 0 {
+        None
+    } else {
+        Some(&trimmed[..end])
+    }
+}
+
+/// Extracts top-level and nested symbols from `text` for fast `Ctrl+Shift+O` navigation.
+pub fn extract_symbols(text: &str, lang: Language) -> Vec<DocumentSymbol> {
+    let mut out = Vec::new();
+    for (idx, raw) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with("//") || line.starts_with("/*") {
+            continue;
+        }
+        match lang {
+            Language::Rust => {
+                let s = line
+                    .strip_prefix("pub(super) ")
+                    .or_else(|| line.strip_prefix("pub(crate) "))
+                    .or_else(|| line.strip_prefix("pub "))
+                    .unwrap_or(line);
+                let s = s.strip_prefix("async ").unwrap_or(s);
+                let s = s.strip_prefix("unsafe ").unwrap_or(s);
+                for &(kw, kind) in &[
+                    ("fn ", "fn"),
+                    ("struct ", "struct"),
+                    ("enum ", "enum"),
+                    ("trait ", "trait"),
+                    ("impl ", "impl"),
+                    ("type ", "type"),
+                    ("mod ", "mod"),
+                    ("const ", "const"),
+                ] {
+                    if let Some(rest) = s.strip_prefix(kw) {
+                        if let Some(name) = next_ident(rest) {
+                            out.push(DocumentSymbol {
+                                name: name.to_string(),
+                                kind,
+                                line: line_no,
+                            });
+                        }
+                        break;
+                    }
+                }
+            }
+            Language::TypeScript
+            | Language::TypeScriptReact
+            | Language::JavaScript
+            | Language::JavaScriptReact => {
+                let s = line
+                    .strip_prefix("export default ")
+                    .or_else(|| line.strip_prefix("export "))
+                    .unwrap_or(line);
+                let s = s.strip_prefix("declare ").unwrap_or(s);
+                let s = s.strip_prefix("async ").unwrap_or(s);
+                let mut matched = false;
+                for &(kw, kind) in &[
+                    ("function ", "function"),
+                    ("class ", "class"),
+                    ("interface ", "interface"),
+                    ("type ", "type"),
+                    ("enum ", "enum"),
+                ] {
+                    if let Some(rest) = s.strip_prefix(kw) {
+                        if let Some(name) = next_ident(rest) {
+                            out.push(DocumentSymbol {
+                                name: name.to_string(),
+                                kind,
+                                line: line_no,
+                            });
+                            matched = true;
+                        }
+                        break;
+                    }
+                }
+                if !matched {
+                    if let Some(rest) = s.strip_prefix("const ") {
+                        if let Some(name) = next_ident(rest) {
+                            let is_fn_or_component = rest.contains("=>")
+                                || rest.contains("function")
+                                || name.chars().next().is_some_and(char::is_uppercase);
+                            if is_fn_or_component {
+                                out.push(DocumentSymbol {
+                                    name: name.to_string(),
+                                    kind: "const",
+                                    line: line_no,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            Language::Python => {
+                let s = line.strip_prefix("async ").unwrap_or(line);
+                if let Some(rest) = s.strip_prefix("def ") {
+                    if let Some(name) = next_ident(rest) {
+                        out.push(DocumentSymbol {
+                            name: name.to_string(),
+                            kind: "def",
+                            line: line_no,
+                        });
+                    }
+                } else if let Some(rest) = s.strip_prefix("class ") {
+                    if let Some(name) = next_ident(rest) {
+                        out.push(DocumentSymbol {
+                            name: name.to_string(),
+                            kind: "class",
+                            line: line_no,
+                        });
+                    }
+                }
+            }
+            Language::Go => {
+                if let Some(rest) = line.strip_prefix("func ") {
+                    let rest = if rest.starts_with('(') {
+                        rest.split_once(')').map_or(rest, |(_, after)| after)
+                    } else {
+                        rest
+                    };
+                    if let Some(name) = next_ident(rest) {
+                        out.push(DocumentSymbol {
+                            name: name.to_string(),
+                            kind: "func",
+                            line: line_no,
+                        });
+                    }
+                } else if let Some(rest) = line.strip_prefix("type ") {
+                    if let Some(name) = next_ident(rest) {
+                        out.push(DocumentSymbol {
+                            name: name.to_string(),
+                            kind: "type",
+                            line: line_no,
+                        });
+                    }
+                }
+            }
+            Language::Markdown => {
+                if line.starts_with('#') {
+                    let title = line.trim_start_matches('#').trim();
+                    if !title.is_empty() {
+                        out.push(DocumentSymbol {
+                            name: title.to_string(),
+                            kind: "heading",
+                            line: line_no,
+                        });
+                    }
+                }
+            }
+            Language::Html => {
+                if let Some(id_pos) = line.find("id=\"") {
+                    let after = &line[id_pos + 4..];
+                    if let Some(end) = after.find('"') {
+                        if end > 0 {
+                            out.push(DocumentSymbol {
+                                name: format!("#{}", &after[..end]),
+                                kind: "id",
+                                line: line_no,
+                            });
+                        }
+                    }
+                }
+            }
+            Language::Css => {
+                if line.ends_with('{') && !line.starts_with("/*") {
+                    let sel = line.trim_end_matches('{').trim();
+                    if !sel.is_empty() {
+                        out.push(DocumentSymbol {
+                            name: sel.to_string(),
+                            kind: "rule",
+                            line: line_no,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -545,5 +948,20 @@ mod tests {
         assert_eq!(matching_bracket(src, 4), Some(21));
         assert_eq!(matching_bracket(src, 21), Some(4));
         assert_eq!(matching_bracket(src, 12), Some(19));
+    }
+
+    #[test]
+    fn extracts_symbols_for_tsx_html_and_rust() {
+        let tsx = "export interface Props {}\nexport const App = () => <div/>;\nfunction helper() {}";
+        let syms = extract_symbols(tsx, Language::TypeScriptReact);
+        assert_eq!(syms.len(), 3);
+        assert_eq!(syms[0].name, "Props");
+        assert_eq!(syms[1].name, "App");
+        assert_eq!(syms[2].name, "helper");
+
+        let html = "<div id=\"app\">\n  <button id=\"save\">Save</button>\n</div>";
+        let hsyms = extract_symbols(html, Language::Html);
+        assert_eq!(hsyms.len(), 2);
+        assert_eq!(hsyms[0].name, "#app");
     }
 }

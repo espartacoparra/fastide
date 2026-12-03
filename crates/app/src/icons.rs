@@ -11,6 +11,7 @@ pub const SEARCH: &str = "\u{ea6d}";
 pub const SOURCE_CONTROL: &str = "\u{ea68}";
 pub const SETTINGS_GEAR: &str = "\u{eb51}";
 pub const CHEVRON_RIGHT: &str = "\u{eab6}";
+pub const CHEVRON_DOWN: &str = "\u{eab4}";
 pub const CLOSE: &str = "\u{ea76}";
 pub const ADD: &str = "\u{ea60}";
 pub const REMOVE: &str = "\u{eb3b}";

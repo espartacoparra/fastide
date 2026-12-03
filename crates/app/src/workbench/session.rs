@@ -1,0 +1,142 @@
+//! Lightweight session persistence (`~/.config/fastide/session.conf`).
+//! Stores open tabs, active tab, panel visibility/sizes, and editor zoom
+//! without adding any external serialization dependency.
+
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct SessionState {
+    pub workspace: Option<PathBuf>,
+    pub tabs: Vec<PathBuf>,
+    pub active_tab: usize,
+    pub left_open: bool,
+    pub right_open: bool,
+    pub left_width: f32,
+    pub right_width: f32,
+    pub terminal_height: f32,
+    pub editor_font_scale: f32,
+}
+
+impl Default for SessionState {
+    fn default() -> Self {
+        Self {
+            workspace: None,
+            tabs: Vec::new(),
+            active_tab: 0,
+            left_open: true,
+            right_open: true,
+            left_width: 240.0,
+            right_width: 270.0,
+            terminal_height: 190.0,
+            editor_font_scale: 1.0,
+        }
+    }
+}
+
+impl SessionState {
+    pub fn encode(&self) -> String {
+        let mut out = String::new();
+        if let Some(ws) = &self.workspace {
+            out.push_str(&format!("workspace={}\n", ws.display()));
+        }
+        out.push_str(&format!("active_tab={}\n", self.active_tab));
+        out.push_str(&format!("left_open={}\n", self.left_open));
+        out.push_str(&format!("right_open={}\n", self.right_open));
+        out.push_str(&format!("left_width={:.1}\n", self.left_width));
+        out.push_str(&format!("right_width={:.1}\n", self.right_width));
+        out.push_str(&format!("terminal_height={:.1}\n", self.terminal_height));
+        out.push_str(&format!("editor_font_scale={:.2}\n", self.editor_font_scale));
+        for tab in &self.tabs {
+            out.push_str(&format!("tab={}\n", tab.display()));
+        }
+        out
+    }
+
+    pub fn decode(raw: &str) -> Self {
+        let mut state = Self::default();
+        for line in raw.lines() {
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            match k.trim() {
+                "workspace" if !v.is_empty() => state.workspace = Some(PathBuf::from(v)),
+                "active_tab" => {
+                    if let Ok(n) = v.parse() {
+                        state.active_tab = n;
+                    }
+                }
+                "left_open" => {
+                    if let Ok(b) = v.parse() {
+                        state.left_open = b;
+                    }
+                }
+                "right_open" => {
+                    if let Ok(b) = v.parse() {
+                        state.right_open = b;
+                    }
+                }
+                "left_width" => {
+                    if let Ok(f) = v.parse::<f32>() {
+                        state.left_width = f.clamp(150.0, 520.0);
+                    }
+                }
+                "right_width" => {
+                    if let Ok(f) = v.parse::<f32>() {
+                        state.right_width = f.clamp(150.0, 520.0);
+                    }
+                }
+                "terminal_height" => {
+                    if let Ok(f) = v.parse::<f32>() {
+                        state.terminal_height = f.clamp(90.0, 520.0);
+                    }
+                }
+                "editor_font_scale" => {
+                    if let Ok(f) = v.parse::<f32>() {
+                        state.editor_font_scale = f.clamp(0.6, 2.2);
+                    }
+                }
+                "tab" if !v.is_empty() => state.tabs.push(PathBuf::from(v)),
+                _ => {}
+            }
+        }
+        state
+    }
+
+    pub fn load_from(path: &Path) -> Option<Self> {
+        let raw = std::fs::read_to_string(path).ok()?;
+        Some(Self::decode(&raw))
+    }
+
+    pub fn save_to(&self, path: &Path) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(path, self.encode());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_roundtrip_preserves_tabs_and_layout() {
+        let orig = SessionState {
+            workspace: Some(PathBuf::from("/home/dev/project")),
+            tabs: vec![
+                PathBuf::from("/home/dev/project/src/main.rs"),
+                PathBuf::from("/home/dev/project/Cargo.toml"),
+            ],
+            active_tab: 1,
+            left_open: false,
+            right_open: true,
+            left_width: 280.0,
+            right_width: 310.0,
+            terminal_height: 220.0,
+            editor_font_scale: 1.2,
+        };
+        let encoded = orig.encode();
+        let decoded = SessionState::decode(&encoded);
+        assert_eq!(decoded, orig);
+    }
+}

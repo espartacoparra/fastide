@@ -2,9 +2,54 @@
 //! commit, discard, unified diff, branch detection, and per-line gutter diff
 //! markers. Talks to the system `git` binary.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+
+/// Maximum directory depth to scan below the workspace root when discovering
+/// nested Git repositories (subprojects / submodules).
+const MAX_DISCOVER_DEPTH: usize = 5;
+
+fn should_skip_scan_dir(name: &str) -> bool {
+    name.starts_with('.')
+        || matches!(
+            name,
+            "node_modules"
+                | "target"
+                | "dist"
+                | "build"
+                | "vendor"
+                | "venv"
+                | "__pycache__"
+                | "out"
+                | "coverage"
+        )
+}
+
+/// Canonicalizes `path`, falling back to canonicalizing its nearest existing
+/// ancestor and re-appending the remaining suffix (handles deleted files).
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    if let Ok(canon) = path.canonicalize() {
+        return canon;
+    }
+    let mut suffix = Vec::new();
+    let mut cur = path;
+    while let Some(name) = cur.file_name() {
+        suffix.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if let Ok(canon_parent) = parent.canonicalize() {
+            let mut out = canon_parent;
+            for part in suffix.into_iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitEntry {
@@ -51,7 +96,7 @@ pub enum GutterMark {
     Deleted,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitRepo {
     root: PathBuf,
 }
@@ -74,6 +119,106 @@ impl GitRepo {
         let root = PathBuf::from(root);
         let root = root.canonicalize().unwrap_or(root);
         Some(Self { root })
+    }
+
+    /// Discovers the enclosing Git repository (if any) plus any nested Git
+    /// repositories (subprojects / submodules) under `dir`.
+    ///
+    /// Returns repositories deduplicated and sorted with the enclosing/root
+    /// repository first, followed by nested repositories sorted by path.
+    pub fn discover_all(dir: &Path) -> Vec<Self> {
+        let base = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        let mut seen = HashSet::new();
+        let mut repos = Vec::new();
+
+        let enclosing = Self::discover(&base);
+        if let Some(repo) = enclosing {
+            seen.insert(repo.root.clone());
+            repos.push(repo);
+        }
+
+        let mut nested = Vec::new();
+        Self::scan_subrepos(&base, 0, &mut seen, &mut nested);
+        nested.sort_by(|a, b| a.root.cmp(&b.root));
+        repos.extend(nested);
+        repos
+    }
+
+    fn scan_subrepos(
+        dir: &Path,
+        depth: usize,
+        seen: &mut HashSet<PathBuf>,
+        out: &mut Vec<Self>,
+    ) {
+        if depth > MAX_DISCOVER_DEPTH {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_dir() {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if should_skip_scan_dir(name_str) {
+                continue;
+            }
+            let sub_path = entry.path();
+            if sub_path.join(".git").exists() {
+                let canon = sub_path.canonicalize().unwrap_or_else(|_| sub_path.clone());
+                if seen.insert(canon.clone()) {
+                    out.push(Self { root: canon });
+                }
+            }
+            Self::scan_subrepos(&sub_path, depth + 1, seen, out);
+        }
+    }
+
+    /// Returns the index of the most specific (deepest) repository in `repos`
+    /// that owns `path`. For nested repos (e.g. `root/` and `root/sub/`), a
+    /// file inside `root/sub/` matches `root/sub/`.
+    pub fn find_owning_repo_index(repos: &[Self], path: &Path) -> Option<usize> {
+        Self::find_owning_in(repos.iter(), path)
+    }
+
+    /// Iterator variant of [`Self::find_owning_repo_index`] avoiding intermediate
+    /// slice allocation when repos are embedded inside wrapper structs.
+    pub fn find_owning_in<'a>(
+        repos: impl IntoIterator<Item = &'a Self>,
+        path: &Path,
+    ) -> Option<usize> {
+        let canon = canonicalize_best_effort(path);
+        repos
+            .into_iter()
+            .enumerate()
+            .filter(|(_, repo)| canon.starts_with(&repo.root))
+            .max_by_key(|(_, repo)| repo.root.as_os_str().len())
+            .map(|(idx, _)| idx)
+    }
+
+    /// Human-readable label for the repository, relative to `workspace_root`
+    /// when it is a nested subproject, or its directory name otherwise.
+    pub fn display_name(&self, workspace_root: Option<&Path>) -> String {
+        if let Some(ws) = workspace_root {
+            let ws_canon = ws.canonicalize().unwrap_or_else(|_| ws.to_path_buf());
+            if let Ok(rel) = self.root.strip_prefix(&ws_canon) {
+                if !rel.as_os_str().is_empty() {
+                    return rel.to_string_lossy().into_owned();
+                }
+            }
+        }
+        self.root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| self.root.display().to_string())
     }
 
     pub fn root(&self) -> &Path {
@@ -760,5 +905,88 @@ mod tests {
         assert_eq!(unstaged[1].code, 'U');
         assert_eq!(unstaged[1].file_name(), "new file.md");
         assert_eq!(unstaged[1].dir_name(), "docs");
+    }
+
+    fn init_git_dir(dir: &Path) {
+        fs::create_dir_all(dir).unwrap();
+        let status = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
+    fn discover_all_finds_root_and_nested_subproject_repos_and_matches_deepest_owner() {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "fastide-multi-repo-{}-{n}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+
+        // Root repo + two nested subprojects + ignored node_modules repo
+        init_git_dir(&root);
+        let sub_a = root.join("services/api");
+        let sub_b = root.join("frontend");
+        let ignored = root.join("node_modules/fake-pkg");
+        init_git_dir(&sub_a);
+        init_git_dir(&sub_b);
+        init_git_dir(&ignored);
+
+        let repos = GitRepo::discover_all(&root);
+        assert_eq!(repos.len(), 3, "expected root + frontend + services/api");
+        assert_eq!(repos[0].root(), root.canonicalize().unwrap());
+        assert_eq!(repos[1].display_name(Some(&root)), "frontend");
+        assert_eq!(repos[2].display_name(Some(&root)), "services/api");
+
+        // File in root belongs to root (idx 0)
+        let root_file = root.join("README.md");
+        fs::write(&root_file, "hi").unwrap();
+        assert_eq!(GitRepo::find_owning_repo_index(&repos, &root_file), Some(0));
+
+        // File in frontend belongs to frontend (idx 1), NOT root
+        let fe_file = sub_b.join("index.ts");
+        fs::write(&fe_file, "export {};").unwrap();
+        assert_eq!(GitRepo::find_owning_repo_index(&repos, &fe_file), Some(1));
+
+        // Non-existent (deleted) file inside services/api still resolves to services/api (idx 2)
+        let deleted_api_file = sub_a.join("src/deleted.rs");
+        assert_eq!(
+            GitRepo::find_owning_repo_index(&repos, &deleted_api_file),
+            Some(2)
+        );
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn discover_all_finds_subprojects_when_workspace_root_is_not_a_repo() {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "fastide-nonrepo-parent-{}-{n}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let sub_a = root.join("alpha");
+        let sub_b = root.join("beta");
+        init_git_dir(&sub_a);
+        init_git_dir(&sub_b);
+
+        let repos = GitRepo::discover_all(&root);
+        assert_eq!(repos.len(), 2);
+        assert_eq!(repos[0].display_name(Some(&root)), "alpha");
+        assert_eq!(repos[1].display_name(Some(&root)), "beta");
+
+        let loose_file = root.join("notes.txt");
+        fs::write(&loose_file, "loose").unwrap();
+        assert_eq!(GitRepo::find_owning_repo_index(&repos, &loose_file), None);
+
+        fs::remove_dir_all(&root).unwrap();
     }
 }

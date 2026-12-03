@@ -10,7 +10,7 @@ use gpui::{
     Window,
 };
 use lsp_client::DiagnosticSeverity;
-use syntax::{highlight_line, Language};
+use syntax::{highlight_line, matching_bracket, Language};
 use theme::Theme;
 
 use crate::editor::EditorView;
@@ -96,6 +96,8 @@ pub struct PrepaintState {
     primary_line: usize,
     selections: Vec<Range<usize>>,
     find_matches: Vec<Range<usize>>,
+    word_matches: Vec<Range<usize>>,
+    bracket_matches: Vec<Range<usize>>,
     carets: Vec<usize>,
     git_markers: HashMap<usize, GutterMark>,
     diag_lines: HashMap<usize, DiagnosticSeverity>,
@@ -139,17 +141,18 @@ impl Element for EditorElement {
     ) -> Self::PrepaintState {
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
 
-        let line_height = px(LINE_HEIGHT_PX);
-        let font_size = px(FONT_SIZE_PX);
         let font = EditorView::mono_font();
 
         let (
+            font_scale,
             total_lines,
             scroll_y,
             scroll_x,
             primary_line,
             selections,
             find_matches,
+            word_matches,
+            bracket_matches,
             carets,
             marked_range,
             language,
@@ -159,13 +162,15 @@ impl Element for EditorElement {
             raw_lines,
         ) = {
             let view = self.editor.read(cx);
+            let font_scale = view.font_scale;
+            let line_h_px = LINE_HEIGHT_PX * font_scale;
             let total_lines = view.buffer.line_count();
             let scroll_y = view.clamped_scroll_y(bounds.size.height);
             let scroll_x = view.scroll_x.max(px(0.0));
-            let first_line = ((f32::from(scroll_y) / LINE_HEIGHT_PX).floor().max(0.0) as usize)
+            let first_line = ((f32::from(scroll_y) / line_h_px).floor().max(0.0) as usize)
                 .min(total_lines.saturating_sub(1));
             let visible_count =
-                ((f32::from(bounds.size.height) / LINE_HEIGHT_PX).ceil() as usize) + 2;
+                ((f32::from(bounds.size.height) / line_h_px).ceil() as usize) + 2;
             let raw_lines = view.buffer.lines_in_range(first_line, visible_count);
             let primary = view.selections.primary();
             let primary_line = view.buffer.line_index(primary.head);
@@ -177,6 +182,75 @@ impl Element for EditorElement {
                 .map(|s| s.range())
                 .collect();
             let find_matches = view.find_matches.clone();
+
+            // Matching bracket pair & current-word occurrence highlights (capped to 250KB).
+            let mut bracket_matches = Vec::new();
+            let mut word_matches = Vec::new();
+            if view.buffer.len() <= 250_000 {
+                let text = view.buffer.text();
+                let bytes = text.as_bytes();
+                let head = primary.head.min(bytes.len());
+                let probe = if head < bytes.len()
+                    && matches!(bytes[head], b'(' | b')' | b'[' | b']' | b'{' | b'}')
+                {
+                    Some(head)
+                } else if head > 0
+                    && matches!(bytes[head - 1], b'(' | b')' | b'[' | b']' | b'{' | b'}')
+                {
+                    Some(head - 1)
+                } else {
+                    None
+                };
+                if let Some(pos) = probe {
+                    if let Some(other) = matching_bracket(&text, pos) {
+                        bracket_matches.push(pos..pos + 1);
+                        bracket_matches.push(other..other + 1);
+                    }
+                }
+
+                // Current-word occurrence highlight (VSCode editor.occurrencesHighlight)
+                if find_matches.is_empty() && selections.is_empty() && !bytes.is_empty() {
+                    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+                    let wpos = if head < bytes.len() && is_word(bytes[head]) {
+                        Some(head)
+                    } else if head > 0 && is_word(bytes[head - 1]) {
+                        Some(head - 1)
+                    } else {
+                        None
+                    };
+                    if let Some(wp) = wpos {
+                        let mut ws = wp;
+                        while ws > 0 && is_word(bytes[ws - 1]) {
+                            ws -= 1;
+                        }
+                        let mut we = wp + 1;
+                        while we < bytes.len() && is_word(bytes[we]) {
+                            we += 1;
+                        }
+                        if we - ws >= 2 && !bytes[ws].is_ascii_digit() {
+                            let word = &text[ws..we];
+                            let mut pos = 0;
+                            while let Some(rel) = text[pos..].find(word) {
+                                let s = pos + rel;
+                                let e = s + word.len();
+                                let left_ok = s == 0 || !is_word(bytes[s - 1]);
+                                let right_ok = e == bytes.len() || !is_word(bytes[e]);
+                                if left_ok && right_ok {
+                                    word_matches.push(s..e);
+                                    if word_matches.len() >= 100 {
+                                        break;
+                                    }
+                                }
+                                pos = e;
+                            }
+                            if word_matches.len() < 2 {
+                                word_matches.clear();
+                            }
+                        }
+                    }
+                }
+            }
+
             let carets: Vec<usize> = view.selections.as_slice().iter().map(|s| s.head).collect();
             let marked_range = view.marked_range.clone();
             let language = view.language;
@@ -190,12 +264,15 @@ impl Element for EditorElement {
             }
             let is_focused = view.focus_handle.is_focused(window);
             (
+                font_scale,
                 total_lines,
                 scroll_y,
                 scroll_x,
                 primary_line,
                 selections,
                 find_matches,
+                word_matches,
+                bracket_matches,
                 carets,
                 marked_range,
                 language,
@@ -205,6 +282,9 @@ impl Element for EditorElement {
                 raw_lines,
             )
         };
+
+        let line_height = px(LINE_HEIGHT_PX * font_scale);
+        let font_size = px(FONT_SIZE_PX * font_scale);
 
         let theme = Theme::dark_plus();
 
@@ -291,6 +371,8 @@ impl Element for EditorElement {
             primary_line,
             selections,
             find_matches,
+            word_matches,
+            bracket_matches,
             carets,
             git_markers,
             diag_lines,
@@ -352,6 +434,18 @@ impl Element for EditorElement {
                         window.paint_quad(fill(row_bounds, hsla(theme.current_line_bg)));
                         break;
                     }
+                }
+
+                // Current-word occurrence highlights
+                let word_bg: gpui::Hsla = rgb(0x2d333b).into();
+                for wm in &prepaint.word_matches {
+                    paint_range_highlight(wm, layout, line_height, word_bg, window);
+                }
+
+                // Matching bracket highlights
+                let bracket_bg: gpui::Hsla = rgb(0x3a4a5e).into();
+                for bm in &prepaint.bracket_matches {
+                    paint_range_highlight(bm, layout, line_height, bracket_bg, window);
                 }
 
                 // In-file find match highlights
@@ -421,6 +515,24 @@ impl Element for EditorElement {
                             size(px(3.0), line_height),
                         );
                         window.paint_quad(fill(bar, color));
+                    }
+
+                    if let Some(sev) = prepaint.diag_lines.get(line_idx) {
+                        let dot_color: gpui::Hsla = match sev {
+                            DiagnosticSeverity::Error => rgb(0xf48771).into(),
+                            DiagnosticSeverity::Warning => rgb(0xcca700).into(),
+                            DiagnosticSeverity::Info | DiagnosticSeverity::Hint => {
+                                rgb(0x75beff).into()
+                            }
+                        };
+                        let dot = Bounds::new(
+                            point(
+                                bounds.origin.x + px(4.0),
+                                *origin_y + (line_height - px(6.0)) * 0.5,
+                            ),
+                            size(px(6.0), px(6.0)),
+                        );
+                        window.paint_quad(fill(dot, dot_color));
                     }
 
                     let x = right_edge - shaped_num.width();

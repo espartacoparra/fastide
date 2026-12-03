@@ -1,18 +1,235 @@
-//! Source Control panel: branch header, commit box, staged/unstaged lists with
-//! hover actions, plus the center diff editor, and empty states.
+//! Source Control panel: multi-repository list with per-repo branch header,
+//! commit box, staged/unstaged lists with hover actions, plus the center diff
+//! editor and empty states.
 
-use git::{side_by_side_diff, DiffKind, GitEntry, GitRepo};
+use std::path::{Path, PathBuf};
+
+use git::{side_by_side_diff, DiffKind, GitEntry, GitRepo, GitStatus};
 use gpui::{
-    div, px, rgb, Context, CursorStyle, Div, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, StatefulInteractiveElement, Styled,
+    div, px, rgb, Context, CursorStyle, Div, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, ParentElement, StatefulInteractiveElement, Styled, Window,
 };
 
 use super::{InputFocus, Workbench, TABS_BAR_HEIGHT};
 use crate::icons;
 use crate::theme::hsla;
 
+/// Editable multi-line commit message with a UTF-8-safe byte cursor.
+#[derive(Debug, Default, Clone)]
+pub(super) struct CommitInput {
+    text: String,
+    cursor: usize,
+}
+
+impl CommitInput {
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.text.clear();
+        self.cursor = 0;
+    }
+
+    fn clamped_cursor(&self) -> usize {
+        let mut c = self.cursor.min(self.text.len());
+        while c > 0 && !self.text.is_char_boundary(c) {
+            c -= 1;
+        }
+        c
+    }
+
+    pub fn display_with_cursor(&self) -> String {
+        let c = self.clamped_cursor();
+        format!("{}|{}", &self.text[..c], &self.text[c..])
+    }
+
+    pub fn insert(&mut self, s: &str) {
+        let c = self.clamped_cursor();
+        self.text.insert_str(c, s);
+        self.cursor = c + s.len();
+    }
+
+    pub fn move_left(&mut self) {
+        let c = self.clamped_cursor();
+        if let Some((prev, _)) = self.text[..c].char_indices().next_back() {
+            self.cursor = prev;
+        }
+    }
+
+    pub fn move_right(&mut self) {
+        let c = self.clamped_cursor();
+        if let Some(ch) = self.text[c..].chars().next() {
+            self.cursor = c + ch.len_utf8();
+        }
+    }
+
+    pub fn move_word_left(&mut self) {
+        let mut c = self.clamped_cursor();
+        let bytes = &self.text[..c];
+        let mut chars = bytes.char_indices().rev().peekable();
+        while let Some(&(_, ch)) = chars.peek() {
+            if ch.is_whitespace() {
+                c = chars.next().unwrap().0;
+            } else {
+                break;
+            }
+        }
+        while let Some(&(_, ch)) = chars.peek() {
+            if !ch.is_whitespace() {
+                c = chars.next().unwrap().0;
+            } else {
+                break;
+            }
+        }
+        self.cursor = c;
+    }
+
+    pub fn move_word_right(&mut self) {
+        let base = self.clamped_cursor();
+        let rest = &self.text[base..];
+        let mut offset = 0;
+        let mut chars = rest.char_indices().peekable();
+        while let Some(&(_, ch)) = chars.peek() {
+            if ch.is_whitespace() {
+                let (i, ch) = chars.next().unwrap();
+                offset = i + ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        while let Some(&(_, ch)) = chars.peek() {
+            if !ch.is_whitespace() {
+                let (i, ch) = chars.next().unwrap();
+                offset = i + ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        self.cursor = base + offset;
+    }
+
+    pub fn move_home(&mut self, whole_text: bool) {
+        if whole_text {
+            self.cursor = 0;
+            return;
+        }
+        let c = self.clamped_cursor();
+        self.cursor = self.text[..c].rfind('\n').map_or(0, |nl| nl + 1);
+    }
+
+    pub fn move_end(&mut self, whole_text: bool) {
+        if whole_text {
+            self.cursor = self.text.len();
+            return;
+        }
+        let c = self.clamped_cursor();
+        self.cursor = self.text[c..]
+            .find('\n')
+            .map_or(self.text.len(), |rel| c + rel);
+    }
+
+    pub fn move_up(&mut self) {
+        let c = self.clamped_cursor();
+        let line_start = self.text[..c].rfind('\n').map_or(0, |nl| nl + 1);
+        if line_start == 0 {
+            self.cursor = 0;
+            return;
+        }
+        let col = self.text[line_start..c].chars().count();
+        let prev_end = line_start - 1;
+        let prev_start = self.text[..prev_end].rfind('\n').map_or(0, |nl| nl + 1);
+        let prev_line = &self.text[prev_start..prev_end];
+        let rel = prev_line
+            .char_indices()
+            .nth(col)
+            .map_or(prev_line.len(), |(i, _)| i);
+        self.cursor = prev_start + rel;
+    }
+
+    pub fn move_down(&mut self) {
+        let c = self.clamped_cursor();
+        let line_start = self.text[..c].rfind('\n').map_or(0, |nl| nl + 1);
+        let Some(nl_rel) = self.text[c..].find('\n') else {
+            self.cursor = self.text.len();
+            return;
+        };
+        let col = self.text[line_start..c].chars().count();
+        let next_start = c + nl_rel + 1;
+        let next_end = self.text[next_start..]
+            .find('\n')
+            .map_or(self.text.len(), |rel| next_start + rel);
+        let next_line = &self.text[next_start..next_end];
+        let rel = next_line
+            .char_indices()
+            .nth(col)
+            .map_or(next_line.len(), |(i, _)| i);
+        self.cursor = next_start + rel;
+    }
+
+    pub fn backspace(&mut self) {
+        let c = self.clamped_cursor();
+        if let Some((prev, _)) = self.text[..c].char_indices().next_back() {
+            self.text.drain(prev..c);
+            self.cursor = prev;
+        }
+    }
+
+    pub fn backspace_word(&mut self) {
+        let end = self.clamped_cursor();
+        self.move_word_left();
+        let start = self.clamped_cursor();
+        if start < end {
+            self.text.drain(start..end);
+            self.cursor = start;
+        }
+    }
+
+    pub fn delete(&mut self) {
+        let c = self.clamped_cursor();
+        if let Some(ch) = self.text[c..].chars().next() {
+            self.text.drain(c..c + ch.len_utf8());
+        }
+    }
+}
+
+/// Per-repository state tracked by the Source Control panel.
+pub(super) struct RepoState {
+    pub repo: GitRepo,
+    pub display_name: String,
+    pub status: GitStatus,
+    pub commit_msg: CommitInput,
+    pub expanded: bool,
+    pub loading: bool,
+    pub feedback: Option<(String, bool)>,
+    pub confirm_discard: Option<String>,
+}
+
+impl RepoState {
+    /// Creates a repository entry immediately without running any git
+    /// subprocesses so the UI can list it while status loads in the background.
+    pub fn new_pending(repo: GitRepo, workspace_root: Option<&Path>) -> Self {
+        let display_name = repo.display_name(workspace_root);
+        Self {
+            repo,
+            display_name,
+            status: GitStatus::default(),
+            commit_msg: CommitInput::default(),
+            expanded: true,
+            loading: true,
+            feedback: None,
+            confirm_discard: None,
+        }
+    }
+}
+
 /// Diff currently shown in the center editor area.
 pub(super) struct GitDiffView {
+    pub repo_root: PathBuf,
     pub entry: GitEntry,
     pub staged: bool,
     pub text: String,
@@ -44,100 +261,257 @@ impl Workbench {
     // ───────────────────────────── actions ─────────────────────────────
 
     pub(super) fn commit_git(&mut self, cx: &mut Context<Self>) {
-        let Some(repo) = &self.git_repo else {
+        self.commit_git_repo(self.active_git_repo, cx);
+    }
+
+    pub(super) fn commit_git_repo(&mut self, repo_idx: usize, cx: &mut Context<Self>) {
+        let Some(state) = self.git_repos.get_mut(repo_idx) else {
             return;
         };
-        match repo.commit(&self.git_commit_msg, true) {
+        let repo_root = state.repo.root().to_path_buf();
+        match state.repo.commit(state.commit_msg.text(), true) {
             Ok(summary) => {
-                self.git_commit_msg.clear();
-                self.git_diff = None;
-                self.git_feedback = Some((summary, false));
+                state.commit_msg.clear();
+                state.feedback = Some((summary, false));
+                if self
+                    .git_diff
+                    .as_ref()
+                    .is_some_and(|d| d.repo_root == repo_root)
+                {
+                    self.git_diff = None;
+                }
             }
-            Err(err) => self.git_feedback = Some((err, true)),
+            Err(err) => state.feedback = Some((err, true)),
         }
-        self.git_confirm_discard = None;
-        self.refresh_git(cx);
+        if let Some(state) = self.git_repos.get_mut(repo_idx) {
+            state.confirm_discard = None;
+        }
+        self.active_git_repo = repo_idx;
+        self.refresh_git_repo(repo_idx, cx);
         cx.notify();
+    }
+
+    pub(super) fn handle_commit_input_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mods = event.keystroke.modifiers;
+        let key = event.keystroke.key.as_str();
+
+        if mods.control && key == "enter" {
+            self.commit_git_repo(self.active_git_repo, cx);
+            return true;
+        }
+        if mods.control && !mods.alt && !mods.platform && key.eq_ignore_ascii_case("v") {
+            if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+                if let Some(state) = self.git_repos.get_mut(self.active_git_repo) {
+                    state.commit_msg.insert(&normalized);
+                }
+                cx.notify();
+            }
+            return true;
+        }
+
+        if key == "escape" {
+            self.focus_active_editor(window, cx);
+            cx.notify();
+            return true;
+        }
+
+        let Some(state) = self.git_repos.get_mut(self.active_git_repo) else {
+            return false;
+        };
+        let input = &mut state.commit_msg;
+
+        match key {
+            "left" if !mods.alt && !mods.platform => {
+                if mods.control {
+                    input.move_word_left();
+                } else {
+                    input.move_left();
+                }
+                cx.notify();
+                true
+            }
+            "right" if !mods.alt && !mods.platform => {
+                if mods.control {
+                    input.move_word_right();
+                } else {
+                    input.move_right();
+                }
+                cx.notify();
+                true
+            }
+            "up" if !mods.control && !mods.alt && !mods.platform => {
+                input.move_up();
+                cx.notify();
+                true
+            }
+            "down" if !mods.control && !mods.alt && !mods.platform => {
+                input.move_down();
+                cx.notify();
+                true
+            }
+            "home" if !mods.alt && !mods.platform => {
+                input.move_home(mods.control);
+                cx.notify();
+                true
+            }
+            "end" if !mods.alt && !mods.platform => {
+                input.move_end(mods.control);
+                cx.notify();
+                true
+            }
+            "backspace" if !mods.alt && !mods.platform => {
+                if mods.control {
+                    input.backspace_word();
+                } else {
+                    input.backspace();
+                }
+                cx.notify();
+                true
+            }
+            "delete" if !mods.alt && !mods.platform => {
+                input.delete();
+                cx.notify();
+                true
+            }
+            "enter" if !mods.control && !mods.alt && !mods.platform => {
+                input.insert("\n");
+                cx.notify();
+                true
+            }
+            _ => {
+                if !mods.control && !mods.alt && !mods.platform {
+                    if let Some(ch) = &event.keystroke.key_char {
+                        if !ch.chars().all(char::is_control) {
+                            input.insert(ch);
+                            cx.notify();
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+        }
     }
 
     fn git_run(
         &mut self,
+        repo_idx: usize,
         cx: &mut Context<Self>,
         action: impl FnOnce(&GitRepo) -> Result<(), String>,
     ) {
-        if let Some(repo) = &self.git_repo {
-            self.git_feedback = action(repo).err().map(|e| (e, true));
+        if let Some(state) = self.git_repos.get_mut(repo_idx) {
+            state.feedback = action(&state.repo).err().map(|e| (e, true));
+            state.confirm_discard = None;
         }
-        self.git_confirm_discard = None;
-        self.refresh_git(cx);
-        self.reload_git_diff();
+        self.active_git_repo = repo_idx;
+        self.refresh_git_repo(repo_idx, cx);
         cx.notify();
     }
 
     pub(super) fn git_stage_all(&mut self, cx: &mut Context<Self>) {
-        self.git_run(cx, GitRepo::stage_all);
+        self.git_stage_all_repo(self.active_git_repo, cx);
     }
 
     pub(super) fn git_unstage_all(&mut self, cx: &mut Context<Self>) {
-        self.git_run(cx, GitRepo::unstage_all);
+        self.git_unstage_all_repo(self.active_git_repo, cx);
     }
 
-    fn git_stage_entry(&mut self, entry: &GitEntry, cx: &mut Context<Self>) {
-        let path = entry.path.clone();
-        self.git_run(cx, |repo| repo.stage(&path));
+    fn git_stage_all_repo(&mut self, repo_idx: usize, cx: &mut Context<Self>) {
+        self.git_run(repo_idx, cx, GitRepo::stage_all);
     }
 
-    fn git_unstage_entry(&mut self, entry: &GitEntry, cx: &mut Context<Self>) {
+    fn git_unstage_all_repo(&mut self, repo_idx: usize, cx: &mut Context<Self>) {
+        self.git_run(repo_idx, cx, GitRepo::unstage_all);
+    }
+
+    fn git_stage_entry(&mut self, repo_idx: usize, entry: &GitEntry, cx: &mut Context<Self>) {
         let path = entry.path.clone();
-        self.git_run(cx, |repo| repo.unstage(&path));
+        self.git_run(repo_idx, cx, |repo| repo.stage(&path));
+    }
+
+    fn git_unstage_entry(&mut self, repo_idx: usize, entry: &GitEntry, cx: &mut Context<Self>) {
+        let path = entry.path.clone();
+        self.git_run(repo_idx, cx, |repo| repo.unstage(&path));
     }
 
     /// Two-step discard: first click arms it, second click deletes the changes.
-    fn git_discard_entry(&mut self, entry: &GitEntry, cx: &mut Context<Self>) {
-        if self.git_confirm_discard.as_deref() == Some(entry.path.as_str()) {
+    fn git_discard_entry(&mut self, repo_idx: usize, entry: &GitEntry, cx: &mut Context<Self>) {
+        let armed = self
+            .git_repos
+            .get(repo_idx)
+            .is_some_and(|r| r.confirm_discard.as_deref() == Some(entry.path.as_str()));
+        if armed {
             let entry = entry.clone();
-            self.git_run(cx, |repo| repo.discard(&entry));
-            self.git_feedback = Some(("Changes discarded".to_string(), false));
-        } else {
-            self.git_confirm_discard = Some(entry.path.clone());
+            self.git_run(repo_idx, cx, |repo| repo.discard(&entry));
+            if let Some(state) = self.git_repos.get_mut(repo_idx) {
+                state.feedback = Some(("Changes discarded".to_string(), false));
+            }
+        } else if let Some(state) = self.git_repos.get_mut(repo_idx) {
+            state.confirm_discard = Some(entry.path.clone());
             cx.notify();
         }
     }
 
     pub(super) fn git_init(&mut self, cx: &mut Context<Self>) {
-        let Some(dir) = self.workspace_dir().map(std::path::Path::to_path_buf) else {
+        let Some(dir) = self.workspace_dir().map(Path::to_path_buf) else {
             return;
         };
         match GitRepo::init(&dir) {
-            Ok(repo) => {
-                self.git_repo = Some(repo);
-                self.git_feedback = Some(("Repository initialized".to_string(), false));
-                self.refresh_git(cx);
+            Ok(_repo) => {
+                self.rediscover_and_refresh_git(cx);
+                if let Some(first) = self.git_repos.first_mut() {
+                    first.feedback = Some(("Repository initialized".to_string(), false));
+                }
             }
-            Err(err) => self.git_feedback = Some((err, true)),
+            Err(err) => self.git_init_feedback = Some((err, true)),
         }
         cx.notify();
     }
 
     pub(super) fn show_git_diff(
         &mut self,
+        repo_idx: usize,
         entry: &GitEntry,
         staged: bool,
         window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(repo) = &self.git_repo {
-            let text = repo.diff_file(entry, staged);
+        if let Some(state) = self.git_repos.get_mut(repo_idx) {
+            let text = state.repo.diff_file(entry, staged);
+            let repo_root = state.repo.root().to_path_buf();
+            state.confirm_discard = None;
             self.git_diff = Some(GitDiffView {
+                repo_root,
                 entry: entry.clone(),
                 staged,
                 text,
             });
             self.diff_open = true;
+            self.active_git_repo = repo_idx;
         }
-        self.git_confirm_discard = None;
         window.focus(&self.focus_handle, cx);
         cx.notify();
+    }
+
+    /// Recomputes the open diff only if it belongs to `repo_idx`.
+    pub(super) fn reload_git_diff_for(&mut self, repo_idx: usize) {
+        let Some(state) = self.git_repos.get(repo_idx) else {
+            return;
+        };
+        let belongs = self
+            .git_diff
+            .as_ref()
+            .is_some_and(|v| v.repo_root == state.repo.root());
+        if !belongs {
+            return;
+        }
+        self.reload_git_diff();
     }
 
     /// Recomputes the open diff after the working tree changed.
@@ -145,22 +519,28 @@ impl Workbench {
         let Some(view) = self.git_diff.take() else {
             return;
         };
+        let Some(state) = self
+            .git_repos
+            .iter()
+            .find(|r| r.repo.root() == view.repo_root)
+        else {
+            return;
+        };
         let list = if view.staged {
-            &self.git_status.staged
+            &state.status.staged
         } else {
-            &self.git_status.unstaged
+            &state.status.unstaged
         };
         let Some(entry) = list.iter().find(|e| e.path == view.entry.path).cloned() else {
             return;
         };
-        if let Some(repo) = &self.git_repo {
-            let text = repo.diff_file(&entry, view.staged);
-            self.git_diff = Some(GitDiffView {
-                entry,
-                staged: view.staged,
-                text,
-            });
-        }
+        let text = state.repo.diff_file(&entry, view.staged);
+        self.git_diff = Some(GitDiffView {
+            repo_root: view.repo_root,
+            entry,
+            staged: view.staged,
+            text,
+        });
     }
 
     // ───────────────────────────── rendering ─────────────────────────────
@@ -213,18 +593,20 @@ impl Workbench {
     fn git_row(
         &self,
         cx: &Context<Self>,
+        repo_idx: usize,
         idx: usize,
         entry: &GitEntry,
         staged: bool,
     ) -> impl IntoElement {
         let t = &self.theme;
-        let selected = self
-            .git_diff
-            .as_ref()
-            .is_some_and(|d| d.staged == staged && d.entry.path == entry.path);
-        let armed = !staged && self.git_confirm_discard.as_deref() == Some(entry.path.as_str());
+        let state = &self.git_repos[repo_idx];
+        let selected = self.git_diff.as_ref().is_some_and(|d| {
+            d.repo_root == state.repo.root() && d.staged == staged && d.entry.path == entry.path
+        });
+        let armed = !staged && state.confirm_discard.as_deref() == Some(entry.path.as_str());
         let color = rgb(status_color(entry.code));
         let section: &'static str = if staged { "git-staged" } else { "git-changes" };
+        let id_base = repo_idx * 100_000 + idx;
 
         let row_entry = entry.clone();
         let mut dir = entry.dir_name().to_string();
@@ -234,10 +616,10 @@ impl Workbench {
 
         let mut actions = div().flex().items_center().flex_shrink_0();
         if entry.code != 'D' {
-            let open_path = self.git_repo.as_ref().map(|r| r.root().join(&entry.path));
+            let open_path = state.repo.root().join(&entry.path);
             actions = actions.child(
                 self.git_icon_button(
-                    (section, 10_000 + idx),
+                    (section, 10_000 + id_base),
                     icons::GO_TO_FILE,
                     hsla(t.sidebar_fg),
                 )
@@ -245,9 +627,7 @@ impl Workbench {
                     MouseButton::Left,
                     cx.listener(move |this, _e, w, cx| {
                         cx.stop_propagation();
-                        if let Some(path) = open_path.clone() {
-                            this.open_or_focus_file(path, w, cx);
-                        }
+                        this.open_or_focus_file(open_path.clone(), w, cx);
                     }),
                 ),
             );
@@ -255,21 +635,25 @@ impl Workbench {
         if staged {
             let e = entry.clone();
             actions = actions.child(
-                self.git_icon_button((section, 20_000 + idx), icons::REMOVE, hsla(t.sidebar_fg))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _e, _w, cx| {
-                            cx.stop_propagation();
-                            this.git_unstage_entry(&e, cx);
-                        }),
-                    ),
+                self.git_icon_button(
+                    (section, 20_000 + id_base),
+                    icons::REMOVE,
+                    hsla(t.sidebar_fg),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _e, _w, cx| {
+                        cx.stop_propagation();
+                        this.git_unstage_entry(repo_idx, &e, cx);
+                    }),
+                ),
             );
         } else {
             let discard_entry = entry.clone();
             let stage_entry = entry.clone();
             let discard_btn = if armed {
                 div()
-                    .id((section, 30_000 + idx))
+                    .id((section, 30_000 + id_base))
                     .h(px(20.0))
                     .px(px(6.0))
                     .flex()
@@ -283,33 +667,41 @@ impl Workbench {
                         MouseButton::Left,
                         cx.listener(move |this, _e, _w, cx| {
                             cx.stop_propagation();
-                            this.git_discard_entry(&discard_entry, cx);
+                            this.git_discard_entry(repo_idx, &discard_entry, cx);
                         }),
                     )
             } else {
-                self.git_icon_button((section, 30_000 + idx), icons::DISCARD, hsla(t.sidebar_fg))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _e, _w, cx| {
-                            cx.stop_propagation();
-                            this.git_discard_entry(&discard_entry, cx);
-                        }),
-                    )
+                self.git_icon_button(
+                    (section, 30_000 + id_base),
+                    icons::DISCARD,
+                    hsla(t.sidebar_fg),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _e, _w, cx| {
+                        cx.stop_propagation();
+                        this.git_discard_entry(repo_idx, &discard_entry, cx);
+                    }),
+                )
             };
             actions = actions.child(discard_btn).child(
-                self.git_icon_button((section, 20_000 + idx), icons::ADD, rgb(0x89d185).into())
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _e, _w, cx| {
-                            cx.stop_propagation();
-                            this.git_stage_entry(&stage_entry, cx);
-                        }),
-                    ),
+                self.git_icon_button(
+                    (section, 20_000 + id_base),
+                    icons::ADD,
+                    rgb(0x89d185).into(),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _e, _w, cx| {
+                        cx.stop_propagation();
+                        this.git_stage_entry(repo_idx, &stage_entry, cx);
+                    }),
+                ),
             );
         }
 
         div()
-            .id((section, idx))
+            .id((section, id_base))
             .h(px(24.0))
             .pl(px(12.0))
             .pr(px(6.0))
@@ -327,7 +719,7 @@ impl Workbench {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _e, w, cx| {
-                    this.show_git_diff(&row_entry, staged, w, cx);
+                    this.show_git_diff(repo_idx, &row_entry, staged, w, cx);
                 }),
             )
             .child(
@@ -375,7 +767,7 @@ impl Workbench {
             .flex()
             .flex_col()
             .overflow_y_scroll()
-            .font_family("monospace")
+            .font_family(crate::editor::EditorView::mono_font_family())
             .text_size(px(12.0))
             .text_color(hsla(t.editor_fg))
             .on_mouse_down(
@@ -570,15 +962,24 @@ impl Workbench {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _e, _w, cx| {
-                                    this.git_feedback = None;
-                                    this.refresh_git(cx);
+                                    this.rediscover_and_refresh_git(cx);
                                     cx.notify();
                                 }),
                             ),
                     ),
             );
 
-        if self.git_repo.is_none() {
+        if self.git_repos.is_empty() {
+            if self.git_loading {
+                return panel.child(
+                    div()
+                        .px(px(14.0))
+                        .py(px(8.0))
+                        .text_size(px(12.0))
+                        .text_color(hsla(t.muted_fg))
+                        .child("Scanning repositories..."),
+                );
+            }
             return panel
                 .child(
                     div()
@@ -608,7 +1009,7 @@ impl Workbench {
                             cx.listener(|this, _e, _w, cx| this.git_init(cx)),
                         ),
                 )
-                .children(self.git_feedback.as_ref().map(|(msg, is_err)| {
+                .children(self.git_init_feedback.as_ref().map(|(msg, is_err)| {
                     div()
                         .px(px(14.0))
                         .py(px(6.0))
@@ -622,124 +1023,6 @@ impl Workbench {
                 }));
         }
 
-        let status = &self.git_status;
-        let sync = match (status.ahead, status.behind) {
-            (0, 0) => String::new(),
-            (a, b) => format!("   ↑{a} ↓{b}"),
-        };
-        panel = panel.child(
-            div()
-                .px(px(12.0))
-                .pb(px(6.0))
-                .flex_shrink_0()
-                .text_size(px(12.0))
-                .text_color(hsla(t.muted_fg))
-                .child(format!("⎇ {}{sync}", status.branch)),
-        );
-
-        // Commit box
-        let commit_focused = self.input_focus == InputFocus::GitCommit;
-        let commit_display = if self.git_commit_msg.is_empty() && !commit_focused {
-            "Message (Ctrl+Enter to commit)".to_string()
-        } else if commit_focused {
-            format!("{}|", self.git_commit_msg)
-        } else {
-            self.git_commit_msg.clone()
-        };
-        panel = panel.child(
-            div()
-                .id("git-commit-input")
-                .mx(px(10.0))
-                .mb(px(6.0))
-                .px(px(8.0))
-                .py(px(6.0))
-                .min_h(px(34.0))
-                .flex_shrink_0()
-                .bg(hsla(t.palette_input_bg))
-                .border_1()
-                .border_color(if commit_focused {
-                    hsla(t.tab_active_top_border)
-                } else {
-                    hsla(t.panel_border)
-                })
-                .text_size(px(12.0))
-                .text_color(if self.git_commit_msg.is_empty() && !commit_focused {
-                    hsla(t.muted_fg)
-                } else {
-                    hsla(t.editor_fg)
-                })
-                .cursor(CursorStyle::IBeam)
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _e, w, cx| {
-                        this.input_focus = InputFocus::GitCommit;
-                        w.focus(&this.focus_handle, cx);
-                        cx.notify();
-                    }),
-                )
-                .child(commit_display),
-        );
-
-        let (commit_label, can_commit) = if !status.staged.is_empty() {
-            (format!("✓ Commit ({})", status.staged.len()), true)
-        } else if !status.unstaged.is_empty() {
-            ("✓ Commit All".to_string(), true)
-        } else {
-            ("Nothing to commit".to_string(), false)
-        };
-        let can_commit = can_commit && !self.git_commit_msg.trim().is_empty();
-        panel = panel.child(
-            div()
-                .id("git-commit-btn")
-                .mx(px(10.0))
-                .mb(px(8.0))
-                .h(px(28.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .flex_shrink_0()
-                .cursor(if can_commit {
-                    CursorStyle::PointingHand
-                } else {
-                    CursorStyle::OperationNotAllowed
-                })
-                .bg(hsla(t.status_bar_bg))
-                .opacity(if can_commit { 1.0 } else { 0.5 })
-                .text_color(hsla(t.status_bar_fg))
-                .text_size(px(12.0))
-                .hover(|s| s.opacity(0.85))
-                .child(commit_label)
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _e, _w, cx| this.commit_git(cx)),
-                ),
-        );
-
-        if let Some((msg, is_err)) = &self.git_feedback {
-            panel = panel.child(
-                div()
-                    .mx(px(10.0))
-                    .mb(px(6.0))
-                    .px(px(8.0))
-                    .py(px(4.0))
-                    .flex_shrink_0()
-                    .border_l_2()
-                    .border_color(if *is_err {
-                        rgb(0xf48771)
-                    } else {
-                        rgb(0x89d185)
-                    })
-                    .text_size(px(11.0))
-                    .text_color(if *is_err {
-                        rgb(0xf48771)
-                    } else {
-                        rgb(0x89d185)
-                    })
-                    .child(msg.clone()),
-            );
-        }
-
-        // Lists
         let mut list = div()
             .id("git-list")
             .flex_1()
@@ -748,50 +1031,332 @@ impl Workbench {
             .flex_col()
             .overflow_y_scroll();
 
-        if status.is_clean() {
+        for (repo_idx, repo_state) in self.git_repos.iter().enumerate() {
+            let status = &repo_state.status;
+            let total_changes = status.staged.len() + status.unstaged.len();
+            let sync = match (status.ahead, status.behind) {
+                (0, 0) => String::new(),
+                (a, b) => format!(" ↑{a} ↓{b}"),
+            };
+            let chevron = if repo_state.expanded {
+                icons::CHEVRON_DOWN
+            } else {
+                icons::CHEVRON_RIGHT
+            };
+
+            let mut header = div()
+                .id(("git-repo-header", repo_idx))
+                .h(px(28.0))
+                .px(px(8.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(4.0))
+                .flex_shrink_0()
+                .cursor(CursorStyle::PointingHand)
+                .bg(hsla(t.tabs_bg))
+                .border_t_1()
+                .border_color(hsla(t.panel_border))
+                .hover(|s| s.bg(hsla(t.current_line_bg)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _e, _w, cx| {
+                        if let Some(r) = this.git_repos.get_mut(repo_idx) {
+                            r.expanded = !r.expanded;
+                        }
+                        this.active_git_repo = repo_idx;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_color(hsla(t.muted_fg))
+                                .child(icons::icon(chevron, 12.0)),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(12.0))
+                                .text_color(hsla(t.tab_active_fg))
+                                .child(repo_state.display_name.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(hsla(t.muted_fg))
+                                .child(if repo_state.loading {
+                                    "loading...".to_string()
+                                } else {
+                                    format!("⎇ {}{sync}", status.branch)
+                                }),
+                        ),
+                );
+
+            let mut right_bar = div().flex().items_center().gap(px(4.0)).flex_shrink_0();
+            if total_changes > 0 {
+                right_bar = right_bar.child(
+                    div()
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .bg(hsla(t.palette_selected_bg))
+                        .text_size(px(10.0))
+                        .text_color(hsla(t.sidebar_fg))
+                        .child(total_changes.to_string()),
+                );
+            }
+            right_bar = right_bar.child(
+                self.git_icon_button(
+                    ("git-repo-refresh", repo_idx),
+                    icons::REFRESH,
+                    hsla(t.sidebar_fg),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _e, _w, cx| {
+                        cx.stop_propagation();
+                        if let Some(r) = this.git_repos.get_mut(repo_idx) {
+                            r.feedback = None;
+                        }
+                        this.refresh_git_repo(repo_idx, cx);
+                        cx.notify();
+                    }),
+                ),
+            );
+            header = header.child(right_bar);
+            list = list.child(header);
+
+            if !repo_state.expanded {
+                continue;
+            }
+
+            // Commit box for this repo
+            let commit_focused =
+                self.input_focus == InputFocus::GitCommit && self.active_git_repo == repo_idx;
+            let commit_display = if repo_state.commit_msg.is_empty() && !commit_focused {
+                "Message (Ctrl+Enter to commit)".to_string()
+            } else if commit_focused {
+                repo_state.commit_msg.display_with_cursor()
+            } else {
+                repo_state.commit_msg.text().to_string()
+            };
             list = list.child(
                 div()
-                    .px(px(14.0))
-                    .py(px(10.0))
+                    .id(("git-commit-input", repo_idx))
+                    .mx(px(10.0))
+                    .mt(px(6.0))
+                    .mb(px(6.0))
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .min_h(px(34.0))
+                    .flex_shrink_0()
+                    .bg(hsla(t.palette_input_bg))
+                    .border_1()
+                    .border_color(if commit_focused {
+                        hsla(t.tab_active_top_border)
+                    } else {
+                        hsla(t.panel_border)
+                    })
                     .text_size(px(12.0))
-                    .text_color(hsla(t.muted_fg))
-                    .child("No changes. Working tree clean."),
+                    .text_color(if repo_state.commit_msg.is_empty() && !commit_focused {
+                        hsla(t.muted_fg)
+                    } else {
+                        hsla(t.editor_fg)
+                    })
+                    .cursor(CursorStyle::IBeam)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _e, w, cx| {
+                            this.active_git_repo = repo_idx;
+                            this.input_focus = InputFocus::GitCommit;
+                            w.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        }),
+                    )
+                    .child(commit_display),
             );
-        }
 
-        if !status.staged.is_empty() {
-            let unstage_all = self
-                .git_icon_button("git-unstage-all", icons::REMOVE, hsla(t.sidebar_fg))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _e, _w, cx| this.git_unstage_all(cx)),
+            let (commit_label, can_commit) = if !status.staged.is_empty() {
+                (format!("✓ Commit ({})", status.staged.len()), true)
+            } else if !status.unstaged.is_empty() {
+                ("✓ Commit All".to_string(), true)
+            } else {
+                ("Nothing to commit".to_string(), false)
+            };
+            let can_commit = can_commit && !repo_state.commit_msg.text().trim().is_empty();
+            list = list.child(
+                div()
+                    .id(("git-commit-btn", repo_idx))
+                    .mx(px(10.0))
+                    .mb(px(8.0))
+                    .h(px(28.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .cursor(if can_commit {
+                        CursorStyle::PointingHand
+                    } else {
+                        CursorStyle::OperationNotAllowed
+                    })
+                    .bg(hsla(t.status_bar_bg))
+                    .opacity(if can_commit { 1.0 } else { 0.5 })
+                    .text_color(hsla(t.status_bar_fg))
+                    .text_size(px(12.0))
+                    .hover(|s| s.opacity(0.85))
+                    .child(commit_label)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _e, _w, cx| this.commit_git_repo(repo_idx, cx)),
+                    ),
+            );
+
+            if let Some((msg, is_err)) = &repo_state.feedback {
+                list = list.child(
+                    div()
+                        .mx(px(10.0))
+                        .mb(px(6.0))
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .flex_shrink_0()
+                        .border_l_2()
+                        .border_color(if *is_err {
+                            rgb(0xf48771)
+                        } else {
+                            rgb(0x89d185)
+                        })
+                        .text_size(px(11.0))
+                        .text_color(if *is_err {
+                            rgb(0xf48771)
+                        } else {
+                            rgb(0x89d185)
+                        })
+                        .child(msg.clone()),
                 );
-            list = list.child(self.git_section_header(
-                format!("STAGED CHANGES ({})", status.staged.len()),
-                vec![unstage_all],
-            ));
-            for (idx, entry) in status.staged.iter().enumerate() {
-                list = list.child(self.git_row(cx, idx, entry, true));
             }
-        }
 
-        if !status.unstaged.is_empty() {
-            let stage_all = self
-                .git_icon_button("git-stage-all", icons::ADD, rgb(0x89d185).into())
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _e, _w, cx| this.git_stage_all(cx)),
+            if status.is_clean() {
+                list = list.child(
+                    div()
+                        .px(px(14.0))
+                        .py(px(8.0))
+                        .text_size(px(12.0))
+                        .text_color(hsla(t.muted_fg))
+                        .child("No changes. Working tree clean."),
                 );
-            list = list.child(self.git_section_header(
-                format!("CHANGES ({})", status.unstaged.len()),
-                vec![stage_all],
-            ));
-            for (idx, entry) in status.unstaged.iter().enumerate() {
-                list = list.child(self.git_row(cx, idx, entry, false));
+            }
+
+            if !status.staged.is_empty() {
+                let unstage_all = self
+                    .git_icon_button(
+                        ("git-unstage-all", repo_idx),
+                        icons::REMOVE,
+                        hsla(t.sidebar_fg),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _e, _w, cx| {
+                            this.git_unstage_all_repo(repo_idx, cx);
+                        }),
+                    );
+                list = list.child(self.git_section_header(
+                    format!("STAGED CHANGES ({})", status.staged.len()),
+                    vec![unstage_all],
+                ));
+                for (idx, entry) in status.staged.iter().enumerate() {
+                    list = list.child(self.git_row(cx, repo_idx, idx, entry, true));
+                }
+            }
+
+            if !status.unstaged.is_empty() {
+                let stage_all = self
+                    .git_icon_button(
+                        ("git-stage-all", repo_idx),
+                        icons::ADD,
+                        rgb(0x89d185).into(),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _e, _w, cx| {
+                            this.git_stage_all_repo(repo_idx, cx);
+                        }),
+                    );
+                list = list.child(self.git_section_header(
+                    format!("CHANGES ({})", status.unstaged.len()),
+                    vec![stage_all],
+                ));
+                for (idx, entry) in status.unstaged.iter().enumerate() {
+                    list = list.child(self.git_row(cx, repo_idx, idx, entry, false));
+                }
             }
         }
 
         panel = panel.child(list);
         panel
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CommitInput;
+
+    #[test]
+    fn commit_input_arrow_keys_and_inline_editing() {
+        let mut input = CommitInput::default();
+        input.insert("fix bug");
+        assert_eq!(input.display_with_cursor(), "fix bug|");
+
+        input.move_left();
+        input.move_left();
+        input.move_left();
+        assert_eq!(input.display_with_cursor(), "fix |bug");
+
+        input.insert("real ");
+        assert_eq!(input.display_with_cursor(), "fix real |bug");
+
+        input.move_right();
+        input.backspace();
+        assert_eq!(input.display_with_cursor(), "fix real |ug");
+
+        input.delete();
+        assert_eq!(input.display_with_cursor(), "fix real |g");
+
+        input.move_home(false);
+        assert_eq!(input.display_with_cursor(), "|fix real g");
+        input.move_end(false);
+        assert_eq!(input.display_with_cursor(), "fix real g|");
+    }
+
+    #[test]
+    fn commit_input_multiline_up_down_and_utf8() {
+        let mut input = CommitInput::default();
+        input.insert("título\ncuerpo largo");
+        assert_eq!(input.display_with_cursor(), "título\ncuerpo largo|");
+
+        input.move_up();
+        assert_eq!(input.display_with_cursor(), "título|\ncuerpo largo");
+
+        input.move_left();
+        input.move_left();
+        assert_eq!(input.display_with_cursor(), "títu|lo\ncuerpo largo");
+
+        input.move_down();
+        assert_eq!(input.display_with_cursor(), "título\ncuer|po largo");
+
+        input.move_word_left();
+        assert_eq!(input.display_with_cursor(), "título\n|cuerpo largo");
+        input.move_word_right();
+        assert_eq!(input.display_with_cursor(), "título\ncuerpo| largo");
+
+        input.clear();
+        assert_eq!(input.display_with_cursor(), "|");
     }
 }

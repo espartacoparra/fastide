@@ -57,13 +57,32 @@ pub(crate) fn preset_bindings(preset: Preset) -> Vec<RawBinding> {
         ("{m}+shift+e", "workbench.view.explorer", None),
         ("{m}+shift+f", "workbench.view.search", None),
         ("{m}+shift+g", "workbench.view.scm", None),
+        ("{m}+shift+m", "workbench.actions.view.problems", None),
+        ("{m}+=", "workbench.action.zoomIn", None),
+        ("{m}+-", "workbench.action.zoomOut", None),
+        ("{m}+0", "workbench.action.zoomReset", None),
         // Files & Tabs
         ("{m}+n", "workbench.action.files.newUntitledFile", None),
         ("{m}+s", "workbench.action.files.save", None),
+        ("{m}+alt+s", "workbench.action.files.saveAll", None),
         ("{m}+w", "workbench.action.closeActiveEditor", None),
+        ("{m}+shift+t", "workbench.action.reopenClosedEditor", None),
         ("{m}+\\", "workbench.action.splitEditor", None),
         ("ctrl+tab", "workbench.action.nextEditor", None),
         ("ctrl+shift+tab", "workbench.action.previousEditor", None),
+        ("{m}+pagedown", "workbench.action.nextEditor", None),
+        ("{m}+pageup", "workbench.action.previousEditor", None),
+        ("alt+1", "workbench.action.openEditorAtIndex1", None),
+        ("alt+2", "workbench.action.openEditorAtIndex2", None),
+        ("alt+3", "workbench.action.openEditorAtIndex3", None),
+        ("alt+4", "workbench.action.openEditorAtIndex4", None),
+        ("alt+5", "workbench.action.openEditorAtIndex5", None),
+        ("alt+6", "workbench.action.openEditorAtIndex6", None),
+        ("alt+7", "workbench.action.openEditorAtIndex7", None),
+        ("alt+8", "workbench.action.openEditorAtIndex8", None),
+        ("alt+9", "workbench.action.openEditorAtIndex9", None),
+        ("{m}+1", "workbench.action.focusFirstEditorGroup", None),
+        ("{m}+2", "workbench.action.focusSecondEditorGroup", None),
         // Editor — basic & clipboard
         ("{m}+z", "undo", Some("editorTextFocus")),
         ("{m}+shift+z", "redo", Some("editorTextFocus")),
@@ -84,7 +103,7 @@ pub(crate) fn preset_bindings(preset: Preset) -> Vec<RawBinding> {
             Some("editorTextFocus"),
         ),
         ("{m}+a", "editor.action.selectAll", Some("editorTextFocus")),
-        // Editor — lines & multi-cursor
+        // Editor — lines, comments & multi-cursor
         (
             "{m}+shift+k",
             "editor.action.deleteLines",
@@ -116,6 +135,16 @@ pub(crate) fn preset_bindings(preset: Preset) -> Vec<RawBinding> {
             Some("editorTextFocus"),
         ),
         (
+            "shift+alt+a",
+            "editor.action.blockComment",
+            Some("editorTextFocus"),
+        ),
+        (
+            "{m}+shift+a",
+            "editor.action.blockComment",
+            Some("editorTextFocus"),
+        ),
+        (
             "{m}+enter",
             "editor.action.insertLineAfter",
             Some("editorTextFocus"),
@@ -142,6 +171,16 @@ pub(crate) fn preset_bindings(preset: Preset) -> Vec<RawBinding> {
             Some("editorTextFocus"),
         ),
         (
+            "{m}+shift+l",
+            "editor.action.selectHighlights",
+            Some("editorTextFocus"),
+        ),
+        (
+            "{m}+f2",
+            "editor.action.changeAll",
+            Some("editorTextFocus"),
+        ),
+        (
             "{m}+alt+up",
             "editor.action.insertCursorAbove",
             Some("editorTextFocus"),
@@ -152,6 +191,18 @@ pub(crate) fn preset_bindings(preset: Preset) -> Vec<RawBinding> {
             Some("editorTextFocus"),
         ),
         (
+            "shift+alt+i",
+            "editor.action.insertCursorAtEndOfEachLineSelected",
+            Some("editorTextFocus"),
+        ),
+        (
+            "{m}+shift+\\",
+            "editor.action.jumpToBracket",
+            Some("editorTextFocus"),
+        ),
+        ("{m}+up", "scrollLineUp", Some("editorTextFocus")),
+        ("{m}+down", "scrollLineDown", Some("editorTextFocus")),
+        (
             "escape",
             "removeSecondaryCursors",
             Some("editorTextFocus && editorHasMultipleSelections"),
@@ -161,6 +212,16 @@ pub(crate) fn preset_bindings(preset: Preset) -> Vec<RawBinding> {
         (
             "{m}+h",
             "editor.action.startFindReplaceAction",
+            Some("editorTextFocus"),
+        ),
+        (
+            "f3",
+            "editor.action.nextMatchFindAction",
+            Some("editorTextFocus"),
+        ),
+        (
+            "shift+f3",
+            "editor.action.previousMatchFindAction",
             Some("editorTextFocus"),
         ),
         (
@@ -175,14 +236,42 @@ pub(crate) fn preset_bindings(preset: Preset) -> Vec<RawBinding> {
             "editor.action.triggerSuggest",
             Some("editorTextFocus"),
         ),
-        // Chords (VSCode classic)
+        // Chords (VSCode classic Ctrl+K ...)
         (
             "{m}+k {m}+s",
             "workbench.action.openGlobalKeybindingsFile",
             None,
         ),
+        ("{m}+k s", "workbench.action.files.saveAll", None),
+        ("{m}+k w", "workbench.action.closeAllEditors", None),
+        ("{m}+k {m}+w", "workbench.action.closeAllEditors", None),
         ("{m}+k {m}+o", "workbench.action.files.openFolder", None),
         ("{m}+k {m}+t", "workbench.action.selectKeymap", None),
+        ("{m}+k z", "workbench.action.toggleZenMode", None),
+        (
+            "{m}+k {m}+i",
+            "editor.action.showHover",
+            Some("editorTextFocus"),
+        ),
+        ("{m}+k p", "copyFilePath", None),
+        ("{m}+k shift+alt+c", "copyRelativeFilePath", None),
+        (
+            "{m}+k {m}+c",
+            "editor.action.addCommentLine",
+            Some("editorTextFocus"),
+        ),
+        (
+            "{m}+k {m}+u",
+            "editor.action.removeCommentLine",
+            Some("editorTextFocus"),
+        ),
+        (
+            "{m}+k {m}+x",
+            "editor.action.trimTrailingWhitespace",
+            Some("editorTextFocus"),
+        ),
+        ("{m}+k {m}+left", "workbench.action.previousEditor", None),
+        ("{m}+k {m}+right", "workbench.action.nextEditor", None),
     ];
 
     templates

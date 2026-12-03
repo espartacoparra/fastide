@@ -7,7 +7,7 @@ mod watcher;
 
 pub use icons::{icon_for_path, FileIcon};
 pub use tree::{FileTree, SearchMatch, TreeRow};
-pub use watcher::WorkspaceWatcher;
+pub use watcher::{DirtyBatch, WorkspaceWatcher};
 
 #[cfg(test)]
 mod tests {
@@ -88,6 +88,43 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
         assert!(saw_change, "watcher should detect external file creation");
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn watcher_reports_specific_changed_paths() {
+        let root = temp_dir("watch-paths");
+        let sub_a = root.join("repo-a");
+        let sub_b = root.join("repo-b");
+        fs::create_dir_all(&sub_a).unwrap();
+        fs::create_dir_all(&sub_b).unwrap();
+
+        let watcher = WorkspaceWatcher::watch(&root).unwrap();
+        assert!(watcher.take_dirty_paths().is_none());
+
+        let target = sub_a.join("saved.txt");
+        fs::write(&target, "updated").unwrap();
+
+        let mut reported = Vec::new();
+        for _ in 0..40 {
+            if let Some(batch) = watcher.take_dirty_paths() {
+                assert!(!batch.overflow);
+                reported.extend(batch.paths);
+                if reported.iter().any(|p| p.ends_with("repo-a/saved.txt")) {
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(
+            reported.iter().any(|p| p.ends_with("repo-a/saved.txt")),
+            "expected repo-a/saved.txt in {reported:?}"
+        );
+        assert!(
+            !reported.iter().any(|p| p.starts_with(&sub_b)),
+            "repo-b should not be reported: {reported:?}"
+        );
 
         fs::remove_dir_all(&root).unwrap();
     }
