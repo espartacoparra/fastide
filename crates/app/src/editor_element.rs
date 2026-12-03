@@ -9,7 +9,8 @@ use gpui::{
 };
 
 use crate::editor::EditorView;
-use crate::theme::DarkPlus;
+use crate::theme::hsla;
+use theme::Theme;
 
 pub const FONT_SIZE_PX: f32 = 14.0;
 pub const LINE_HEIGHT_PX: f32 = 21.0;
@@ -188,13 +189,15 @@ impl Element for EditorElement {
             )
         };
 
+        let theme = Theme::dark_plus();
+
         // Measure max line number width for dynamic gutter sizing.
         let digits = total_lines.max(1).ilog10() as usize + 1;
         let sample_digits: SharedString = "9".repeat(digits.max(3)).into();
         let sample_run = TextRun {
             len: sample_digits.len(),
             font: font.clone(),
-            color: DarkPlus::line_number(),
+            color: hsla(theme.line_number),
             background_color: None,
             underline: None,
             strikethrough: None,
@@ -219,7 +222,8 @@ impl Element for EditorElement {
                 &byte_range,
                 marked_range.as_ref(),
                 &font,
-                DarkPlus::editor_fg(),
+                hsla(theme.editor_fg),
+                hsla(theme.ime_underline),
             );
             let shaped =
                 window
@@ -229,9 +233,9 @@ impl Element for EditorElement {
             // Shape gutter line number.
             let num_str: SharedString = (line_idx + 1).to_string().into();
             let num_color = if line_idx == primary_line {
-                DarkPlus::line_number_active()
+                hsla(theme.line_number_active)
             } else {
-                DarkPlus::line_number()
+                hsla(theme.line_number)
             };
             let num_run = TextRun {
                 len: num_str.len(),
@@ -300,12 +304,13 @@ impl Element for EditorElement {
             view.last_layout = Some(layout_snapshot);
         });
 
+        let theme = Theme::dark_plus();
         let layout = &prepaint.layout;
         let line_height = layout.line_height;
         let gutter_width = layout.gutter_width;
 
         // 1. Background fill.
-        window.paint_quad(fill(bounds, DarkPlus::editor_bg()));
+        window.paint_quad(fill(bounds, hsla(theme.editor_bg)));
 
         // Clip editor text area (everything right of the gutter).
         let text_area_bounds = Bounds::new(
@@ -328,7 +333,7 @@ impl Element for EditorElement {
                             point(text_area_bounds.origin.x, vline.origin_y),
                             size(text_area_bounds.size.width, line_height),
                         );
-                        window.paint_quad(fill(row_bounds, DarkPlus::current_line_bg()));
+                        window.paint_quad(fill(row_bounds, hsla(theme.current_line_bg)));
                         break;
                     }
                 }
@@ -352,7 +357,7 @@ impl Element for EditorElement {
                         if x1 > x0 {
                             let rect =
                                 Bounds::new(point(x0, vline.origin_y), size(x1 - x0, line_height));
-                            window.paint_quad(fill(rect, DarkPlus::selection_bg()));
+                            window.paint_quad(fill(rect, hsla(theme.selection_bg)));
                         }
                     }
                 }
@@ -373,7 +378,7 @@ impl Element for EditorElement {
                 if prepaint.is_focused {
                     for &caret_offset in &prepaint.carets {
                         if let Some(caret_bounds) = layout.caret_bounds_for_offset(caret_offset) {
-                            window.paint_quad(fill(caret_bounds, DarkPlus::cursor()));
+                            window.paint_quad(fill(caret_bounds, hsla(theme.cursor)));
                         }
                     }
                 }
@@ -387,12 +392,12 @@ impl Element for EditorElement {
                 bounds: gutter_bounds,
             }),
             |window| {
-                window.paint_quad(fill(gutter_bounds, DarkPlus::gutter_bg()));
+                window.paint_quad(fill(gutter_bounds, hsla(theme.gutter_bg)));
                 let border_bounds = Bounds::new(
                     point(bounds.origin.x + gutter_width - px(1.0), bounds.origin.y),
                     size(px(1.0), bounds.size.height),
                 );
-                window.paint_quad(fill(border_bounds, DarkPlus::gutter_border()));
+                window.paint_quad(fill(border_bounds, hsla(theme.gutter_border)));
 
                 let right_edge = bounds.origin.x + gutter_width - px(GUTTER_PAD_RIGHT_PX);
                 for (shaped_num, origin_y) in &prepaint.gutter_lines {
@@ -425,7 +430,7 @@ impl Element for EditorElement {
                 ),
                 size(px(SCROLLBAR_WIDTH_PX), thumb_height),
             );
-            window.paint_quad(fill(thumb_bounds, DarkPlus::scrollbar_thumb()));
+            window.paint_quad(fill(thumb_bounds, hsla(theme.scrollbar_thumb)));
         }
 
         let _ = &prepaint.marked_range;
@@ -440,6 +445,7 @@ fn build_line_runs(
     marked_range: Option<&Range<usize>>,
     font: &gpui::Font,
     color: gpui::Hsla,
+    ime_underline_color: gpui::Hsla,
 ) -> Vec<TextRun> {
     if text.is_empty() {
         return Vec::new();
@@ -487,7 +493,7 @@ fn build_line_runs(
             background_color: None,
             underline: Some(UnderlineStyle {
                 thickness: px(1.0),
-                color: Some(DarkPlus::ime_underline()),
+                color: Some(ime_underline_color),
                 wavy: false,
             }),
             strikethrough: None,

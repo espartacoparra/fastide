@@ -1,0 +1,261 @@
+//! Pure command registry (VSCode command IDs) and context key store.
+
+use std::collections::HashMap;
+
+/// Metadata for a command exposed in the command palette and keymap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandMeta {
+    pub id: &'static str,
+    pub category: &'static str,
+    pub title: &'static str,
+}
+
+impl CommandMeta {
+    pub const fn new(id: &'static str, category: &'static str, title: &'static str) -> Self {
+        Self {
+            id,
+            category,
+            title,
+        }
+    }
+
+    pub fn display_label(&self) -> String {
+        if self.category.is_empty() {
+            self.title.to_string()
+        } else {
+            format!("{}: {}", self.category, self.title)
+        }
+    }
+}
+
+/// Typed context key value evaluated by `when` clauses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContextValue {
+    Bool(bool),
+    Str(String),
+}
+
+impl ContextValue {
+    pub fn is_truthy(&self) -> bool {
+        match self {
+            Self::Bool(b) => *b,
+            Self::Str(s) => !s.is_empty(),
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Str(s) => Some(s.as_str()),
+            Self::Bool(_) => None,
+        }
+    }
+}
+
+/// Runtime context keys (`editorTextFocus`, `inQuickOpen`, `sideBarFocus`, …).
+#[derive(Debug, Clone, Default)]
+pub struct ContextMap {
+    values: HashMap<String, ContextValue>,
+}
+
+impl ContextMap {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set_bool(&mut self, key: impl Into<String>, value: bool) {
+        self.values.insert(key.into(), ContextValue::Bool(value));
+    }
+
+    pub fn set_str(&mut self, key: impl Into<String>, value: impl Into<String>) {
+        self.values
+            .insert(key.into(), ContextValue::Str(value.into()));
+    }
+
+    pub fn get(&self, key: &str) -> Option<&ContextValue> {
+        self.values.get(key)
+    }
+
+    pub fn is_truthy(&self, key: &str) -> bool {
+        self.values.get(key).is_some_and(ContextValue::is_truthy)
+    }
+}
+
+/// Registry of VSCode-compatible command IDs.
+#[derive(Debug, Clone, Default)]
+pub struct CommandRegistry {
+    list: Vec<CommandMeta>,
+    by_id: HashMap<&'static str, usize>,
+}
+
+impl CommandRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers every built-in workbench and editor command for fastIde.
+    pub fn with_builtins() -> Self {
+        let mut reg = Self::new();
+        for meta in BUILTIN_COMMANDS {
+            reg.register(meta.clone());
+        }
+        reg
+    }
+
+    pub fn register(&mut self, meta: CommandMeta) {
+        if let Some(&idx) = self.by_id.get(meta.id) {
+            self.list[idx] = meta;
+        } else {
+            let idx = self.list.len();
+            self.by_id.insert(meta.id, idx);
+            self.list.push(meta);
+        }
+    }
+
+    pub fn get(&self, id: &str) -> Option<&CommandMeta> {
+        self.by_id.get(id).map(|&idx| &self.list[idx])
+    }
+
+    pub fn contains(&self, id: &str) -> bool {
+        self.by_id.contains_key(id)
+    }
+
+    pub fn all(&self) -> &[CommandMeta] {
+        &self.list
+    }
+
+    /// Filters commands by `query` (case-insensitive multi-term substring match
+    /// against both display label and command ID), sorted by relevance.
+    pub fn search(&self, query: &str) -> Vec<&CommandMeta> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return self.list.iter().collect();
+        }
+        let terms: Vec<String> = trimmed
+            .split_whitespace()
+            .map(|t| t.to_lowercase())
+            .collect();
+
+        let mut scored: Vec<(u8, usize, &CommandMeta)> = self
+            .list
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, meta)| {
+                let label_lc = meta.display_label().to_lowercase();
+                let id_lc = meta.id.to_lowercase();
+                let all_match = terms
+                    .iter()
+                    .all(|t| label_lc.contains(t) || id_lc.contains(t));
+                if !all_match {
+                    return None;
+                }
+                let q_lc = trimmed.to_lowercase();
+                let rank = if label_lc.starts_with(&q_lc)
+                    || meta.title.to_lowercase().starts_with(&q_lc)
+                {
+                    0
+                } else if label_lc.contains(&q_lc) {
+                    1
+                } else {
+                    2
+                };
+                Some((rank, idx, meta))
+            })
+            .collect();
+
+        scored.sort_by_key(|&(rank, idx, _)| (rank, idx));
+        scored.into_iter().map(|(_, _, meta)| meta).collect()
+    }
+}
+
+/// Built-in VSCode-compatible command IDs supported by fastIde.
+pub const BUILTIN_COMMANDS: &[CommandMeta] = &[
+    // Workbench / View
+    CommandMeta::new("workbench.action.showCommands", "View", "Show All Commands"),
+    CommandMeta::new(
+        "workbench.action.toggleSidebarVisibility",
+        "View",
+        "Toggle Primary Side Bar Visibility",
+    ),
+    CommandMeta::new(
+        "workbench.action.toggleAuxiliaryBar",
+        "View",
+        "Toggle Secondary Side Bar Visibility",
+    ),
+    CommandMeta::new(
+        "workbench.action.terminal.toggleTerminal",
+        "View",
+        "Toggle Terminal",
+    ),
+    CommandMeta::new("workbench.view.explorer", "View", "Show Explorer"),
+    CommandMeta::new("workbench.view.search", "View", "Show Search"),
+    CommandMeta::new("workbench.view.scm", "View", "Show Source Control"),
+    // Files & Tabs
+    CommandMeta::new(
+        "workbench.action.files.newUntitledFile",
+        "File",
+        "New Untitled Text File",
+    ),
+    CommandMeta::new("workbench.action.files.save", "File", "Save"),
+    CommandMeta::new("workbench.action.closeActiveEditor", "View", "Close Editor"),
+    CommandMeta::new("workbench.action.nextEditor", "View", "Open Next Editor"),
+    CommandMeta::new(
+        "workbench.action.previousEditor",
+        "View",
+        "Open Previous Editor",
+    ),
+    // Editor actions
+    CommandMeta::new("undo", "Edit", "Undo"),
+    CommandMeta::new("redo", "Edit", "Redo"),
+    CommandMeta::new("editor.action.clipboardCopyAction", "Edit", "Copy"),
+    CommandMeta::new("editor.action.clipboardCutAction", "Edit", "Cut"),
+    CommandMeta::new("editor.action.clipboardPasteAction", "Edit", "Paste"),
+    CommandMeta::new("editor.action.selectAll", "Selection", "Select All"),
+    CommandMeta::new("editor.action.deleteLines", "Edit", "Delete Line"),
+    // Preferences
+    CommandMeta::new(
+        "workbench.action.selectKeymap",
+        "Preferences",
+        "Select Keybinding Map",
+    ),
+    CommandMeta::new(
+        "workbench.action.openGlobalKeybindingsFile",
+        "Preferences",
+        "Open Keyboard Shortcuts (JSON)",
+    ),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtins_registered_and_searchable() {
+        let reg = CommandRegistry::with_builtins();
+        assert!(reg.contains("workbench.action.showCommands"));
+        assert!(reg.contains("workbench.action.files.save"));
+        assert!(!reg.contains("nonexistent.command"));
+
+        let results = reg.search("toggle terminal");
+        assert!(!results.is_empty());
+        assert_eq!(results[0].id, "workbench.action.terminal.toggleTerminal");
+
+        let save = reg.search("save");
+        assert_eq!(save[0].id, "workbench.action.files.save");
+    }
+
+    #[test]
+    fn context_map_truthiness() {
+        let mut ctx = ContextMap::new();
+        assert!(!ctx.is_truthy("editorTextFocus"));
+        ctx.set_bool("editorTextFocus", true);
+        assert!(ctx.is_truthy("editorTextFocus"));
+        ctx.set_str("activeView", "explorer");
+        assert!(ctx.is_truthy("activeView"));
+        assert_eq!(
+            ctx.get("activeView").and_then(ContextValue::as_str),
+            Some("explorer")
+        );
+        ctx.set_str("activeView", "");
+        assert!(!ctx.is_truthy("activeView"));
+    }
+}

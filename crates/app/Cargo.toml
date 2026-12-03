@@ -5,12 +5,15 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-# Pinned to the exact gpui-pre snapshot used by gpui-component 0.12 (for Phase 3)
+# Pinned to the exact gpui-pre snapshot used by gpui-component 0.12
 # because gpui 0.2.2 on crates.io pulls an outdated xattr 0.2.3 that breaks on
 # modern libc.
 gpui = { package = "gpui-pre", version = "=0.3.15" }
 gpui-platform = { package = "gpui-pre-platform", version = "=0.3.15", features = ["wayland", "x11"] }
+commands = { path = "../commands" }
+keymap = { path = "../keymap" }
 text-core = { path = "../text-core" }
+theme = { path = "../theme" }
 
 [lints]
 workspace = true

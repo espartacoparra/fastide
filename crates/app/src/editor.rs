@@ -10,7 +10,8 @@ use gpui::{
 use text_core::{Buffer, Motion, SelectionSet};
 
 use crate::editor_element::{EditorElement, EditorLayout, LINE_HEIGHT_PX, TOP_PADDING_PX};
-use crate::theme::DarkPlus;
+use crate::theme::hsla;
+use theme::Theme;
 
 actions!(
     editor,
@@ -53,32 +54,8 @@ actions!(
 
 pub const KEY_CONTEXT: &str = "Editor";
 
-#[cfg(target_os = "macos")]
-const PRIMARY_MOD_BINDINGS: &[(&str, &str)] = &[
-    ("cmd-a", "select_all"),
-    ("cmd-z", "undo"),
-    ("cmd-shift-z", "redo"),
-    ("cmd-y", "redo"),
-    ("cmd-c", "copy"),
-    ("cmd-x", "cut"),
-    ("cmd-v", "paste"),
-    ("cmd-s", "save"),
-];
-
-#[cfg(not(target_os = "macos"))]
-const PRIMARY_MOD_BINDINGS: &[(&str, &str)] = &[
-    ("ctrl-a", "select_all"),
-    ("ctrl-z", "undo"),
-    ("ctrl-shift-z", "redo"),
-    ("ctrl-y", "redo"),
-    ("ctrl-c", "copy"),
-    ("ctrl-x", "cut"),
-    ("ctrl-v", "paste"),
-    ("ctrl-s", "save"),
-];
-
 fn editor_keybindings() -> Vec<KeyBinding> {
-    let mut bindings = vec![
+    vec![
         KeyBinding::new("backspace", Backspace, Some(KEY_CONTEXT)),
         KeyBinding::new("delete", Delete, Some(KEY_CONTEXT)),
         KeyBinding::new("enter", Enter, Some(KEY_CONTEXT)),
@@ -105,25 +82,12 @@ fn editor_keybindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-shift-end", SelectDocEnd, Some(KEY_CONTEXT)),
         KeyBinding::new("pageup", PageUp, Some(KEY_CONTEXT)),
         KeyBinding::new("pagedown", PageDown, Some(KEY_CONTEXT)),
-    ];
-    for &(key, kind) in PRIMARY_MOD_BINDINGS {
-        let binding = match kind {
-            "select_all" => KeyBinding::new(key, SelectAll, Some(KEY_CONTEXT)),
-            "undo" => KeyBinding::new(key, Undo, Some(KEY_CONTEXT)),
-            "redo" => KeyBinding::new(key, Redo, Some(KEY_CONTEXT)),
-            "copy" => KeyBinding::new(key, Copy, Some(KEY_CONTEXT)),
-            "cut" => KeyBinding::new(key, Cut, Some(KEY_CONTEXT)),
-            "paste" => KeyBinding::new(key, Paste, Some(KEY_CONTEXT)),
-            "save" => KeyBinding::new(key, Save, Some(KEY_CONTEXT)),
-            _ => unreachable!(),
-        };
-        bindings.push(binding);
-    }
-    bindings
+    ]
 }
 
-/// Registers Phase 2 baseline VSCode-like keybindings for the editor view.
-/// Will be superseded by the `keymap` crate in Phase 3.
+/// Registers low-level cursor motion & text-editing keys for `EditorView`.
+/// Command-level shortcuts (save, undo, copy, chords, overrides) are resolved
+/// by `crates/keymap` in `Workbench`.
 pub fn bind_keys(cx: &mut gpui::App) {
     cx.bind_keys(editor_keybindings());
 }
@@ -155,7 +119,7 @@ impl EditorView {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
 
-        let view = Self {
+        Self {
             buffer,
             selections: SelectionSet::new(),
             file_path,
@@ -166,9 +130,103 @@ impl EditorView {
             last_layout: None,
             is_selecting: false,
             status_message,
-        };
-        view.sync_window_title(window);
-        view
+        }
+    }
+
+    pub fn title(&self) -> String {
+        self.file_path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("Untitled")
+            .to_string()
+    }
+
+    pub fn file_path(&self) -> Option<&PathBuf> {
+        self.file_path.as_ref()
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.buffer.is_dirty()
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.selections.as_slice().iter().any(|s| !s.is_empty())
+    }
+
+    pub fn cursor_line_col(&self) -> (usize, usize) {
+        let head = self.selections.primary().head;
+        (
+            self.buffer.line_index(head) + 1,
+            self.buffer.column(head) + 1,
+        )
+    }
+
+    pub fn status_message(&self) -> Option<&str> {
+        self.status_message.as_deref()
+    }
+
+    pub fn language_label(&self) -> &'static str {
+        match self
+            .file_path
+            .as_ref()
+            .and_then(|p| p.extension())
+            .and_then(|e| e.to_str())
+        {
+            Some("rs") => "Rust",
+            Some("ts" | "tsx") => "TypeScript",
+            Some("js" | "jsx" | "mjs") => "JavaScript",
+            Some("py") => "Python",
+            Some("go") => "Go",
+            Some("md") => "Markdown",
+            Some("toml") => "TOML",
+            Some("json" | "jsonc") => "JSON",
+            Some("yml" | "yaml") => "YAML",
+            Some("sh" | "bash") => "Shell",
+            _ => "Plain Text",
+        }
+    }
+
+    pub fn undo_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.on_undo(&Undo, window, cx);
+    }
+
+    pub fn redo_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.on_redo(&Redo, window, cx);
+    }
+
+    pub fn copy_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.on_copy(&Copy, window, cx);
+    }
+
+    pub fn cut_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.on_cut(&Cut, window, cx);
+    }
+
+    pub fn paste_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.on_paste(&Paste, window, cx);
+    }
+
+    pub fn select_all_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.on_select_all(&SelectAll, window, cx);
+    }
+
+    pub fn save_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.on_save(&Save, window, cx);
+    }
+
+    pub fn delete_current_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let head = self.selections.primary().head;
+        self.marked_range = None;
+        self.buffer.break_undo_group();
+        self.selections.select_line_at(&self.buffer, head);
+        if self.selections.insert(&mut self.buffer, "").is_ok() {
+            self.status_message = None;
+            self.ensure_cursor_visible();
+            self.sync_window_title(window);
+            window.notify_text_input_changed(&self.focus_handle);
+            cx.notify();
+        }
     }
 
     pub fn mono_font() -> Font {
@@ -603,20 +661,7 @@ impl EntityInputHandler for EditorView {
 
 impl Render for EditorView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let primary = self.selections.primary();
-        let line = self.buffer.line_index(primary.head) + 1;
-        let col = self.buffer.column(primary.head) + 1;
-        let file_label = self
-            .file_path
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "Untitled".to_string());
-        let dirty_mark = if self.buffer.is_dirty() { " ●" } else { "" };
-        let left_status = match &self.status_message {
-            Some(msg) => format!("{file_label}{dirty_mark}  —  {msg}"),
-            None => format!("{file_label}{dirty_mark}"),
-        };
-        let right_status = format!("Ln {line}, Col {col}   UTF-8");
+        let theme = Theme::dark_plus();
 
         div()
             .id("editor-root")
@@ -625,7 +670,7 @@ impl Render for EditorView {
             .flex()
             .flex_col()
             .size_full()
-            .bg(DarkPlus::editor_bg())
+            .bg(hsla(theme.editor_bg))
             .on_action(cx.listener(Self::on_backspace))
             .on_action(cx.listener(Self::on_delete))
             .on_action(cx.listener(Self::on_enter))
@@ -715,20 +760,6 @@ impl Render for EditorView {
                     .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
                     .on_scroll(cx.listener(Self::on_scroll))
                     .child(EditorElement::new(cx.entity())),
-            )
-            .child(
-                div()
-                    .h(px(24.0))
-                    .w_full()
-                    .px(px(12.0))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .bg(DarkPlus::status_bar_bg())
-                    .text_color(DarkPlus::status_bar_fg())
-                    .text_size(px(12.0))
-                    .child(left_status)
-                    .child(right_status),
             )
     }
 }

@@ -858,6 +858,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d7b894f5411737b7867f4827955924d7c254fc9f4d91a6aad6b097804b1018b"
 
 [[package]]
+name = "commands"
+version = "0.1.0"
+
+[[package]]
 name = "concurrent-queue"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1429,9 +1433,12 @@ dependencies = [
 name = "fastide"
 version = "0.1.0"
 dependencies = [
+ "commands",
  "gpui-pre",
  "gpui-pre-platform",
+ "keymap",
  "text-core",
+ "theme",
 ]
 
 [[package]]
@@ -2775,6 +2782,15 @@ dependencies = [
  "cfg-if",
  "futures-util",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "keymap"
+version = "0.1.0"
+dependencies = [
+ "commands",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -5010,6 +5026,14 @@ version = "0.1.0"
 dependencies = [
  "memmap2",
  "proptest",
+]
+
+[[package]]
+name = "theme"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
