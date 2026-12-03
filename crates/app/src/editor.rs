@@ -1,12 +1,16 @@
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::PathBuf;
 
+use git::GutterMark;
 use gpui::{
     actions, div, px, Bounds, ClipboardItem, Context, EntityInputHandler, FocusHandle, Focusable,
     Font, FontFeatures, FontStyle, FontWeight, InteractiveElement, IntoElement, KeyBinding,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point,
     Render, ScrollDelta, ScrollEvent, SharedString, Styled, UTF16Selection, Window,
 };
+use lsp_client::Diagnostic;
+use syntax::Language;
 use text_core::{Buffer, Motion, Selection, SelectionSet};
 
 use crate::editor_element::{EditorElement, EditorLayout, LINE_HEIGHT_PX, TOP_PADDING_PX};
@@ -96,6 +100,11 @@ pub struct EditorView {
     pub(crate) buffer: Buffer,
     pub(crate) selections: SelectionSet,
     pub(crate) file_path: Option<PathBuf>,
+    pub(crate) language: Language,
+    pub(crate) git_markers: HashMap<usize, GutterMark>,
+    pub(crate) diagnostics: Vec<Diagnostic>,
+    pub(crate) find_matches: Vec<Range<usize>>,
+    pub(crate) find_index: usize,
     pub(crate) focus_handle: FocusHandle,
     pub(crate) scroll_y: Pixels,
     pub(crate) scroll_x: Pixels,
@@ -115,6 +124,7 @@ impl EditorView {
             Some(_) => (Buffer::new(), Some("New file".to_string())),
             None => (Buffer::new(), None),
         };
+        let language = Language::from_path(file_path.as_deref());
 
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
@@ -123,6 +133,11 @@ impl EditorView {
             buffer,
             selections: SelectionSet::new(),
             file_path,
+            language,
+            git_markers: HashMap::new(),
+            diagnostics: Vec::new(),
+            find_matches: Vec::new(),
+            find_index: 0,
             focus_handle,
             scroll_y: px(0.0),
             scroll_x: px(0.0),
@@ -130,6 +145,123 @@ impl EditorView {
             last_layout: None,
             is_selecting: false,
             status_message,
+        }
+    }
+
+    pub fn buffer_text(&self) -> String {
+        self.buffer.text()
+    }
+
+    pub fn language(&self) -> Language {
+        self.language
+    }
+
+    pub fn set_git_markers(&mut self, markers: HashMap<usize, GutterMark>, cx: &mut Context<Self>) {
+        self.git_markers = markers;
+        cx.notify();
+    }
+
+    pub fn set_diagnostics(&mut self, diags: Vec<Diagnostic>, cx: &mut Context<Self>) {
+        self.diagnostics = diags;
+        cx.notify();
+    }
+
+    pub fn update_find(&mut self, query: &str, cx: &mut Context<Self>) -> (usize, usize) {
+        self.find_matches.clear();
+        self.find_index = 0;
+        if !query.is_empty() {
+            let text = self.buffer.text();
+            let q_lc = query.to_lowercase();
+            let text_lc = text.to_lowercase();
+            let mut pos = 0;
+            while let Some(rel) = text_lc[pos..].find(&q_lc) {
+                let start = pos + rel;
+                let end = (start + query.len()).min(text.len());
+                if self.buffer.slice(start..end).is_ok() {
+                    self.find_matches.push(start..end);
+                }
+                pos = start + q_lc.len().max(1);
+                if self.find_matches.len() >= 2_000 {
+                    break;
+                }
+            }
+        }
+        cx.notify();
+        (
+            if self.find_matches.is_empty() { 0 } else { 1 },
+            self.find_matches.len(),
+        )
+    }
+
+    pub fn find_step(&mut self, backward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.find_matches.is_empty() {
+            return;
+        }
+        if backward {
+            self.find_index = if self.find_index == 0 {
+                self.find_matches.len() - 1
+            } else {
+                self.find_index - 1
+            };
+        } else {
+            self.find_index = (self.find_index + 1) % self.find_matches.len();
+        }
+        let range = self.find_matches[self.find_index].clone();
+        self.selections.set_selection(range.start, range.end);
+        self.ensure_cursor_visible();
+        window.notify_text_selection_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    pub fn replace_current(
+        &mut self,
+        query: &str,
+        replacement: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.find_matches.is_empty() {
+            return;
+        }
+        let range = self.find_matches[self.find_index % self.find_matches.len()].clone();
+        self.buffer.break_undo_group();
+        if self.buffer.replace(range.clone(), replacement).is_ok() {
+            self.selections.set_cursor(range.start + replacement.len());
+            self.update_find(query, cx);
+            self.ensure_cursor_visible();
+            self.sync_window_title(window);
+            window.notify_text_input_changed(&self.focus_handle);
+            cx.notify();
+        }
+    }
+
+    pub fn replace_all(
+        &mut self,
+        query: &str,
+        replacement: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.find_matches.is_empty() {
+            return;
+        }
+        self.buffer.begin_group();
+        for range in self.find_matches.clone().into_iter().rev() {
+            let _ = self.buffer.replace(range, replacement);
+        }
+        self.buffer.end_group();
+        self.selections.clamp(&self.buffer);
+        self.update_find(query, cx);
+        self.sync_window_title(window);
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    pub fn clear_find(&mut self, cx: &mut Context<Self>) {
+        if !self.find_matches.is_empty() {
+            self.find_matches.clear();
+            self.find_index = 0;
+            cx.notify();
         }
     }
 

@@ -1,16 +1,20 @@
+use std::collections::HashMap;
 use std::ops::Range;
 use std::panic::Location;
 
+use git::GutterMark;
 use gpui::{
-    fill, point, px, size, App, Bounds, ContentMask, CursorStyle, Element, ElementId,
+    fill, point, px, rgb, size, App, Bounds, ContentMask, CursorStyle, Element, ElementId,
     ElementInputHandler, Entity, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId,
     LayoutId, Pixels, Point, ShapedLine, SharedString, Style, TextAlign, TextRun, UnderlineStyle,
     Window,
 };
+use lsp_client::DiagnosticSeverity;
+use syntax::{highlight_line, Language};
+use theme::Theme;
 
 use crate::editor::EditorView;
 use crate::theme::hsla;
-use theme::Theme;
 
 pub const FONT_SIZE_PX: f32 = 14.0;
 pub const LINE_HEIGHT_PX: f32 = 21.0;
@@ -21,7 +25,6 @@ pub const TOP_PADDING_PX: f32 = 6.0;
 const SCROLLBAR_WIDTH_PX: f32 = 10.0;
 const CARET_WIDTH_PX: f32 = 2.0;
 
-/// One shaped visible line cached from the last frame for hit-testing and IME.
 #[derive(Clone)]
 pub struct VisibleLine {
     pub line_index: usize,
@@ -30,8 +33,6 @@ pub struct VisibleLine {
     pub origin_y: Pixels,
 }
 
-/// Geometry captured during `prepaint` so mouse hit-testing and IME bounds
-/// stay pixel-accurate with what was just painted.
 #[derive(Clone)]
 pub struct EditorLayout {
     pub bounds: Bounds<Pixels>,
@@ -43,8 +44,6 @@ pub struct EditorLayout {
 }
 
 impl EditorLayout {
-    /// Converts a window-space `point` into a `(line_index, byte_offset)` in
-    /// the document, clamped to the visible/document bounds.
     pub fn byte_offset_for_point(&self, pos: Point<Pixels>, buf_len: usize) -> usize {
         if self.visible_lines.is_empty() {
             return 0;
@@ -65,8 +64,6 @@ impl EditorLayout {
         (vline.byte_range.start + in_line).min(buf_len)
     }
 
-    /// Computes a caret rectangle in window coordinates for `byte_offset`, if
-    /// that offset lies on one of the currently visible lines.
     pub fn caret_bounds_for_offset(&self, byte_offset: usize) -> Option<Bounds<Pixels>> {
         for vline in &self.visible_lines {
             if byte_offset >= vline.byte_range.start && byte_offset <= vline.byte_range.end {
@@ -95,11 +92,13 @@ impl EditorElement {
 pub struct PrepaintState {
     hitbox: Hitbox,
     layout: EditorLayout,
-    gutter_lines: Vec<(ShapedLine, Pixels)>,
+    gutter_lines: Vec<(usize, ShapedLine, Pixels)>,
     primary_line: usize,
     selections: Vec<Range<usize>>,
+    find_matches: Vec<Range<usize>>,
     carets: Vec<usize>,
-    marked_range: Option<Range<usize>>,
+    git_markers: HashMap<usize, GutterMark>,
+    diag_lines: HashMap<usize, DiagnosticSeverity>,
     scroll_y: Pixels,
     is_focused: bool,
 }
@@ -150,8 +149,12 @@ impl Element for EditorElement {
             scroll_x,
             primary_line,
             selections,
+            find_matches,
             carets,
             marked_range,
+            language,
+            git_markers,
+            diag_lines,
             is_focused,
             raw_lines,
         ) = {
@@ -173,8 +176,18 @@ impl Element for EditorElement {
                 .filter(|s| !s.is_empty())
                 .map(|s| s.range())
                 .collect();
+            let find_matches = view.find_matches.clone();
             let carets: Vec<usize> = view.selections.as_slice().iter().map(|s| s.head).collect();
             let marked_range = view.marked_range.clone();
+            let language = view.language;
+            let git_markers = view.git_markers.clone();
+            let mut diag_lines: HashMap<usize, DiagnosticSeverity> = HashMap::new();
+            for d in &view.diagnostics {
+                let entry = diag_lines.entry(d.line).or_insert(d.severity);
+                if d.severity == DiagnosticSeverity::Error {
+                    *entry = DiagnosticSeverity::Error;
+                }
+            }
             let is_focused = view.focus_handle.is_focused(window);
             (
                 total_lines,
@@ -182,8 +195,12 @@ impl Element for EditorElement {
                 scroll_x,
                 primary_line,
                 selections,
+                find_matches,
                 carets,
                 marked_range,
+                language,
+                git_markers,
+                diag_lines,
                 is_focused,
                 raw_lines,
             )
@@ -216,13 +233,14 @@ impl Element for EditorElement {
             let origin_y =
                 bounds.origin.y + px(TOP_PADDING_PX) + line_height * (line_idx as f32) - scroll_y;
 
-            // Build text runs (with underline on any IME marked range overlapping this line).
+            let diag_sev = diag_lines.get(&line_idx).copied();
             let runs = build_line_runs(
                 &text,
                 &byte_range,
+                language,
                 marked_range.as_ref(),
+                diag_sev,
                 &font,
-                hsla(theme.editor_fg),
                 hsla(theme.ime_underline),
             );
             let shaped =
@@ -230,7 +248,6 @@ impl Element for EditorElement {
                     .text_system()
                     .shape_line(SharedString::from(text), font_size, &runs, None);
 
-            // Shape gutter line number.
             let num_str: SharedString = (line_idx + 1).to_string().into();
             let num_color = if line_idx == primary_line {
                 hsla(theme.line_number_active)
@@ -255,7 +272,7 @@ impl Element for EditorElement {
                 shaped,
                 origin_y,
             });
-            gutter_lines.push((shaped_num, origin_y));
+            gutter_lines.push((line_idx, shaped_num, origin_y));
         }
 
         let layout = EditorLayout {
@@ -273,8 +290,10 @@ impl Element for EditorElement {
             gutter_lines,
             primary_line,
             selections,
+            find_matches,
             carets,
-            marked_range,
+            git_markers,
+            diag_lines,
             scroll_y,
             is_focused,
         }
@@ -298,7 +317,6 @@ impl Element for EditorElement {
         );
         window.set_cursor_style(CursorStyle::IBeam, &prepaint.hitbox);
 
-        // Save layout back to EditorView for mouse hit-testing and IME bounds queries.
         let layout_snapshot = prepaint.layout.clone();
         self.editor.update(cx, |view, _| {
             view.last_layout = Some(layout_snapshot);
@@ -309,10 +327,8 @@ impl Element for EditorElement {
         let line_height = layout.line_height;
         let gutter_width = layout.gutter_width;
 
-        // 1. Background fill.
         window.paint_quad(fill(bounds, hsla(theme.editor_bg)));
 
-        // Clip editor text area (everything right of the gutter).
         let text_area_bounds = Bounds::new(
             point(bounds.origin.x + gutter_width, bounds.origin.y),
             size(
@@ -326,7 +342,7 @@ impl Element for EditorElement {
                 bounds: text_area_bounds,
             }),
             |window| {
-                // 2. Current line highlight.
+                // Current line highlight
                 for vline in &layout.visible_lines {
                     if vline.line_index == prepaint.primary_line {
                         let row_bounds = Bounds::new(
@@ -338,31 +354,24 @@ impl Element for EditorElement {
                     }
                 }
 
-                // 3. Selection highlights.
-                for sel in &prepaint.selections {
-                    for vline in &layout.visible_lines {
-                        let line_start = vline.byte_range.start;
-                        let line_end = vline.byte_range.end;
-                        if sel.end < line_start || sel.start > line_end {
-                            continue;
-                        }
-                        let sel_start = sel.start.max(line_start) - line_start;
-                        let sel_end = sel.end.min(line_end) - line_start;
-                        let x0 = layout.text_origin_x + vline.shaped.x_for_index(sel_start);
-                        let mut x1 = layout.text_origin_x + vline.shaped.x_for_index(sel_end);
-                        // Show selection across the newline at end of line.
-                        if sel.end > line_end {
-                            x1 += px(8.0);
-                        }
-                        if x1 > x0 {
-                            let rect =
-                                Bounds::new(point(x0, vline.origin_y), size(x1 - x0, line_height));
-                            window.paint_quad(fill(rect, hsla(theme.selection_bg)));
-                        }
-                    }
+                // In-file find match highlights
+                let find_bg: gpui::Hsla = rgb(0x515c6a).into();
+                for m in &prepaint.find_matches {
+                    paint_range_highlight(m, layout, line_height, find_bg, window);
                 }
 
-                // 4. Visible lines text.
+                // Selection highlights
+                for sel in &prepaint.selections {
+                    paint_range_highlight(
+                        sel,
+                        layout,
+                        line_height,
+                        hsla(theme.selection_bg),
+                        window,
+                    );
+                }
+
+                // Visible lines text (syntax highlighted)
                 for vline in &layout.visible_lines {
                     let _ = vline.shaped.paint(
                         point(layout.text_origin_x, vline.origin_y),
@@ -374,7 +383,7 @@ impl Element for EditorElement {
                     );
                 }
 
-                // 5. Carets (when focused).
+                // Carets
                 if prepaint.is_focused {
                     for &caret_offset in &prepaint.carets {
                         if let Some(caret_bounds) = layout.caret_bounds_for_offset(caret_offset) {
@@ -385,7 +394,7 @@ impl Element for EditorElement {
             },
         );
 
-        // 6. Gutter background, separator, and right-aligned line numbers.
+        // Gutter background, border, Git diff markers, and line numbers
         let gutter_bounds = Bounds::new(bounds.origin, size(gutter_width, bounds.size.height));
         window.with_content_mask(
             Some(ContentMask {
@@ -400,7 +409,20 @@ impl Element for EditorElement {
                 window.paint_quad(fill(border_bounds, hsla(theme.gutter_border)));
 
                 let right_edge = bounds.origin.x + gutter_width - px(GUTTER_PAD_RIGHT_PX);
-                for (shaped_num, origin_y) in &prepaint.gutter_lines {
+                for (line_idx, shaped_num, origin_y) in &prepaint.gutter_lines {
+                    if let Some(mark) = prepaint.git_markers.get(line_idx) {
+                        let color: gpui::Hsla = match mark {
+                            GutterMark::Added => rgb(0x587c0c).into(),
+                            GutterMark::Modified => rgb(0x0c7d9d).into(),
+                            GutterMark::Deleted => rgb(0x94151b).into(),
+                        };
+                        let bar = Bounds::new(
+                            point(bounds.origin.x + gutter_width - px(4.0), *origin_y),
+                            size(px(3.0), line_height),
+                        );
+                        window.paint_quad(fill(bar, color));
+                    }
+
                     let x = right_edge - shaped_num.width();
                     let _ = shaped_num.paint(
                         point(x, *origin_y),
@@ -414,7 +436,7 @@ impl Element for EditorElement {
             },
         );
 
-        // 7. Subtle vertical scrollbar thumb when content exceeds viewport height.
+        // Vertical scrollbar thumb
         let content_height = px(TOP_PADDING_PX * 2.0) + line_height * (layout.total_lines as f32);
         if content_height > bounds.size.height && bounds.size.height > px(0.0) {
             let ratio = f32::from(bounds.size.height) / f32::from(content_height);
@@ -433,79 +455,93 @@ impl Element for EditorElement {
             window.paint_quad(fill(thumb_bounds, hsla(theme.scrollbar_thumb)));
         }
 
-        let _ = &prepaint.marked_range;
+        let _ = &prepaint.diag_lines;
     }
 }
 
-/// Splits a line into styled `TextRun`s, underlining any active IME marked
-/// (preedit) range that overlaps `byte_range`.
+fn paint_range_highlight(
+    range: &Range<usize>,
+    layout: &EditorLayout,
+    line_height: Pixels,
+    color: gpui::Hsla,
+    window: &mut Window,
+) {
+    for vline in &layout.visible_lines {
+        let line_start = vline.byte_range.start;
+        let line_end = vline.byte_range.end;
+        if range.end < line_start || range.start > line_end {
+            continue;
+        }
+        let s = range.start.max(line_start) - line_start;
+        let e = range.end.min(line_end) - line_start;
+        let x0 = layout.text_origin_x + vline.shaped.x_for_index(s);
+        let mut x1 = layout.text_origin_x + vline.shaped.x_for_index(e);
+        if range.end > line_end {
+            x1 += px(8.0);
+        }
+        if x1 > x0 {
+            let rect = Bounds::new(point(x0, vline.origin_y), size(x1 - x0, line_height));
+            window.paint_quad(fill(rect, color));
+        }
+    }
+}
+
 fn build_line_runs(
     text: &str,
     byte_range: &Range<usize>,
+    language: Language,
     marked_range: Option<&Range<usize>>,
+    diag_severity: Option<DiagnosticSeverity>,
     font: &gpui::Font,
-    color: gpui::Hsla,
     ime_underline_color: gpui::Hsla,
 ) -> Vec<TextRun> {
     if text.is_empty() {
         return Vec::new();
     }
-    let Some(marked) = marked_range else {
-        return vec![TextRun {
-            len: text.len(),
-            font: font.clone(),
-            color,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        }];
-    };
 
-    if marked.end <= byte_range.start || marked.start >= byte_range.end {
-        return vec![TextRun {
-            len: text.len(),
-            font: font.clone(),
-            color,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        }];
-    }
+    let spans = highlight_line(text, language);
+    let diag_underline = diag_severity.map(|sev| UnderlineStyle {
+        thickness: px(1.0),
+        color: Some(match sev {
+            DiagnosticSeverity::Error => rgb(0xf44747).into(),
+            DiagnosticSeverity::Warning => rgb(0xcca700).into(),
+            _ => rgb(0x3794ff).into(),
+        }),
+        wavy: true,
+    });
 
-    let m_start = marked.start.max(byte_range.start) - byte_range.start;
-    let m_end = marked.end.min(byte_range.end) - byte_range.start;
-    let mut runs = Vec::with_capacity(3);
-    if m_start > 0 {
-        runs.push(TextRun {
-            len: m_start,
-            font: font.clone(),
-            color,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        });
-    }
-    if m_end > m_start {
-        runs.push(TextRun {
-            len: m_end - m_start,
-            font: font.clone(),
-            color,
-            background_color: None,
-            underline: Some(UnderlineStyle {
+    let marked_rel = marked_range.and_then(|m| {
+        if m.end <= byte_range.start || m.start >= byte_range.end {
+            None
+        } else {
+            Some(
+                (m.start.max(byte_range.start) - byte_range.start)
+                    ..(m.end.min(byte_range.end) - byte_range.start),
+            )
+        }
+    });
+
+    let mut runs = Vec::with_capacity(spans.len());
+    for span in spans {
+        let color: gpui::Hsla = rgb(span.kind.dark_plus_rgb()).into();
+        let is_marked = marked_rel
+            .as_ref()
+            .is_some_and(|m| span.range.start < m.end && span.range.end > m.start);
+        let underline = if is_marked {
+            Some(UnderlineStyle {
                 thickness: px(1.0),
                 color: Some(ime_underline_color),
                 wavy: false,
-            }),
-            strikethrough: None,
-        });
-    }
-    if m_end < text.len() {
+            })
+        } else {
+            diag_underline
+        };
         runs.push(TextRun {
-            len: text.len() - m_end,
+            len: span.range.len(),
             font: font.clone(),
             color,
             background_color: None,
-            underline: None,
+            underline,
             strikethrough: None,
         });
     }

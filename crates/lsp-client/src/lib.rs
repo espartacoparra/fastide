@@ -1,0 +1,443 @@
+//! Lightweight JSON-RPC 2.0 LSP client over stdio (zero UI dependencies).
+//!
+//! Lazy-starts language servers (`rust-analyzer`, `typescript-language-server`,
+//! `pyright-langserver`, `gopls`) on demand, handles `Content-Length` framing,
+//! tracks diagnostics per document URI, and exposes definition/hover/completion.
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
+
+use serde_json::{json, Value};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiagnosticSeverity {
+    Error,
+    Warning,
+    Info,
+    Hint,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Diagnostic {
+    pub line: usize,
+    pub start_col: usize,
+    pub end_col: usize,
+    pub severity: DiagnosticSeverity,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Location {
+    pub path: PathBuf,
+    pub line: usize,
+    pub col: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletionItem {
+    pub label: String,
+    pub detail: Option<String>,
+}
+
+/// Maps a language ID to its default LSP server binary + args.
+pub fn default_server_for_language(
+    lang_id: &str,
+) -> Option<(&'static str, &'static [&'static str])> {
+    match lang_id {
+        "rust" => Some(("rust-analyzer", &[])),
+        "typescript" | "javascript" => Some(("typescript-language-server", &["--stdio"])),
+        "python" => Some(("pyright-langserver", &["--stdio"])),
+        "go" => Some(("gopls", &[])),
+        _ => None,
+    }
+}
+
+pub fn path_to_uri(path: &Path) -> String {
+    let abs = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    format!("file://{}", abs.display())
+}
+
+pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
+    uri.strip_prefix("file://").map(PathBuf::from)
+}
+
+/// Encodes a JSON-RPC payload with LSP `Content-Length` framing.
+pub fn frame_message(payload: &Value) -> Vec<u8> {
+    let body = payload.to_string();
+    format!("Content-Length: {}\r\n\r\n{}", body.len(), body).into_bytes()
+}
+
+/// Reads one `Content-Length`-framed JSON-RPC message from `reader`.
+pub fn read_framed_message(reader: &mut impl BufRead) -> std::io::Result<Option<Value>> {
+    let mut content_length: Option<usize> = None;
+    let mut header = String::new();
+    loop {
+        header.clear();
+        let n = reader.read_line(&mut header)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        let trimmed = header.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some(val) = trimmed.strip_prefix("Content-Length:") {
+            content_length = val.trim().parse().ok();
+        }
+    }
+    let Some(len) = content_length else {
+        return Ok(None);
+    };
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf)?;
+    let val = serde_json::from_slice(&buf)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    Ok(Some(val))
+}
+
+pub struct LspClient {
+    _child: Child,
+    stdin: Mutex<ChildStdin>,
+    next_id: AtomicU64,
+    pending: Arc<Mutex<HashMap<u64, mpsc::Sender<Value>>>>,
+    diagnostics: Arc<Mutex<HashMap<String, Vec<Diagnostic>>>>,
+    diag_dirty: Arc<AtomicBool>,
+    doc_versions: Mutex<HashMap<String, i64>>,
+}
+
+impl LspClient {
+    /// Spawns and initializes an LSP server for `root_dir`.
+    pub fn start(program: &str, args: &[&str], root_dir: &Path) -> Result<Self, String> {
+        let mut child = Command::new(program)
+            .args(args)
+            .current_dir(root_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("failed to spawn LSP '{program}': {e}"))?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "LSP stdin unavailable".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "LSP stdout unavailable".to_string())?;
+
+        let pending: Arc<Mutex<HashMap<u64, mpsc::Sender<Value>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let diagnostics: Arc<Mutex<HashMap<String, Vec<Diagnostic>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let diag_dirty = Arc::new(AtomicBool::new(false));
+
+        let pending_bg = Arc::clone(&pending);
+        let diags_bg = Arc::clone(&diagnostics);
+        let dirty_bg = Arc::clone(&diag_dirty);
+
+        thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            while let Ok(Some(msg)) = read_framed_message(&mut reader) {
+                if let Some(id) = msg.get("id").and_then(Value::as_u64) {
+                    if let Ok(mut map) = pending_bg.lock() {
+                        if let Some(tx) = map.remove(&id) {
+                            let _ = tx.send(msg);
+                        }
+                    }
+                } else if msg.get("method").and_then(Value::as_str)
+                    == Some("textDocument/publishDiagnostics")
+                {
+                    if let Some((uri, items)) = parse_publish_diagnostics(&msg) {
+                        if let Ok(mut map) = diags_bg.lock() {
+                            map.insert(uri, items);
+                            dirty_bg.store(true, Ordering::Release);
+                        }
+                    }
+                }
+            }
+        });
+
+        let client = Self {
+            _child: child,
+            stdin: Mutex::new(stdin),
+            next_id: AtomicU64::new(1),
+            pending,
+            diagnostics,
+            diag_dirty,
+            doc_versions: Mutex::new(HashMap::new()),
+        };
+
+        // Fire-and-forget initialize + initialized handshake (non-blocking for startup budget)
+        let root_uri = path_to_uri(root_dir);
+        let _ = client.send_raw(&json!({
+            "jsonrpc": "2.0",
+            "id": client.next_id.fetch_add(1, Ordering::Relaxed),
+            "method": "initialize",
+            "params": {
+                "processId": std::process::id(),
+                "rootUri": root_uri,
+                "capabilities": {
+                    "textDocument": {
+                        "completion": { "completionItem": { "snippetSupport": false } },
+                        "hover": { "contentFormat": ["plaintext"] },
+                        "publishDiagnostics": {}
+                    }
+                }
+            }
+        }));
+        let _ = client.notify("initialized", json!({}));
+
+        Ok(client)
+    }
+
+    pub fn did_open(&self, path: &Path, lang_id: &str, text: &str) {
+        let uri = path_to_uri(path);
+        if let Ok(mut versions) = self.doc_versions.lock() {
+            versions.insert(uri.clone(), 1);
+        }
+        let _ = self.notify(
+            "textDocument/didOpen",
+            json!({
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": lang_id,
+                    "version": 1,
+                    "text": text,
+                }
+            }),
+        );
+    }
+
+    pub fn did_change(&self, path: &Path, text: &str) {
+        let uri = path_to_uri(path);
+        let version = if let Ok(mut versions) = self.doc_versions.lock() {
+            let v = versions.entry(uri.clone()).or_insert(1);
+            *v += 1;
+            *v
+        } else {
+            2
+        };
+        let _ = self.notify(
+            "textDocument/didChange",
+            json!({
+                "textDocument": { "uri": uri, "version": version },
+                "contentChanges": [{ "text": text }]
+            }),
+        );
+    }
+
+    pub fn did_save(&self, path: &Path) {
+        let uri = path_to_uri(path);
+        let _ = self.notify(
+            "textDocument/didSave",
+            json!({ "textDocument": { "uri": uri } }),
+        );
+    }
+
+    pub fn definition(&self, path: &Path, line: usize, col: usize) -> Option<Location> {
+        let resp = self
+            .request(
+                "textDocument/definition",
+                json!({
+                    "textDocument": { "uri": path_to_uri(path) },
+                    "position": { "line": line, "character": col }
+                }),
+                std::time::Duration::from_millis(800),
+            )
+            .ok()?;
+        let result = resp.get("result")?;
+        let loc = if result.is_array() {
+            result.as_array()?.first()?
+        } else {
+            result
+        };
+        let uri = loc
+            .get("uri")
+            .or_else(|| loc.get("targetUri"))
+            .and_then(Value::as_str)?;
+        let range = loc
+            .get("range")
+            .or_else(|| loc.get("targetSelectionRange"))?;
+        let start = range.get("start")?;
+        Some(Location {
+            path: uri_to_path(uri)?,
+            line: start.get("line")?.as_u64()? as usize,
+            col: start.get("character")?.as_u64()? as usize,
+        })
+    }
+
+    pub fn completion(&self, path: &Path, line: usize, col: usize) -> Vec<CompletionItem> {
+        let Ok(resp) = self.request(
+            "textDocument/completion",
+            json!({
+                "textDocument": { "uri": path_to_uri(path) },
+                "position": { "line": line, "character": col }
+            }),
+            std::time::Duration::from_millis(800),
+        ) else {
+            return Vec::new();
+        };
+        let Some(result) = resp.get("result") else {
+            return Vec::new();
+        };
+        let items = result
+            .get("items")
+            .and_then(Value::as_array)
+            .or_else(|| result.as_array());
+        items
+            .map(|arr| {
+                arr.iter()
+                    .take(20)
+                    .filter_map(|item| {
+                        Some(CompletionItem {
+                            label: item.get("label")?.as_str()?.to_string(),
+                            detail: item
+                                .get("detail")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn take_diagnostics_dirty(&self) -> bool {
+        self.diag_dirty.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn diagnostics_for(&self, path: &Path) -> Vec<Diagnostic> {
+        let uri = path_to_uri(path);
+        self.diagnostics
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&uri).cloned())
+            .unwrap_or_default()
+    }
+
+    pub fn total_counts(&self) -> (usize, usize) {
+        let Ok(map) = self.diagnostics.lock() else {
+            return (0, 0);
+        };
+        let mut errors = 0;
+        let mut warnings = 0;
+        for diags in map.values() {
+            for d in diags {
+                match d.severity {
+                    DiagnosticSeverity::Error => errors += 1,
+                    DiagnosticSeverity::Warning => warnings += 1,
+                    _ => {}
+                }
+            }
+        }
+        (errors, warnings)
+    }
+
+    fn notify(&self, method: &str, params: Value) -> Result<(), String> {
+        self.send_raw(&json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params
+        }))
+    }
+
+    fn request(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: std::time::Duration,
+    ) -> Result<Value, String> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel();
+        if let Ok(mut map) = self.pending.lock() {
+            map.insert(id, tx);
+        }
+        self.send_raw(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params
+        }))?;
+        rx.recv_timeout(timeout)
+            .map_err(|_| format!("LSP request '{method}' timed out"))
+    }
+
+    fn send_raw(&self, payload: &Value) -> Result<(), String> {
+        let bytes = frame_message(payload);
+        let mut stdin = self
+            .stdin
+            .lock()
+            .map_err(|_| "LSP stdin mutex poisoned".to_string())?;
+        stdin
+            .write_all(&bytes)
+            .and_then(|()| stdin.flush())
+            .map_err(|e| format!("LSP write failed: {e}"))
+    }
+}
+
+pub fn parse_publish_diagnostics(msg: &Value) -> Option<(String, Vec<Diagnostic>)> {
+    let params = msg.get("params")?;
+    let uri = params.get("uri")?.as_str()?.to_string();
+    let arr = params.get("diagnostics")?.as_array()?;
+    let diags = arr
+        .iter()
+        .filter_map(|d| {
+            let range = d.get("range")?;
+            let start = range.get("start")?;
+            let end = range.get("end")?;
+            let severity = match d.get("severity").and_then(Value::as_u64) {
+                Some(1) => DiagnosticSeverity::Error,
+                Some(2) => DiagnosticSeverity::Warning,
+                Some(3) => DiagnosticSeverity::Info,
+                _ => DiagnosticSeverity::Hint,
+            };
+            Some(Diagnostic {
+                line: start.get("line")?.as_u64()? as usize,
+                start_col: start.get("character")?.as_u64()? as usize,
+                end_col: end.get("character")?.as_u64()? as usize,
+                severity,
+                message: d.get("message")?.as_str()?.to_string(),
+            })
+        })
+        .collect();
+    Some((uri, diags))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn frames_and_parses_jsonrpc_diagnostics() {
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": {
+                "uri": "file:///tmp/demo.rs",
+                "diagnostics": [{
+                    "range": {
+                        "start": { "line": 3, "character": 4 },
+                        "end": { "line": 3, "character": 10 }
+                    },
+                    "severity": 1,
+                    "message": "cannot find value `x`"
+                }]
+            }
+        });
+        let framed = frame_message(&payload);
+        let mut cursor = Cursor::new(framed);
+        let decoded = read_framed_message(&mut cursor).unwrap().unwrap();
+        let (uri, diags) = parse_publish_diagnostics(&decoded).unwrap();
+        assert_eq!(uri, "file:///tmp/demo.rs");
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].line, 3);
+        assert_eq!(diags[0].severity, DiagnosticSeverity::Error);
+    }
+}

@@ -1,0 +1,11 @@
+[package]
+name = "lsp-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde_json = "1"
+
+[lints]
+workspace = true

@@ -6,7 +6,7 @@ mod tree;
 mod watcher;
 
 pub use icons::{icon_for_path, FileIcon};
-pub use tree::{FileTree, TreeRow};
+pub use tree::{FileTree, SearchMatch, TreeRow};
 pub use watcher::WorkspaceWatcher;
 
 #[cfg(test)]

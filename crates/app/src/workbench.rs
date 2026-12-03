@@ -1,15 +1,19 @@
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use commands::{CommandRegistry, ContextMap};
+use git::{GitRepo, GitStatus};
 use gpui::{
     div, px, rgb, AppContext, Context, CursorStyle, Entity, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, ParentElement, Render, ScrollDelta, ScrollEvent, Styled, Window,
 };
 use keymap::{KeyChord, Keymap, KeymapResolver, Preset, ResolveOutcome};
+use lsp_client::{default_server_for_language, CompletionItem, LspClient};
+use terminal::TerminalSession;
 use theme::Theme;
-use workspace::{FileTree, WorkspaceWatcher};
+use workspace::{FileTree, SearchMatch, WorkspaceWatcher};
 
 use crate::editor::EditorView;
 use crate::theme::hsla;
@@ -49,6 +53,17 @@ enum PaletteMode {
     QuickOpen,
     GoToLine,
     KeymapPreset,
+    Completion,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InputFocus {
+    Editor,
+    Terminal,
+    GitCommit,
+    GlobalSearch,
+    FindQuery,
+    ReplaceQuery,
 }
 
 #[derive(Debug, Clone)]
@@ -66,11 +81,32 @@ pub struct Workbench {
     focus_handle: FocusHandle,
     tabs: Vec<Entity<EditorView>>,
     active_tab: usize,
+    // Phase 4: Explorer + watcher
     file_tree: Option<FileTree>,
     watcher: Option<WorkspaceWatcher>,
     selected_tree_path: Option<PathBuf>,
     explorer_scroll_row: usize,
     explorer_prompt: Option<ExplorerPrompt>,
+    // Phase 5: PTY terminal tabs
+    terminals: Vec<TerminalSession>,
+    active_terminal: usize,
+    // Phase 6: Git repo, status, commit box, inline diff
+    git_repo: Option<GitRepo>,
+    git_status: GitStatus,
+    git_commit_msg: String,
+    git_diff_preview: Option<(String, String)>,
+    // Phase 7: LSP clients by language ID
+    lsp_clients: HashMap<String, LspClient>,
+    completion_items: Vec<CompletionItem>,
+    // Phase 8: In-file Find/Replace & Global Search
+    find_open: bool,
+    find_with_replace: bool,
+    find_query: String,
+    replace_query: String,
+    global_search_query: String,
+    global_search_results: Vec<SearchMatch>,
+    // Layout & focus
+    input_focus: InputFocus,
     left_open: bool,
     left_panel: LeftPanel,
     left_width: f32,
@@ -88,12 +124,24 @@ pub struct Workbench {
 
 impl Workbench {
     pub fn new(cli_paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let theme = Theme::dark_plus();
-        let commands = CommandRegistry::with_builtins();
-        let mut keymap = Keymap::from_preset(Preset::platform_default());
+        let mut theme = Theme::dark_plus();
         let mut notice = None;
 
-        if let Some(cfg_path) = user_keybindings_path() {
+        // Phase 9: load optional VSCode theme override from ~/.config/fastide/theme.json
+        if let Some(theme_path) = user_config_path("theme.json") {
+            if theme_path.exists() {
+                if let Ok(raw) = std::fs::read_to_string(&theme_path) {
+                    match vscode_compat::load_color_theme(&raw) {
+                        Ok(loaded) => theme = loaded,
+                        Err(err) => notice = Some(err),
+                    }
+                }
+            }
+        }
+
+        let commands = CommandRegistry::with_builtins();
+        let mut keymap = Keymap::from_preset(Preset::platform_default());
+        if let Some(cfg_path) = user_config_path("keybindings.json") {
             match keymap.apply_file(&cfg_path) {
                 Ok(report) if !report.warnings.is_empty() => {
                     notice = Some(format!(
@@ -101,9 +149,7 @@ impl Workbench {
                         report.warnings.len()
                     ));
                 }
-                Err(err) => {
-                    notice = Some(err);
-                }
+                Err(err) => notice = Some(err),
                 _ => {}
             }
         }
@@ -119,16 +165,14 @@ impl Workbench {
                 initial_files.push(path);
             }
         }
-
-        // Default to current working directory when launched with no folder arg.
         if workspace_root.is_none() {
             if let Ok(cwd) = std::env::current_dir() {
                 workspace_root = Some(cwd);
             }
         }
 
-        let (file_tree, watcher) = match workspace_root {
-            Some(root) => match FileTree::open(&root) {
+        let (file_tree, watcher) = match workspace_root.as_deref() {
+            Some(root) => match FileTree::open(root) {
                 Ok(tree) => {
                     let watcher = WorkspaceWatcher::watch(tree.root()).ok();
                     (Some(tree), watcher)
@@ -140,6 +184,9 @@ impl Workbench {
             },
             None => (None, None),
         };
+
+        let git_repo = workspace_root.as_deref().and_then(GitRepo::discover);
+        let git_status = git_repo.as_ref().map(GitRepo::status).unwrap_or_default();
 
         let mut tabs = Vec::new();
         if initial_files.is_empty() && file_tree.is_none() {
@@ -158,33 +205,57 @@ impl Workbench {
             window.focus(&focus_handle, cx);
         }
 
-        // Background watcher poll: refreshes Explorer only when fs events arrive.
-        if watcher.is_some() {
-            cx.spawn(async move |this, cx| loop {
+        // Background ticker: polls PTY dirty flag, fs watcher, and LSP diagnostics cleanly.
+        cx.spawn(async move |this, cx| {
+            let mut tick_count: u64 = 0;
+            loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(300))
+                    .timer(Duration::from_millis(80))
                     .await;
+                tick_count = tick_count.wrapping_add(1);
                 let keep_going = this.update(cx, |wb, cx| {
-                    let dirty = wb
-                        .watcher
-                        .as_ref()
-                        .is_some_and(WorkspaceWatcher::take_dirty);
-                    if dirty {
-                        if let Some(tree) = &mut wb.file_tree {
-                            tree.refresh();
-                            wb.clamp_explorer_scroll();
-                            cx.notify();
+                    let mut changed = false;
+                    for term in &wb.terminals {
+                        if term.take_dirty() {
+                            changed = true;
                         }
+                    }
+                    if tick_count.is_multiple_of(4) {
+                        if wb
+                            .watcher
+                            .as_ref()
+                            .is_some_and(WorkspaceWatcher::take_dirty)
+                        {
+                            if let Some(tree) = &mut wb.file_tree {
+                                tree.refresh();
+                                wb.clamp_explorer_scroll();
+                            }
+                            wb.refresh_git(cx);
+                            changed = true;
+                        }
+                        let mut diag_changed = false;
+                        for client in wb.lsp_clients.values() {
+                            if client.take_diagnostics_dirty() {
+                                diag_changed = true;
+                            }
+                        }
+                        if diag_changed {
+                            wb.sync_active_diagnostics(cx);
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        cx.notify();
                     }
                 });
                 if keep_going.is_err() {
                     break;
                 }
-            })
-            .detach();
-        }
+            }
+        })
+        .detach();
 
-        let wb = Self {
+        let mut wb = Self {
             theme,
             commands,
             keymap,
@@ -197,13 +268,28 @@ impl Workbench {
             selected_tree_path: None,
             explorer_scroll_row: 0,
             explorer_prompt: None,
+            terminals: Vec::new(),
+            active_terminal: 0,
+            git_repo,
+            git_status,
+            git_commit_msg: String::new(),
+            git_diff_preview: None,
+            lsp_clients: HashMap::new(),
+            completion_items: Vec::new(),
+            find_open: false,
+            find_with_replace: false,
+            find_query: String::new(),
+            replace_query: String::new(),
+            global_search_query: String::new(),
+            global_search_results: Vec::new(),
+            input_focus: InputFocus::Editor,
             left_open: true,
             left_panel: LeftPanel::Explorer,
             left_width: 240.0,
             right_open: true,
-            right_width: 260.0,
-            terminal_open: true,
-            terminal_height: 170.0,
+            right_width: 270.0,
+            terminal_open: false, // Lazy-started on Ctrl+` (stays light at cold start!)
+            terminal_height: 190.0,
             resizing: None,
             palette_open: false,
             palette_mode: PaletteMode::Commands,
@@ -211,8 +297,88 @@ impl Workbench {
             palette_selected: 0,
             notice,
         };
+        wb.refresh_active_editor_decorations(cx);
         wb.sync_title(window, cx);
         wb
+    }
+
+    fn workspace_dir(&self) -> Option<&Path> {
+        self.file_tree.as_ref().map(FileTree::root)
+    }
+
+    fn spawn_terminal_tab(&mut self, cx: &mut Context<Self>) {
+        let rows = ((self.terminal_height - 36.0) / 17.0).floor().max(6.0) as u16;
+        match TerminalSession::spawn(self.workspace_dir(), rows, 100) {
+            Ok(session) => {
+                self.terminals.push(session);
+                self.active_terminal = self.terminals.len() - 1;
+                self.terminal_open = true;
+                self.input_focus = InputFocus::Terminal;
+            }
+            Err(err) => {
+                self.notice = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    fn refresh_git(&mut self, cx: &mut Context<Self>) {
+        if let Some(repo) = &self.git_repo {
+            self.git_status = repo.status();
+            self.refresh_active_editor_decorations(cx);
+        }
+    }
+
+    fn refresh_active_editor_decorations(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.tabs.get(self.active_tab).cloned() else {
+            return;
+        };
+        let path_opt = editor.read(cx).file_path().cloned();
+        let Some(path) = path_opt else {
+            return;
+        };
+        if let Some(repo) = &self.git_repo {
+            let markers = repo.gutter_markers(&path);
+            editor.update(cx, |e, cx| e.set_git_markers(markers, cx));
+        }
+        self.ensure_lsp_for_editor(&editor, cx);
+        self.sync_active_diagnostics(cx);
+    }
+
+    fn ensure_lsp_for_editor(&mut self, editor: &Entity<EditorView>, cx: &Context<Self>) {
+        let view = editor.read(cx);
+        let Some(path) = view.file_path().cloned() else {
+            return;
+        };
+        let lang_id = view.language().lsp_id();
+        let Some((bin, args)) = default_server_for_language(lang_id) else {
+            return;
+        };
+        if !self.lsp_clients.contains_key(lang_id) {
+            let Some(root) = self.workspace_dir() else {
+                return;
+            };
+            if let Ok(client) = LspClient::start(bin, args, root) {
+                self.lsp_clients.insert(lang_id.to_string(), client);
+            }
+        }
+        if let Some(client) = self.lsp_clients.get(lang_id) {
+            client.did_open(&path, lang_id, &view.buffer_text());
+        }
+    }
+
+    fn sync_active_diagnostics(&self, cx: &mut Context<Self>) {
+        let Some(editor) = self.tabs.get(self.active_tab).cloned() else {
+            return;
+        };
+        let (path_opt, lang_id) = {
+            let v = editor.read(cx);
+            (v.file_path().cloned(), v.language().lsp_id())
+        };
+        if let (Some(path), Some(client)) = (path_opt, self.lsp_clients.get(lang_id)) {
+            let diags = client.diagnostics_for(&path);
+            editor.update(cx, |e, cx| e.set_diagnostics(diags, cx));
+        }
     }
 
     fn clamp_explorer_scroll(&mut self) {
@@ -221,8 +387,7 @@ impl Workbench {
             .as_ref()
             .map(|t| t.visible_rows().len())
             .unwrap_or(0);
-        let max_scroll = total.saturating_sub(1);
-        self.explorer_scroll_row = self.explorer_scroll_row.min(max_scroll);
+        self.explorer_scroll_row = self.explorer_scroll_row.min(total.saturating_sub(1));
     }
 
     fn sync_title(&self, window: &mut Window, cx: &Context<Self>) {
@@ -237,7 +402,8 @@ impl Workbench {
         }
     }
 
-    fn focus_active_editor(&self, window: &mut Window, cx: &mut Context<Self>) {
+    fn focus_active_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input_focus = InputFocus::Editor;
         if let Some(editor) = self.tabs.get(self.active_tab) {
             let fh = editor.read(cx).focus_handle(cx);
             window.focus(&fh, cx);
@@ -254,6 +420,7 @@ impl Workbench {
         {
             self.active_tab = idx;
             self.focus_active_editor(window, cx);
+            self.refresh_active_editor_decorations(cx);
             self.sync_title(window, cx);
             cx.notify();
             return;
@@ -262,6 +429,7 @@ impl Workbench {
         self.tabs.push(editor);
         self.active_tab = self.tabs.len() - 1;
         self.focus_active_editor(window, cx);
+        self.refresh_active_editor_decorations(cx);
         self.sync_title(window, cx);
         cx.notify();
     }
@@ -286,6 +454,7 @@ impl Workbench {
             self.active_tab = self.tabs.len() - 1;
         }
         self.focus_active_editor(window, cx);
+        self.refresh_active_editor_decorations(cx);
         self.sync_title(window, cx);
         cx.notify();
     }
@@ -294,6 +463,7 @@ impl Workbench {
         if idx < self.tabs.len() {
             self.active_tab = idx;
             self.focus_active_editor(window, cx);
+            self.refresh_active_editor_decorations(cx);
             self.sync_title(window, cx);
             cx.notify();
         }
@@ -368,13 +538,12 @@ impl Workbench {
                 Err(err) => self.notice = Some(format!("New folder failed: {err}")),
             },
             ExplorerPrompt::Rename { target, value } => match tree.rename(&target, &value) {
-                Ok(new_path) => {
-                    self.selected_tree_path = Some(new_path);
-                }
+                Ok(new_path) => self.selected_tree_path = Some(new_path),
                 Err(err) => self.notice = Some(format!("Rename failed: {err}")),
             },
         }
         self.clamp_explorer_scroll();
+        self.refresh_git(cx);
         self.focus_active_editor(window, cx);
         cx.notify();
     }
@@ -392,17 +561,10 @@ impl Workbench {
             Ok(()) => {
                 self.selected_tree_path = None;
                 self.clamp_explorer_scroll();
-                self.notice = Some(format!(
-                    "Deleted {}",
-                    target
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("item")
-                ));
+                self.refresh_git(cx);
+                self.notice = Some("Deleted".to_string());
             }
-            Err(err) => {
-                self.notice = Some(format!("Delete failed: {err}"));
-            }
+            Err(err) => self.notice = Some(format!("Delete failed: {err}")),
         }
         cx.notify();
     }
@@ -410,13 +572,15 @@ impl Workbench {
     fn build_context(&self, window: &Window, cx: &Context<Self>) -> ContextMap {
         let mut ctx = ContextMap::new();
         let active = self.tabs.get(self.active_tab);
-        let editor_focused = active.is_some_and(|e| e.read(cx).focus_handle(cx).is_focused(window));
+        let editor_focused = self.input_focus == InputFocus::Editor
+            && active.is_some_and(|e| e.read(cx).focus_handle(cx).is_focused(window));
         let has_selection = active.is_some_and(|e| e.read(cx).has_selection());
         let has_multi = active.is_some_and(|e| e.read(cx).has_multiple_selections());
         ctx.set_bool(
             "editorTextFocus",
             editor_focused && !self.palette_open && self.explorer_prompt.is_none(),
         );
+        ctx.set_bool("terminalFocus", self.input_focus == InputFocus::Terminal);
         ctx.set_bool("editorHasSelection", has_selection);
         ctx.set_bool("editorHasMultipleSelections", has_multi);
         ctx.set_bool("inQuickOpen", self.palette_open);
@@ -448,7 +612,7 @@ impl Workbench {
                 self.open_palette(PaletteMode::KeymapPreset, window, cx);
             }
             "workbench.action.openGlobalKeybindingsFile" => {
-                if let Some(path) = user_keybindings_path() {
+                if let Some(path) = user_config_path("keybindings.json") {
                     if !path.exists() {
                         if let Some(parent) = path.parent() {
                             let _ = std::fs::create_dir_all(parent);
@@ -465,10 +629,23 @@ impl Workbench {
             }
             "workbench.action.toggleAuxiliaryBar" => {
                 self.right_open = !self.right_open;
+                if self.right_open {
+                    self.refresh_git(cx);
+                }
                 cx.notify();
             }
             "workbench.action.terminal.toggleTerminal" => {
-                self.terminal_open = !self.terminal_open;
+                if !self.terminal_open {
+                    self.terminal_open = true;
+                    if self.terminals.is_empty() {
+                        self.spawn_terminal_tab(cx);
+                    }
+                    self.input_focus = InputFocus::Terminal;
+                    window.focus(&self.focus_handle, cx);
+                } else {
+                    self.terminal_open = false;
+                    self.focus_active_editor(window, cx);
+                }
                 cx.notify();
             }
             "workbench.view.explorer" => {
@@ -479,10 +656,13 @@ impl Workbench {
             "workbench.view.search" => {
                 self.left_panel = LeftPanel::Search;
                 self.left_open = true;
+                self.input_focus = InputFocus::GlobalSearch;
+                window.focus(&self.focus_handle, cx);
                 cx.notify();
             }
             "workbench.view.scm" => {
                 self.right_open = true;
+                self.refresh_git(cx);
                 cx.notify();
             }
             "explorer.newFile" => {
@@ -513,8 +693,9 @@ impl Workbench {
                 if let Some(tree) = &mut self.file_tree {
                     tree.refresh();
                     self.clamp_explorer_scroll();
-                    cx.notify();
                 }
+                self.refresh_git(cx);
+                cx.notify();
             }
             "workbench.action.files.newUntitledFile" => {
                 self.open_new_untitled(window, cx);
@@ -522,6 +703,19 @@ impl Workbench {
             "workbench.action.files.save" => {
                 if let Some(editor) = self.tabs.get(self.active_tab).cloned() {
                     editor.update(cx, |e, cx| e.save_file(window, cx));
+                    let (path_opt, lang_id, text) = {
+                        let v = editor.read(cx);
+                        (
+                            v.file_path().cloned(),
+                            v.language().lsp_id(),
+                            v.buffer_text(),
+                        )
+                    };
+                    if let (Some(path), Some(client)) = (path_opt, self.lsp_clients.get(lang_id)) {
+                        client.did_change(&path, &text);
+                        client.did_save(&path);
+                    }
+                    self.refresh_git(cx);
                     self.sync_title(window, cx);
                     cx.notify();
                 }
@@ -544,6 +738,72 @@ impl Workbench {
                         self.active_tab - 1
                     };
                     self.switch_tab(prev, window, cx);
+                }
+            }
+            // Phase 8: In-file Find / Replace
+            "actions.find" => {
+                self.find_open = true;
+                self.find_with_replace = false;
+                self.input_focus = InputFocus::FindQuery;
+                window.focus(&self.focus_handle, cx);
+                cx.notify();
+            }
+            "editor.action.startFindReplaceAction" => {
+                self.find_open = true;
+                self.find_with_replace = true;
+                self.input_focus = InputFocus::FindQuery;
+                window.focus(&self.focus_handle, cx);
+                cx.notify();
+            }
+            // Phase 7: LSP Go to Definition & Completion
+            "editor.action.revealDefinition" => {
+                if let Some(editor) = self.tabs.get(self.active_tab).cloned() {
+                    let (path_opt, lang_id, (ln, col)) = {
+                        let v = editor.read(cx);
+                        (
+                            v.file_path().cloned(),
+                            v.language().lsp_id(),
+                            v.cursor_line_col(),
+                        )
+                    };
+                    if let (Some(path), Some(client)) = (path_opt, self.lsp_clients.get(lang_id)) {
+                        if let Some(loc) = client.definition(&path, ln - 1, col - 1) {
+                            self.open_or_focus_file(loc.path, window, cx);
+                            self.with_active_editor(window, cx, |e, w, cx| {
+                                e.goto_line(loc.line + 1, loc.col + 1, w, cx)
+                            });
+                        } else {
+                            self.notice = Some("No definition found".to_string());
+                        }
+                    } else {
+                        self.notice = Some("No LSP server active for this file".to_string());
+                    }
+                    cx.notify();
+                }
+            }
+            "editor.action.triggerSuggest" => {
+                if let Some(editor) = self.tabs.get(self.active_tab).cloned() {
+                    let (path_opt, lang_id, (ln, col)) = {
+                        let v = editor.read(cx);
+                        (
+                            v.file_path().cloned(),
+                            v.language().lsp_id(),
+                            v.cursor_line_col(),
+                        )
+                    };
+                    if let (Some(path), Some(client)) = (path_opt, self.lsp_clients.get(lang_id)) {
+                        let items = client.completion(&path, ln - 1, col - 1);
+                        if !items.is_empty() {
+                            self.completion_items = items;
+                            self.open_palette(PaletteMode::Completion, window, cx);
+                        } else {
+                            self.notice = Some("No completions available".to_string());
+                            cx.notify();
+                        }
+                    } else {
+                        self.notice = Some("No LSP server active for this file".to_string());
+                        cx.notify();
+                    }
                 }
             }
             // Editor actions
@@ -606,25 +866,8 @@ impl Workbench {
             "removeSecondaryCursors" => {
                 self.with_active_editor(window, cx, |e, w, cx| e.collapse_cursors(w, cx))
             }
-            // Upcoming phases (bound now so VSCode muscle memory gives clear feedback)
-            "actions.find" | "editor.action.startFindReplaceAction" => {
-                self.notice = Some("In-file Find/Replace arrives in Phase 8".to_string());
-                cx.notify();
-            }
-            "workbench.action.splitEditor" => {
-                self.notice = Some("Editor splits arrive with Phase 7/8 polish".to_string());
-                cx.notify();
-            }
-            "workbench.action.gotoSymbol"
-            | "editor.action.revealDefinition"
-            | "editor.action.rename"
-            | "editor.action.quickFix"
-            | "editor.action.triggerSuggest" => {
-                self.notice = Some("LSP language intelligence arrives in Phase 7".to_string());
-                cx.notify();
-            }
             other => {
-                self.notice = Some(format!("Unknown command: {other}"));
+                self.notice = Some(format!("Command: {other}"));
                 cx.notify();
             }
         }
@@ -645,7 +888,7 @@ impl Workbench {
 
     fn switch_preset(&mut self, preset: Preset, cx: &mut Context<Self>) {
         let mut km = Keymap::from_preset(preset);
-        if let Some(cfg_path) = user_keybindings_path() {
+        if let Some(cfg_path) = user_config_path("keybindings.json") {
             let _ = km.apply_file(&cfg_path);
         }
         self.keymap = km;
@@ -654,26 +897,95 @@ impl Workbench {
         cx.notify();
     }
 
-    fn handle_explorer_prompt_key(
+    fn handle_terminal_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let Some(term) = self.terminals.get_mut(self.active_terminal) else {
+            return;
+        };
+        let mods = event.keystroke.modifiers;
+        let key = event.keystroke.key.as_str();
+
+        let bytes: Option<Vec<u8>> = if mods.control && key.len() == 1 {
+            let b = key.as_bytes()[0].to_ascii_lowercase();
+            if b.is_ascii_lowercase() {
+                Some(vec![b - b'a' + 1])
+            } else {
+                None
+            }
+        } else {
+            match key {
+                "enter" => Some(b"\r".to_vec()),
+                "backspace" => Some(b"\x7f".to_vec()),
+                "tab" => Some(b"\t".to_vec()),
+                "escape" => Some(b"\x1b".to_vec()),
+                "up" => Some(b"\x1b[A".to_vec()),
+                "down" => Some(b"\x1b[B".to_vec()),
+                "right" => Some(b"\x1b[C".to_vec()),
+                "left" => Some(b"\x1b[D".to_vec()),
+                "home" => Some(b"\x1b[H".to_vec()),
+                "end" => Some(b"\x1b[F".to_vec()),
+                _ => event
+                    .keystroke
+                    .key_char
+                    .as_ref()
+                    .map(|s| s.as_bytes().to_vec()),
+            }
+        };
+
+        if let Some(data) = bytes {
+            let _ = term.write_input(&data);
+            cx.notify();
+        }
+    }
+
+    fn handle_find_input_key(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match event.keystroke.key.as_str() {
+        let key = event.keystroke.key.as_str();
+        match key {
             "escape" => {
-                self.explorer_prompt = None;
+                self.find_open = false;
+                if let Some(editor) = self.tabs.get(self.active_tab).cloned() {
+                    editor.update(cx, |e, cx| e.clear_find(cx));
+                }
                 self.focus_active_editor(window, cx);
                 cx.notify();
             }
+            "tab" if self.find_with_replace => {
+                self.input_focus = if self.input_focus == InputFocus::FindQuery {
+                    InputFocus::ReplaceQuery
+                } else {
+                    InputFocus::FindQuery
+                };
+                cx.notify();
+            }
             "enter" => {
-                self.confirm_explorer_prompt(window, cx);
+                if self.input_focus == InputFocus::ReplaceQuery {
+                    let q = self.find_query.clone();
+                    let r = self.replace_query.clone();
+                    self.with_active_editor(window, cx, |e, w, cx| {
+                        e.replace_current(&q, &r, w, cx)
+                    });
+                } else {
+                    let backward = event.keystroke.modifiers.shift;
+                    self.with_active_editor(window, cx, |e, w, cx| e.find_step(backward, w, cx));
+                }
             }
             "backspace" => {
-                if let Some(p) = &mut self.explorer_prompt {
-                    prompt_value_mut(p).pop();
-                    cx.notify();
+                if self.input_focus == InputFocus::FindQuery {
+                    self.find_query.pop();
+                    let q = self.find_query.clone();
+                    if let Some(editor) = self.tabs.get(self.active_tab).cloned() {
+                        editor.update(cx, |e, cx| {
+                            e.update_find(&q, cx);
+                        });
+                    }
+                } else {
+                    self.replace_query.pop();
                 }
+                cx.notify();
             }
             _ => {
                 if !event.keystroke.modifiers.control
@@ -682,14 +994,68 @@ impl Workbench {
                 {
                     if let Some(ch) = &event.keystroke.key_char {
                         if !ch.chars().all(char::is_control) {
-                            if let Some(p) = &mut self.explorer_prompt {
-                                prompt_value_mut(p).push_str(ch);
-                                cx.notify();
+                            if self.input_focus == InputFocus::FindQuery {
+                                self.find_query.push_str(ch);
+                                let q = self.find_query.clone();
+                                if let Some(editor) = self.tabs.get(self.active_tab).cloned() {
+                                    editor.update(cx, |e, cx| {
+                                        e.update_find(&q, cx);
+                                    });
+                                }
+                            } else {
+                                self.replace_query.push_str(ch);
                             }
+                            cx.notify();
                         }
                     }
                 }
             }
+        }
+    }
+
+    fn handle_simple_text_input(target: &mut String, event: &KeyDownEvent) -> Option<&'static str> {
+        match event.keystroke.key.as_str() {
+            "escape" => Some("escape"),
+            "enter" => Some("enter"),
+            "backspace" => {
+                target.pop();
+                Some("changed")
+            }
+            _ => {
+                if !event.keystroke.modifiers.control
+                    && !event.keystroke.modifiers.alt
+                    && !event.keystroke.modifiers.platform
+                {
+                    if let Some(ch) = &event.keystroke.key_char {
+                        if !ch.chars().all(char::is_control) {
+                            target.push_str(ch);
+                            return Some("changed");
+                        }
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    fn handle_explorer_prompt_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(p) = &mut self.explorer_prompt else {
+            return;
+        };
+        match Self::handle_simple_text_input(prompt_value_mut(p), event) {
+            Some("escape") => {
+                self.explorer_prompt = None;
+                self.focus_active_editor(window, cx);
+                cx.notify();
+            }
+            Some("enter") => self.confirm_explorer_prompt(window, cx),
+            Some("changed") => cx.notify(),
+            _ => {}
         }
     }
 
@@ -701,14 +1067,7 @@ impl Workbench {
     ) {
         let key = event.keystroke.key.as_str();
         match key {
-            "escape" => {
-                self.close_palette(window, cx);
-            }
-            "backspace" => {
-                self.palette_query.pop();
-                self.palette_selected = 0;
-                cx.notify();
-            }
+            "escape" => self.close_palette(window, cx),
             "up" => {
                 self.palette_selected = self.palette_selected.saturating_sub(1);
                 cx.notify();
@@ -720,21 +1079,12 @@ impl Workbench {
                 }
                 cx.notify();
             }
-            "enter" => {
-                self.confirm_palette_selection(window, cx);
-            }
+            "enter" => self.confirm_palette_selection(window, cx),
             _ => {
-                if !event.keystroke.modifiers.control
-                    && !event.keystroke.modifiers.alt
-                    && !event.keystroke.modifiers.platform
+                if Self::handle_simple_text_input(&mut self.palette_query, event) == Some("changed")
                 {
-                    if let Some(ch) = &event.keystroke.key_char {
-                        if !ch.chars().all(char::is_control) {
-                            self.palette_query.push_str(ch);
-                            self.palette_selected = 0;
-                            cx.notify();
-                        }
-                    }
+                    self.palette_selected = 0;
+                    cx.notify();
                 }
             }
         }
@@ -750,6 +1100,7 @@ impl Workbench {
                 .unwrap_or(0),
             PaletteMode::GoToLine => 0,
             PaletteMode::KeymapPreset => 2,
+            PaletteMode::Completion => self.completion_items.len().min(12),
         }
     }
 
@@ -790,7 +1141,40 @@ impl Workbench {
                 self.close_palette(window, cx);
                 self.switch_preset(preset, cx);
             }
+            PaletteMode::Completion => {
+                let chosen = self
+                    .completion_items
+                    .get(self.palette_selected)
+                    .map(|c| c.label.clone());
+                self.close_palette(window, cx);
+                if let Some(label) = chosen {
+                    self.with_active_editor(window, cx, |e, w, cx| {
+                        let _ = e.selections.insert(&mut e.buffer, &label);
+                        w.notify_text_input_changed(&e.focus_handle);
+                        cx.notify();
+                    });
+                }
+            }
         }
+    }
+
+    fn commit_git(&mut self, cx: &mut Context<Self>) {
+        let Some(repo) = &self.git_repo else {
+            return;
+        };
+        let msg = self.git_commit_msg.clone();
+        match repo.commit(&msg) {
+            Ok(summary) => {
+                self.git_commit_msg.clear();
+                self.git_diff_preview = None;
+                self.notice = Some(summary);
+                self.refresh_git(cx);
+            }
+            Err(err) => {
+                self.notice = Some(format!("Commit failed: {err}"));
+            }
+        }
+        cx.notify();
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -805,8 +1189,83 @@ impl Workbench {
             return;
         }
 
-        // Feed modified shortcuts, function keys, Escape (for multi-cursor collapse),
-        // or pending-chord continuations into the keymap resolver.
+        // Terminal focus: skip-shell list still goes to workbench; everything else goes to PTY!
+        if self.input_focus == InputFocus::Terminal && self.terminal_open {
+            let mods = event.keystroke.modifiers;
+            let key_lc = event.keystroke.key.to_ascii_lowercase();
+            let is_skip_shell =
+                (mods.control && matches!(key_lc.as_str(), "`" | "p" | "b")) || key_lc == "f1";
+            if !is_skip_shell {
+                self.handle_terminal_key(event, cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
+
+        // In-file Find / Replace focus
+        if self.find_open
+            && matches!(
+                self.input_focus,
+                InputFocus::FindQuery | InputFocus::ReplaceQuery
+            )
+        {
+            self.handle_find_input_key(event, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+
+        // Global Search input focus
+        if self.input_focus == InputFocus::GlobalSearch {
+            let mut q = std::mem::take(&mut self.global_search_query);
+            let res = Self::handle_simple_text_input(&mut q, event);
+            self.global_search_query = q;
+            match res {
+                Some("escape") => {
+                    self.focus_active_editor(window, cx);
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                Some("enter" | "changed") => {
+                    if let Some(tree) = &self.file_tree {
+                        self.global_search_results =
+                            tree.search_text(&self.global_search_query, 60);
+                    }
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        // Git Commit message input focus
+        if self.input_focus == InputFocus::GitCommit {
+            if event.keystroke.modifiers.control && event.keystroke.key == "enter" {
+                self.commit_git(cx);
+                cx.stop_propagation();
+                return;
+            }
+            let mut msg = std::mem::take(&mut self.git_commit_msg);
+            let res = Self::handle_simple_text_input(&mut msg, event);
+            self.git_commit_msg = msg;
+            match res {
+                Some("escape") => {
+                    self.focus_active_editor(window, cx);
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                Some("changed") => {
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        // Global keymap resolver (VSCode preset + user JSONC overrides + chords + `when`)
         let mods = event.keystroke.modifiers;
         let key_lc = event.keystroke.key.to_ascii_lowercase();
         let is_function_key = key_lc.starts_with('f')
@@ -857,8 +1316,7 @@ impl Workbench {
             ScrollDelta::Lines(lines) => -lines.y.round() as isize * 2,
             ScrollDelta::Pixels(pixels) => (-f32::from(pixels.y) / 22.0).round() as isize,
         };
-        let next = (self.explorer_scroll_row as isize + delta_rows).max(0) as usize;
-        self.explorer_scroll_row = next;
+        self.explorer_scroll_row = (self.explorer_scroll_row as isize + delta_rows).max(0) as usize;
         self.clamp_explorer_scroll();
         cx.notify();
     }
@@ -910,6 +1368,10 @@ impl Workbench {
                 let delta = drag.start_pos - f32::from(event.position.y);
                 self.terminal_height =
                     (drag.start_size + delta).clamp(MIN_TERMINAL_HEIGHT, MAX_TERMINAL_HEIGHT);
+                let rows = ((self.terminal_height - 36.0) / 17.0).floor().max(6.0) as u16;
+                for term in &mut self.terminals {
+                    term.resize(rows, 100);
+                }
             }
         }
         cx.notify();
@@ -957,12 +1419,14 @@ impl Workbench {
                 "ab-search",
                 "SR",
                 search_active,
-                cx.listener(|this, _e, _w, cx| {
+                cx.listener(|this, _e, w, cx| {
                     if this.left_open && this.left_panel == LeftPanel::Search {
                         this.left_open = false;
                     } else {
                         this.left_panel = LeftPanel::Search;
                         this.left_open = true;
+                        this.input_focus = InputFocus::GlobalSearch;
+                        w.focus(&this.focus_handle, cx);
                     }
                     cx.notify();
                 }),
@@ -973,6 +1437,9 @@ impl Workbench {
                 scm_active,
                 cx.listener(|this, _e, _w, cx| {
                     this.right_open = !this.right_open;
+                    if this.right_open {
+                        this.refresh_git(cx);
+                    }
                     cx.notify();
                 }),
             ))
@@ -1147,14 +1614,92 @@ impl Workbench {
                 }
             }
             LeftPanel::Search => {
+                let focused = self.input_focus == InputFocus::GlobalSearch;
+                let input_display = if self.global_search_query.is_empty() {
+                    "Search in workspace (type & Enter)...".to_string()
+                } else if focused {
+                    format!("{}|", self.global_search_query)
+                } else {
+                    self.global_search_query.clone()
+                };
+
                 content = content.child(
                     div()
-                        .px(px(12.0))
-                        .py(px(8.0))
+                        .id("global-search-input")
+                        .mx(px(10.0))
+                        .mb(px(8.0))
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .bg(hsla(t.palette_input_bg))
+                        .border_1()
+                        .border_color(if focused {
+                            hsla(t.tab_active_top_border)
+                        } else {
+                            hsla(t.panel_border)
+                        })
                         .text_size(px(12.0))
-                        .text_color(hsla(t.muted_fg))
-                        .child("Global search (ripgrep) arrives in Phase 8."),
+                        .text_color(if self.global_search_query.is_empty() {
+                            hsla(t.muted_fg)
+                        } else {
+                            hsla(t.editor_fg)
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _e, w, cx| {
+                                this.input_focus = InputFocus::GlobalSearch;
+                                w.focus(&this.focus_handle, cx);
+                                cx.notify();
+                            }),
+                        )
+                        .child(input_display),
                 );
+
+                content = content.child(
+                    div()
+                        .px(px(10.0))
+                        .pb(px(4.0))
+                        .text_size(px(11.0))
+                        .text_color(hsla(t.muted_fg))
+                        .child(format!("{} result(s)", self.global_search_results.len())),
+                );
+
+                for (idx, m) in self.global_search_results.iter().take(30).enumerate() {
+                    let path = m.path.clone();
+                    let line = m.line;
+                    let col = m.col;
+                    let header_lbl = format!("{}:{}", m.rel_path, m.line);
+                    let preview = m.preview.clone();
+                    content = content.child(
+                        div()
+                            .id(("search-hit", idx))
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .flex()
+                            .flex_col()
+                            .cursor(CursorStyle::PointingHand)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _e, w, cx| {
+                                    this.open_or_focus_file(path.clone(), w, cx);
+                                    this.with_active_editor(w, cx, |e, w, cx| {
+                                        e.goto_line(line, col, w, cx)
+                                    });
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(0x4ec9b0))
+                                    .child(header_lbl),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(hsla(t.sidebar_fg))
+                                    .child(preview),
+                            ),
+                    );
+                }
             }
         }
 
@@ -1255,9 +1800,18 @@ impl Workbench {
             )
     }
 
-    fn render_right_sidebar(&self) -> impl IntoElement {
+    fn render_right_sidebar(&self, cx: &Context<Self>) -> impl IntoElement {
         let t = &self.theme;
-        div()
+        let commit_focused = self.input_focus == InputFocus::GitCommit;
+        let commit_display = if self.git_commit_msg.is_empty() {
+            "Message (Ctrl+Enter to commit)".to_string()
+        } else if commit_focused {
+            format!("{}|", self.git_commit_msg)
+        } else {
+            self.git_commit_msg.clone()
+        };
+
+        let mut panel = div()
             .w(px(self.right_width))
             .h_full()
             .flex_shrink_0()
@@ -1272,37 +1826,226 @@ impl Workbench {
                     .px(px(12.0))
                     .flex()
                     .items_center()
+                    .justify_between()
                     .text_size(px(11.0))
                     .text_color(hsla(t.sidebar_header_fg))
-                    .child("SOURCE CONTROL"),
+                    .child("SOURCE CONTROL")
+                    .child(
+                        div()
+                            .id("git-refresh")
+                            .cursor(CursorStyle::PointingHand)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _e, _w, cx| {
+                                    this.refresh_git(cx);
+                                    cx.notify();
+                                }),
+                            )
+                            .child("↻"),
+                    ),
             )
             .child(
                 div()
-                    .mx(px(12.0))
-                    .mb(px(10.0))
+                    .id("git-commit-input")
+                    .mx(px(10.0))
+                    .mb(px(6.0))
                     .px(px(8.0))
                     .py(px(6.0))
                     .bg(hsla(t.palette_input_bg))
+                    .border_1()
+                    .border_color(if commit_focused {
+                        hsla(t.tab_active_top_border)
+                    } else {
+                        hsla(t.panel_border)
+                    })
                     .text_size(px(12.0))
-                    .text_color(hsla(t.muted_fg))
-                    .child("Message (Ctrl+Enter to commit)"),
+                    .text_color(if self.git_commit_msg.is_empty() {
+                        hsla(t.muted_fg)
+                    } else {
+                        hsla(t.editor_fg)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _e, w, cx| {
+                            this.input_focus = InputFocus::GitCommit;
+                            w.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        }),
+                    )
+                    .child(commit_display),
             )
             .child(
                 div()
-                    .px(px(12.0))
-                    .py(px(4.0))
-                    .text_size(px(11.0))
-                    .text_color(hsla(t.sidebar_header_fg))
-                    .child("CHANGES (0)"),
-            )
-            .child(
-                div()
-                    .px(px(12.0))
-                    .py(px(4.0))
+                    .id("git-commit-btn")
+                    .mx(px(10.0))
+                    .mb(px(10.0))
+                    .py(px(5.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor(CursorStyle::PointingHand)
+                    .bg(hsla(t.status_bar_bg))
+                    .text_color(hsla(t.status_bar_fg))
                     .text_size(px(12.0))
-                    .text_color(hsla(t.muted_fg))
-                    .child("Git status, diff, stage & commit arrive in Phase 6."),
-            )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _e, _w, cx| this.commit_git(cx)),
+                    )
+                    .child("Commit"),
+            );
+
+        // Staged Changes
+        panel = panel.child(
+            div()
+                .px(px(10.0))
+                .py(px(4.0))
+                .text_size(px(11.0))
+                .text_color(hsla(t.sidebar_header_fg))
+                .child(format!("STAGED ({})", self.git_status.staged.len())),
+        );
+        for (idx, entry) in self.git_status.staged.iter().take(15).enumerate() {
+            let path = entry.path.clone();
+            let path_for_diff = entry.path.clone();
+            let code = entry.code.to_string();
+            panel = panel.child(
+                div()
+                    .id(("git-staged", idx))
+                    .px(px(12.0))
+                    .py(px(3.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_size(px(12.0))
+                    .cursor(CursorStyle::PointingHand)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _e, _w, cx| {
+                            if let Some(repo) = &this.git_repo {
+                                let diff = repo.diff_file(&path_for_diff, true);
+                                this.git_diff_preview = Some((path_for_diff.clone(), diff));
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .child(format!("{code} {}", entry.path))
+                    .child(
+                        div()
+                            .id(("git-unstage", idx))
+                            .px(px(4.0))
+                            .text_color(hsla(t.muted_fg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _e, _w, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(repo) = &this.git_repo {
+                                        let _ = repo.unstage(&path);
+                                        this.refresh_git(cx);
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .child("-"),
+                    ),
+            );
+        }
+
+        // Unstaged Changes
+        panel = panel.child(
+            div()
+                .mt(px(6.0))
+                .px(px(10.0))
+                .py(px(4.0))
+                .text_size(px(11.0))
+                .text_color(hsla(t.sidebar_header_fg))
+                .child(format!("CHANGES ({})", self.git_status.unstaged.len())),
+        );
+        for (idx, entry) in self.git_status.unstaged.iter().take(15).enumerate() {
+            let path = entry.path.clone();
+            let path_for_diff = entry.path.clone();
+            let code = entry.code.to_string();
+            panel = panel.child(
+                div()
+                    .id(("git-unstaged", idx))
+                    .px(px(12.0))
+                    .py(px(3.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_size(px(12.0))
+                    .cursor(CursorStyle::PointingHand)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _e, _w, cx| {
+                            if let Some(repo) = &this.git_repo {
+                                let diff = repo.diff_file(&path_for_diff, false);
+                                this.git_diff_preview = Some((path_for_diff.clone(), diff));
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .child(format!("{code} {}", entry.path))
+                    .child(
+                        div()
+                            .id(("git-stage", idx))
+                            .px(px(4.0))
+                            .text_color(rgb(0x89d185))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _e, _w, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(repo) = &this.git_repo {
+                                        let _ = repo.stage(&path);
+                                        this.refresh_git(cx);
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .child("+"),
+                    ),
+            );
+        }
+
+        // Inline diff preview on click
+        if let Some((path, diff)) = &self.git_diff_preview {
+            let mut diff_box = div()
+                .mt(px(8.0))
+                .mx(px(8.0))
+                .p(px(6.0))
+                .flex_1()
+                .overflow_hidden()
+                .bg(hsla(t.editor_bg))
+                .border_1()
+                .border_color(hsla(t.panel_border))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(hsla(t.sidebar_header_fg))
+                        .pb(px(4.0))
+                        .child(format!("DIFF: {path}")),
+                );
+            for line in diff.lines().take(24) {
+                let color = if line.starts_with('+') && !line.starts_with("+++") {
+                    rgb(0x89d185)
+                } else if line.starts_with('-') && !line.starts_with("---") {
+                    rgb(0xf48771)
+                } else if line.starts_with("@@") {
+                    rgb(0x569cd6)
+                } else {
+                    rgb(0xcccccc)
+                };
+                diff_box = diff_box.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(color)
+                        .child(line.to_string()),
+                );
+            }
+            panel = panel.child(diff_box);
+        }
+
+        panel
     }
 
     fn render_tabs_bar(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -1395,8 +2138,214 @@ impl Workbench {
         bar
     }
 
+    fn render_find_bar(&self, cx: &Context<Self>) -> impl IntoElement {
+        let t = &self.theme;
+        let match_count = self
+            .tabs
+            .get(self.active_tab)
+            .map(|e| e.read(cx).find_matches.len())
+            .unwrap_or(0);
+        let find_focused = self.input_focus == InputFocus::FindQuery;
+        let rep_focused = self.input_focus == InputFocus::ReplaceQuery;
+
+        let mut bar = div()
+            .w_full()
+            .px(px(12.0))
+            .py(px(6.0))
+            .bg(hsla(t.palette_bg))
+            .border_b_1()
+            .border_color(hsla(t.panel_border))
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .text_size(px(12.0))
+            .child(
+                div()
+                    .id("find-input")
+                    .w(px(220.0))
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .bg(hsla(t.palette_input_bg))
+                    .border_1()
+                    .border_color(if find_focused {
+                        hsla(t.tab_active_top_border)
+                    } else {
+                        hsla(t.panel_border)
+                    })
+                    .text_color(hsla(t.editor_fg))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _e, w, cx| {
+                            this.input_focus = InputFocus::FindQuery;
+                            w.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        }),
+                    )
+                    .child(if self.find_query.is_empty() {
+                        "Find...".to_string()
+                    } else if find_focused {
+                        format!("{}|", self.find_query)
+                    } else {
+                        self.find_query.clone()
+                    }),
+            )
+            .child(
+                div()
+                    .text_color(hsla(t.muted_fg))
+                    .child(format!("{match_count} match(es)")),
+            );
+
+        if self.find_with_replace {
+            bar = bar
+                .child(
+                    div()
+                        .id("replace-input")
+                        .w(px(180.0))
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .bg(hsla(t.palette_input_bg))
+                        .border_1()
+                        .border_color(if rep_focused {
+                            hsla(t.tab_active_top_border)
+                        } else {
+                            hsla(t.panel_border)
+                        })
+                        .text_color(hsla(t.editor_fg))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _e, w, cx| {
+                                this.input_focus = InputFocus::ReplaceQuery;
+                                w.focus(&this.focus_handle, cx);
+                                cx.notify();
+                            }),
+                        )
+                        .child(if self.replace_query.is_empty() {
+                            "Replace...".to_string()
+                        } else if rep_focused {
+                            format!("{}|", self.replace_query)
+                        } else {
+                            self.replace_query.clone()
+                        }),
+                )
+                .child(
+                    div()
+                        .id("replace-all-btn")
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .cursor(CursorStyle::PointingHand)
+                        .bg(hsla(t.status_bar_bg))
+                        .text_color(hsla(t.status_bar_fg))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _e, w, cx| {
+                                let q = this.find_query.clone();
+                                let r = this.replace_query.clone();
+                                this.with_active_editor(w, cx, |e, w, cx| {
+                                    e.replace_all(&q, &r, w, cx)
+                                });
+                            }),
+                        )
+                        .child("Replace All"),
+                );
+        }
+
+        bar.child(
+            div()
+                .id("find-close")
+                .cursor(CursorStyle::PointingHand)
+                .px(px(6.0))
+                .text_color(hsla(t.muted_fg))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _e, w, cx| {
+                        this.find_open = false;
+                        if let Some(editor) = this.tabs.get(this.active_tab).cloned() {
+                            editor.update(cx, |e, cx| e.clear_find(cx));
+                        }
+                        this.focus_active_editor(w, cx);
+                        cx.notify();
+                    }),
+                )
+                .child("×"),
+        )
+    }
+
     fn render_terminal_panel(&self, cx: &Context<Self>) -> impl IntoElement {
         let t = &self.theme;
+        let focused = self.input_focus == InputFocus::Terminal;
+
+        let mut header_tabs = div().flex().items_center().gap(px(8.0));
+        for (idx, term) in self.terminals.iter().enumerate() {
+            let active = idx == self.active_terminal;
+            let label = format!(
+                "{} #{}{}",
+                term.title(),
+                idx + 1,
+                if term.is_alive() { "" } else { " (exited)" }
+            );
+            header_tabs = header_tabs.child(
+                div()
+                    .id(("term-tab", idx))
+                    .cursor(CursorStyle::PointingHand)
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .bg(if active {
+                        hsla(t.current_line_bg)
+                    } else {
+                        hsla(t.panel_bg)
+                    })
+                    .text_color(if active {
+                        hsla(t.tab_active_fg)
+                    } else {
+                        hsla(t.muted_fg)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _e, w, cx| {
+                            this.active_terminal = idx;
+                            this.input_focus = InputFocus::Terminal;
+                            w.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        }),
+                    )
+                    .child(label),
+            );
+        }
+
+        let mut screen_view = div()
+            .id("terminal-screen")
+            .flex_1()
+            .w_full()
+            .p(px(8.0))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .font_family("monospace")
+            .text_size(px(13.0))
+            .text_color(hsla(t.editor_fg))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _e, w, cx| {
+                    this.input_focus = InputFocus::Terminal;
+                    w.focus(&this.focus_handle, cx);
+                    cx.notify();
+                }),
+            );
+
+        if let Some(term) = self.terminals.get(self.active_terminal) {
+            let (lines, (cur_row, _cur_col)) = term.snapshot();
+            for (idx, line) in lines.into_iter().enumerate() {
+                let display = if focused && idx == cur_row as usize {
+                    format!("{line}▌")
+                } else if line.is_empty() {
+                    " ".to_string()
+                } else {
+                    line
+                };
+                screen_view = screen_view.child(div().h(px(17.0)).child(display));
+            }
+        }
+
         div()
             .h(px(self.terminal_height))
             .w_full()
@@ -1404,7 +2353,6 @@ impl Workbench {
             .flex()
             .flex_col()
             .bg(hsla(t.panel_bg))
-            .text_color(hsla(t.editor_fg))
             .child(
                 div()
                     .h(px(30.0))
@@ -1413,33 +2361,58 @@ impl Workbench {
                     .items_center()
                     .justify_between()
                     .border_b_1()
-                    .border_color(hsla(t.panel_border))
+                    .border_color(if focused {
+                        hsla(t.tab_active_top_border)
+                    } else {
+                        hsla(t.panel_border)
+                    })
                     .text_size(px(11.0))
                     .text_color(hsla(t.sidebar_header_fg))
-                    .child("TERMINAL")
                     .child(
                         div()
-                            .id("terminal-close")
-                            .cursor(CursorStyle::PointingHand)
-                            .px(px(4.0))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _e, _w, cx| {
-                                    this.terminal_open = false;
-                                    cx.notify();
-                                }),
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child("TERMINAL")
+                            .child(header_tabs),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("terminal-new")
+                                    .cursor(CursorStyle::PointingHand)
+                                    .px(px(4.0))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _e, w, cx| {
+                                            this.spawn_terminal_tab(cx);
+                                            w.focus(&this.focus_handle, cx);
+                                        }),
+                                    )
+                                    .child("+"),
                             )
-                            .child("×"),
+                            .child(
+                                div()
+                                    .id("terminal-close")
+                                    .cursor(CursorStyle::PointingHand)
+                                    .px(px(4.0))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _e, w, cx| {
+                                            this.terminal_open = false;
+                                            this.focus_active_editor(w, cx);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("×"),
+                            ),
                     ),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .p(px(10.0))
-                    .text_size(px(13.0))
-                    .text_color(hsla(t.muted_fg))
-                    .child("$ Integrated PTY terminal arrives in Phase 5 (toggle with Ctrl+`)"),
-            )
+            .child(screen_view)
     }
 
     fn render_status_bar(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -1451,6 +2424,19 @@ impl Workbench {
             hsla(t.status_bar_bg)
         };
 
+        let branch = if self.git_status.branch.is_empty() {
+            "no-git"
+        } else {
+            self.git_status.branch.as_str()
+        };
+
+        let (mut errors, mut warnings) = (0usize, 0usize);
+        for client in self.lsp_clients.values() {
+            let (e, w) = client.total_counts();
+            errors += e;
+            warnings += w;
+        }
+
         let left_extra = chord_hint
             .or_else(|| self.notice.clone())
             .or_else(|| {
@@ -1461,10 +2447,13 @@ impl Workbench {
             .unwrap_or_default();
 
         let left_text = if left_extra.is_empty() {
-            format!("⎇ main   ✖ 0  ⚠ 0   [{}]", self.keymap.preset().name())
+            format!(
+                "⎇ {branch}   ✖ {errors}  ⚠ {warnings}   [{}]",
+                self.keymap.preset().name()
+            )
         } else {
             format!(
-                "⎇ main   ✖ 0  ⚠ 0   [{}]   {left_extra}",
+                "⎇ {branch}   ✖ {errors}  ⚠ {warnings}   [{}]   {left_extra}",
                 self.keymap.preset().name()
             )
         };
@@ -1502,6 +2491,7 @@ impl Workbench {
             PaletteMode::QuickOpen => ("", "Search files by name (Ctrl+P)..."),
             PaletteMode::GoToLine => (":", ":line or :line:col (Enter to jump)..."),
             PaletteMode::KeymapPreset => ("", "Select Keybinding Map (Enter to apply)..."),
+            PaletteMode::Completion => ("", "LSP Completions (Enter to insert)..."),
         };
         let query_display = if self.palette_query.is_empty() {
             placeholder.to_string()
@@ -1650,6 +2640,48 @@ impl Workbench {
                     );
                 }
             }
+            PaletteMode::Completion => {
+                for (idx, item) in self.completion_items.iter().take(12).enumerate() {
+                    let selected = idx == self.palette_selected;
+                    let label = item.label.clone();
+                    let detail = item.detail.clone().unwrap_or_default();
+                    list = list.child(
+                        div()
+                            .id(("palette-comp", idx))
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .cursor(CursorStyle::PointingHand)
+                            .bg(if selected {
+                                hsla(t.palette_selected_bg)
+                            } else {
+                                hsla(t.palette_bg)
+                            })
+                            .text_size(px(13.0))
+                            .text_color(hsla(t.editor_fg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _e, w, cx| {
+                                    this.close_palette(w, cx);
+                                    this.with_active_editor(w, cx, |e, w, cx| {
+                                        let _ = e.selections.insert(&mut e.buffer, &label);
+                                        w.notify_text_input_changed(&e.focus_handle);
+                                        cx.notify();
+                                    });
+                                }),
+                            )
+                            .child(item.label.clone())
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(hsla(t.muted_fg))
+                                    .child(detail),
+                            ),
+                    );
+                }
+            }
         }
 
         div()
@@ -1705,12 +2737,22 @@ impl Render for Workbench {
             .bg(hsla(t.editor_bg))
             .child(self.render_tabs_bar(cx));
 
+        if self.find_open {
+            center = center.child(self.render_find_bar(cx));
+        }
+
         if let Some(active_editor) = self.tabs.get(self.active_tab).cloned() {
             center = center.child(
                 div()
                     .flex_1()
                     .w_full()
                     .overflow_hidden()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _e, _w, _cx| {
+                            this.input_focus = InputFocus::Editor;
+                        }),
+                    )
                     .child(active_editor),
             );
         } else {
@@ -1728,7 +2770,7 @@ impl Render for Workbench {
                     .child("fastIde")
                     .child("Ctrl+P        Quick Open File")
                     .child("Ctrl+Shift+P  Command Palette")
-                    .child("Ctrl+N        New Untitled File")
+                    .child("Ctrl+Shift+F  Global Search")
                     .child("Ctrl+B        Toggle Explorer")
                     .child("Ctrl+`        Toggle Terminal")
                     .child("Ctrl+Alt+B    Toggle Source Control"),
@@ -1800,7 +2842,7 @@ impl Render for Workbench {
                             }),
                         ),
                 )
-                .child(self.render_right_sidebar());
+                .child(self.render_right_sidebar(cx));
         }
 
         let mut root = div()
@@ -1844,15 +2886,13 @@ fn parse_line_col(input: &str) -> (Option<usize>, usize) {
     (line, col)
 }
 
-fn user_keybindings_path() -> Option<PathBuf> {
+fn user_config_path(filename: &str) -> Option<PathBuf> {
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
         if !xdg.is_empty() {
-            return Some(PathBuf::from(xdg).join("fastide").join("keybindings.json"));
+            return Some(PathBuf::from(xdg).join("fastide").join(filename));
         }
     }
-    std::env::var_os("HOME").map(PathBuf::from).map(|home| {
-        home.join(".config")
-            .join("fastide")
-            .join("keybindings.json")
-    })
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .map(|home| home.join(".config").join("fastide").join(filename))
 }

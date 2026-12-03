@@ -6,6 +6,11 @@ members = [
     "crates/keymap",
     "crates/theme",
     "crates/workspace",
+    "crates/terminal",
+    "crates/git",
+    "crates/syntax",
+    "crates/lsp-client",
+    "crates/vscode-compat",
     "crates/app",
 ]
 

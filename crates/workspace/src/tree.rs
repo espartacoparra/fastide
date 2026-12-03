@@ -10,6 +10,15 @@ use crate::icons::{icon_for_path, FileIcon};
 const IGNORED_DIRS: &[&str] = &[".git", "target", "node_modules", ".codegraph"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchMatch {
+    pub path: PathBuf,
+    pub rel_path: String,
+    pub line: usize,
+    pub col: usize,
+    pub preview: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TreeRow {
     pub path: PathBuf,
     pub name: String,
@@ -272,6 +281,53 @@ impl FileTree {
             .take(limit)
             .map(|(_, rel, path)| (rel, path))
             .collect()
+    }
+
+    /// Global case-insensitive text search across workspace files (skipping
+    /// ignored build/VCS folders and binary/oversized files).
+    pub fn search_text(&self, query: &str, max_matches: usize) -> Vec<SearchMatch> {
+        let needle = query.trim();
+        if needle.is_empty() || max_matches == 0 {
+            return Vec::new();
+        }
+        let needle_lc = needle.to_lowercase();
+        let mut results = Vec::new();
+
+        for path in self.list_files(2_000) {
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            // Skip very large files (> 2 MB) during interactive global search.
+            if meta.len() > 2 * 1024 * 1024 {
+                continue;
+            }
+            let Ok(content) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let rel_path = path
+                .strip_prefix(&self.root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .into_owned();
+
+            for (idx, line) in content.lines().enumerate() {
+                if let Some(byte_pos) = line.to_lowercase().find(&needle_lc) {
+                    let col = line[..byte_pos.min(line.len())].chars().count() + 1;
+                    let preview = line.trim().chars().take(120).collect();
+                    results.push(SearchMatch {
+                        path: path.clone(),
+                        rel_path: rel_path.clone(),
+                        line: idx + 1,
+                        col,
+                        preview,
+                    });
+                    if results.len() >= max_matches {
+                        return results;
+                    }
+                }
+            }
+        }
+        results
     }
 
     fn load_dir(&mut self, dir: &Path) {
