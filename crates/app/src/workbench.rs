@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use commands::{CommandRegistry, ContextMap};
@@ -17,6 +17,11 @@ use workspace::{FileTree, SearchMatch, WorkspaceWatcher};
 
 use crate::editor::EditorView;
 use crate::theme::hsla;
+
+mod git_panel;
+mod terminal_panel;
+
+use git_panel::GitDiffView;
 
 const ACTIVITY_BAR_WIDTH: f32 = 48.0;
 const STATUS_BAR_HEIGHT: f32 = 24.0;
@@ -90,11 +95,14 @@ pub struct Workbench {
     // Phase 5: PTY terminal tabs
     terminals: Vec<TerminalSession>,
     active_terminal: usize,
+    terminal_error: Option<String>,
     // Phase 6: Git repo, status, commit box, inline diff
     git_repo: Option<GitRepo>,
     git_status: GitStatus,
     git_commit_msg: String,
-    git_diff_preview: Option<(String, String)>,
+    git_diff: Option<GitDiffView>,
+    git_feedback: Option<(String, bool)>,
+    git_confirm_discard: Option<String>,
     // Phase 7: LSP clients by language ID
     lsp_clients: HashMap<String, LspClient>,
     completion_items: Vec<CompletionItem>,
@@ -213,7 +221,8 @@ impl Workbench {
                     .timer(Duration::from_millis(80))
                     .await;
                 tick_count = tick_count.wrapping_add(1);
-                let keep_going = this.update(cx, |wb, cx| {
+                let keep_going = this.update_in(cx, |wb, window, cx| {
+                    wb.reap_exited_terminals(window, cx);
                     let mut changed = false;
                     for term in &wb.terminals {
                         if term.take_dirty() {
@@ -270,10 +279,13 @@ impl Workbench {
             explorer_prompt: None,
             terminals: Vec::new(),
             active_terminal: 0,
+            terminal_error: None,
             git_repo,
             git_status,
             git_commit_msg: String::new(),
-            git_diff_preview: None,
+            git_diff: None,
+            git_feedback: None,
+            git_confirm_discard: None,
             lsp_clients: HashMap::new(),
             completion_items: Vec::new(),
             find_open: false,
@@ -300,26 +312,6 @@ impl Workbench {
         wb.refresh_active_editor_decorations(cx);
         wb.sync_title(window, cx);
         wb
-    }
-
-    fn workspace_dir(&self) -> Option<&Path> {
-        self.file_tree.as_ref().map(FileTree::root)
-    }
-
-    fn spawn_terminal_tab(&mut self, cx: &mut Context<Self>) {
-        let rows = ((self.terminal_height - 36.0) / 17.0).floor().max(6.0) as u16;
-        match TerminalSession::spawn(self.workspace_dir(), rows, 100) {
-            Ok(session) => {
-                self.terminals.push(session);
-                self.active_terminal = self.terminals.len() - 1;
-                self.terminal_open = true;
-                self.input_focus = InputFocus::Terminal;
-            }
-            Err(err) => {
-                self.notice = Some(err);
-            }
-        }
-        cx.notify();
     }
 
     fn refresh_git(&mut self, cx: &mut Context<Self>) {
@@ -635,18 +627,33 @@ impl Workbench {
                 cx.notify();
             }
             "workbench.action.terminal.toggleTerminal" => {
-                if !self.terminal_open {
-                    self.terminal_open = true;
-                    if self.terminals.is_empty() {
-                        self.spawn_terminal_tab(cx);
-                    }
-                    self.input_focus = InputFocus::Terminal;
-                    window.focus(&self.focus_handle, cx);
-                } else {
-                    self.terminal_open = false;
-                    self.focus_active_editor(window, cx);
-                }
+                self.toggle_terminal(window, cx);
+            }
+            "workbench.action.togglePanel" => {
+                self.toggle_terminal(window, cx);
+            }
+            "workbench.action.terminal.new" => {
+                self.spawn_terminal_tab(window, cx);
+            }
+            "workbench.action.terminal.kill" => {
+                self.kill_terminal(self.active_terminal, window, cx);
+            }
+            "git.refresh" => {
+                self.git_feedback = None;
+                self.refresh_git(cx);
                 cx.notify();
+            }
+            "git.stageAll" => {
+                self.git_stage_all(cx);
+            }
+            "git.unstageAll" => {
+                self.git_unstage_all(cx);
+            }
+            "git.commit" => {
+                self.commit_git(cx);
+            }
+            "git.init" => {
+                self.git_init(cx);
             }
             "workbench.view.explorer" => {
                 self.left_panel = LeftPanel::Explorer;
@@ -897,46 +904,6 @@ impl Workbench {
         cx.notify();
     }
 
-    fn handle_terminal_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        let Some(term) = self.terminals.get_mut(self.active_terminal) else {
-            return;
-        };
-        let mods = event.keystroke.modifiers;
-        let key = event.keystroke.key.as_str();
-
-        let bytes: Option<Vec<u8>> = if mods.control && key.len() == 1 {
-            let b = key.as_bytes()[0].to_ascii_lowercase();
-            if b.is_ascii_lowercase() {
-                Some(vec![b - b'a' + 1])
-            } else {
-                None
-            }
-        } else {
-            match key {
-                "enter" => Some(b"\r".to_vec()),
-                "backspace" => Some(b"\x7f".to_vec()),
-                "tab" => Some(b"\t".to_vec()),
-                "escape" => Some(b"\x1b".to_vec()),
-                "up" => Some(b"\x1b[A".to_vec()),
-                "down" => Some(b"\x1b[B".to_vec()),
-                "right" => Some(b"\x1b[C".to_vec()),
-                "left" => Some(b"\x1b[D".to_vec()),
-                "home" => Some(b"\x1b[H".to_vec()),
-                "end" => Some(b"\x1b[F".to_vec()),
-                _ => event
-                    .keystroke
-                    .key_char
-                    .as_ref()
-                    .map(|s| s.as_bytes().to_vec()),
-            }
-        };
-
-        if let Some(data) = bytes {
-            let _ = term.write_input(&data);
-            cx.notify();
-        }
-    }
-
     fn handle_find_input_key(
         &mut self,
         event: &KeyDownEvent,
@@ -1158,25 +1125,6 @@ impl Workbench {
         }
     }
 
-    fn commit_git(&mut self, cx: &mut Context<Self>) {
-        let Some(repo) = &self.git_repo else {
-            return;
-        };
-        let msg = self.git_commit_msg.clone();
-        match repo.commit(&msg) {
-            Ok(summary) => {
-                self.git_commit_msg.clear();
-                self.git_diff_preview = None;
-                self.notice = Some(summary);
-                self.refresh_git(cx);
-            }
-            Err(err) => {
-                self.notice = Some(format!("Commit failed: {err}"));
-            }
-        }
-        cx.notify();
-    }
-
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.explorer_prompt.is_some() {
             self.handle_explorer_prompt_key(event, window, cx);
@@ -1343,7 +1291,7 @@ impl Workbench {
     fn on_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(drag) = self.resizing else {
@@ -1368,10 +1316,7 @@ impl Workbench {
                 let delta = drag.start_pos - f32::from(event.position.y);
                 self.terminal_height =
                     (drag.start_size + delta).clamp(MIN_TERMINAL_HEIGHT, MAX_TERMINAL_HEIGHT);
-                let rows = ((self.terminal_height - 36.0) / 17.0).floor().max(6.0) as u16;
-                for term in &mut self.terminals {
-                    term.resize(rows, 100);
-                }
+                self.sync_terminal_sizes(window);
             }
         }
         cx.notify();
@@ -1800,254 +1745,6 @@ impl Workbench {
             )
     }
 
-    fn render_right_sidebar(&self, cx: &Context<Self>) -> impl IntoElement {
-        let t = &self.theme;
-        let commit_focused = self.input_focus == InputFocus::GitCommit;
-        let commit_display = if self.git_commit_msg.is_empty() {
-            "Message (Ctrl+Enter to commit)".to_string()
-        } else if commit_focused {
-            format!("{}|", self.git_commit_msg)
-        } else {
-            self.git_commit_msg.clone()
-        };
-
-        let mut panel = div()
-            .w(px(self.right_width))
-            .h_full()
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .bg(hsla(t.sidebar_bg))
-            .text_color(hsla(t.sidebar_fg))
-            .overflow_hidden()
-            .child(
-                div()
-                    .h(px(TABS_BAR_HEIGHT))
-                    .px(px(12.0))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_size(px(11.0))
-                    .text_color(hsla(t.sidebar_header_fg))
-                    .child("SOURCE CONTROL")
-                    .child(
-                        div()
-                            .id("git-refresh")
-                            .cursor(CursorStyle::PointingHand)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _e, _w, cx| {
-                                    this.refresh_git(cx);
-                                    cx.notify();
-                                }),
-                            )
-                            .child("↻"),
-                    ),
-            )
-            .child(
-                div()
-                    .id("git-commit-input")
-                    .mx(px(10.0))
-                    .mb(px(6.0))
-                    .px(px(8.0))
-                    .py(px(6.0))
-                    .bg(hsla(t.palette_input_bg))
-                    .border_1()
-                    .border_color(if commit_focused {
-                        hsla(t.tab_active_top_border)
-                    } else {
-                        hsla(t.panel_border)
-                    })
-                    .text_size(px(12.0))
-                    .text_color(if self.git_commit_msg.is_empty() {
-                        hsla(t.muted_fg)
-                    } else {
-                        hsla(t.editor_fg)
-                    })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _e, w, cx| {
-                            this.input_focus = InputFocus::GitCommit;
-                            w.focus(&this.focus_handle, cx);
-                            cx.notify();
-                        }),
-                    )
-                    .child(commit_display),
-            )
-            .child(
-                div()
-                    .id("git-commit-btn")
-                    .mx(px(10.0))
-                    .mb(px(10.0))
-                    .py(px(5.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor(CursorStyle::PointingHand)
-                    .bg(hsla(t.status_bar_bg))
-                    .text_color(hsla(t.status_bar_fg))
-                    .text_size(px(12.0))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _e, _w, cx| this.commit_git(cx)),
-                    )
-                    .child("Commit"),
-            );
-
-        // Staged Changes
-        panel = panel.child(
-            div()
-                .px(px(10.0))
-                .py(px(4.0))
-                .text_size(px(11.0))
-                .text_color(hsla(t.sidebar_header_fg))
-                .child(format!("STAGED ({})", self.git_status.staged.len())),
-        );
-        for (idx, entry) in self.git_status.staged.iter().take(15).enumerate() {
-            let path = entry.path.clone();
-            let path_for_diff = entry.path.clone();
-            let code = entry.code.to_string();
-            panel = panel.child(
-                div()
-                    .id(("git-staged", idx))
-                    .px(px(12.0))
-                    .py(px(3.0))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_size(px(12.0))
-                    .cursor(CursorStyle::PointingHand)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _e, _w, cx| {
-                            if let Some(repo) = &this.git_repo {
-                                let diff = repo.diff_file(&path_for_diff, true);
-                                this.git_diff_preview = Some((path_for_diff.clone(), diff));
-                                cx.notify();
-                            }
-                        }),
-                    )
-                    .child(format!("{code} {}", entry.path))
-                    .child(
-                        div()
-                            .id(("git-unstage", idx))
-                            .px(px(4.0))
-                            .text_color(hsla(t.muted_fg))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _e, _w, cx| {
-                                    cx.stop_propagation();
-                                    if let Some(repo) = &this.git_repo {
-                                        let _ = repo.unstage(&path);
-                                        this.refresh_git(cx);
-                                        cx.notify();
-                                    }
-                                }),
-                            )
-                            .child("-"),
-                    ),
-            );
-        }
-
-        // Unstaged Changes
-        panel = panel.child(
-            div()
-                .mt(px(6.0))
-                .px(px(10.0))
-                .py(px(4.0))
-                .text_size(px(11.0))
-                .text_color(hsla(t.sidebar_header_fg))
-                .child(format!("CHANGES ({})", self.git_status.unstaged.len())),
-        );
-        for (idx, entry) in self.git_status.unstaged.iter().take(15).enumerate() {
-            let path = entry.path.clone();
-            let path_for_diff = entry.path.clone();
-            let code = entry.code.to_string();
-            panel = panel.child(
-                div()
-                    .id(("git-unstaged", idx))
-                    .px(px(12.0))
-                    .py(px(3.0))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_size(px(12.0))
-                    .cursor(CursorStyle::PointingHand)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _e, _w, cx| {
-                            if let Some(repo) = &this.git_repo {
-                                let diff = repo.diff_file(&path_for_diff, false);
-                                this.git_diff_preview = Some((path_for_diff.clone(), diff));
-                                cx.notify();
-                            }
-                        }),
-                    )
-                    .child(format!("{code} {}", entry.path))
-                    .child(
-                        div()
-                            .id(("git-stage", idx))
-                            .px(px(4.0))
-                            .text_color(rgb(0x89d185))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _e, _w, cx| {
-                                    cx.stop_propagation();
-                                    if let Some(repo) = &this.git_repo {
-                                        let _ = repo.stage(&path);
-                                        this.refresh_git(cx);
-                                        cx.notify();
-                                    }
-                                }),
-                            )
-                            .child("+"),
-                    ),
-            );
-        }
-
-        // Inline diff preview on click
-        if let Some((path, diff)) = &self.git_diff_preview {
-            let mut diff_box = div()
-                .mt(px(8.0))
-                .mx(px(8.0))
-                .p(px(6.0))
-                .flex_1()
-                .overflow_hidden()
-                .bg(hsla(t.editor_bg))
-                .border_1()
-                .border_color(hsla(t.panel_border))
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(hsla(t.sidebar_header_fg))
-                        .pb(px(4.0))
-                        .child(format!("DIFF: {path}")),
-                );
-            for line in diff.lines().take(24) {
-                let color = if line.starts_with('+') && !line.starts_with("+++") {
-                    rgb(0x89d185)
-                } else if line.starts_with('-') && !line.starts_with("---") {
-                    rgb(0xf48771)
-                } else if line.starts_with("@@") {
-                    rgb(0x569cd6)
-                } else {
-                    rgb(0xcccccc)
-                };
-                diff_box = diff_box.child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(color)
-                        .child(line.to_string()),
-                );
-            }
-            panel = panel.child(diff_box);
-        }
-
-        panel
-    }
-
     fn render_tabs_bar(&self, cx: &Context<Self>) -> impl IntoElement {
         let t = &self.theme;
         let mut bar = div()
@@ -2268,151 +1965,6 @@ impl Workbench {
                 )
                 .child("×"),
         )
-    }
-
-    fn render_terminal_panel(&self, cx: &Context<Self>) -> impl IntoElement {
-        let t = &self.theme;
-        let focused = self.input_focus == InputFocus::Terminal;
-
-        let mut header_tabs = div().flex().items_center().gap(px(8.0));
-        for (idx, term) in self.terminals.iter().enumerate() {
-            let active = idx == self.active_terminal;
-            let label = format!(
-                "{} #{}{}",
-                term.title(),
-                idx + 1,
-                if term.is_alive() { "" } else { " (exited)" }
-            );
-            header_tabs = header_tabs.child(
-                div()
-                    .id(("term-tab", idx))
-                    .cursor(CursorStyle::PointingHand)
-                    .px(px(6.0))
-                    .py(px(2.0))
-                    .bg(if active {
-                        hsla(t.current_line_bg)
-                    } else {
-                        hsla(t.panel_bg)
-                    })
-                    .text_color(if active {
-                        hsla(t.tab_active_fg)
-                    } else {
-                        hsla(t.muted_fg)
-                    })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _e, w, cx| {
-                            this.active_terminal = idx;
-                            this.input_focus = InputFocus::Terminal;
-                            w.focus(&this.focus_handle, cx);
-                            cx.notify();
-                        }),
-                    )
-                    .child(label),
-            );
-        }
-
-        let mut screen_view = div()
-            .id("terminal-screen")
-            .flex_1()
-            .w_full()
-            .p(px(8.0))
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .font_family("monospace")
-            .text_size(px(13.0))
-            .text_color(hsla(t.editor_fg))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _e, w, cx| {
-                    this.input_focus = InputFocus::Terminal;
-                    w.focus(&this.focus_handle, cx);
-                    cx.notify();
-                }),
-            );
-
-        if let Some(term) = self.terminals.get(self.active_terminal) {
-            let (lines, (cur_row, _cur_col)) = term.snapshot();
-            for (idx, line) in lines.into_iter().enumerate() {
-                let display = if focused && idx == cur_row as usize {
-                    format!("{line}▌")
-                } else if line.is_empty() {
-                    " ".to_string()
-                } else {
-                    line
-                };
-                screen_view = screen_view.child(div().h(px(17.0)).child(display));
-            }
-        }
-
-        div()
-            .h(px(self.terminal_height))
-            .w_full()
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .bg(hsla(t.panel_bg))
-            .child(
-                div()
-                    .h(px(30.0))
-                    .px(px(12.0))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .border_b_1()
-                    .border_color(if focused {
-                        hsla(t.tab_active_top_border)
-                    } else {
-                        hsla(t.panel_border)
-                    })
-                    .text_size(px(11.0))
-                    .text_color(hsla(t.sidebar_header_fg))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.0))
-                            .child("TERMINAL")
-                            .child(header_tabs),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .id("terminal-new")
-                                    .cursor(CursorStyle::PointingHand)
-                                    .px(px(4.0))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _e, w, cx| {
-                                            this.spawn_terminal_tab(cx);
-                                            w.focus(&this.focus_handle, cx);
-                                        }),
-                                    )
-                                    .child("+"),
-                            )
-                            .child(
-                                div()
-                                    .id("terminal-close")
-                                    .cursor(CursorStyle::PointingHand)
-                                    .px(px(4.0))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _e, w, cx| {
-                                            this.terminal_open = false;
-                                            this.focus_active_editor(w, cx);
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child("×"),
-                            ),
-                    ),
-            )
-            .child(screen_view)
     }
 
     fn render_status_bar(&self, cx: &Context<Self>) -> impl IntoElement {

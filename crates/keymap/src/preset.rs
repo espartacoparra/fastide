@@ -49,6 +49,11 @@ pub(crate) fn preset_bindings(preset: Preset) -> Vec<RawBinding> {
         ("{m}+b", "workbench.action.toggleSidebarVisibility", None),
         ("{m}+alt+b", "workbench.action.toggleAuxiliaryBar", None),
         ("ctrl+`", "workbench.action.terminal.toggleTerminal", None),
+        // Layout-friendly alternatives: backtick is a dead key on es/latam/fr layouts.
+        ("ctrl+j", "workbench.action.togglePanel", None),
+        ("ctrl+ñ", "workbench.action.terminal.toggleTerminal", None),
+        ("ctrl+shift+`", "workbench.action.terminal.new", None),
+        ("ctrl+shift+ñ", "workbench.action.terminal.new", None),
         ("{m}+shift+e", "workbench.view.explorer", None),
         ("{m}+shift+f", "workbench.view.search", None),
         ("{m}+shift+g", "workbench.view.scm", None),
