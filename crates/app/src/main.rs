@@ -1,6 +1,7 @@
 mod editor;
 mod editor_element;
 mod icons;
+mod memory;
 mod theme;
 mod workbench;
 
@@ -56,6 +57,8 @@ fn spawn_detached(args: &[OsString]) -> bool {
 }
 
 fn main() {
+    memory::configure_allocator();
+
     let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let (foreground, cli_paths) = parse_cli_args(raw_args.iter().cloned());
 

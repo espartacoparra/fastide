@@ -517,6 +517,9 @@ impl Workbench {
 
     /// Recomputes the open diff after the working tree changed.
     pub(super) fn reload_git_diff(&mut self) {
+        if !self.diff_open {
+            return;
+        }
         let Some(view) = self.git_diff.take() else {
             return;
         };
@@ -955,7 +958,7 @@ impl Workbench {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _e, w, cx| {
-                                    this.diff_open = false;
+                                    this.close_git_diff();
                                     w.focus(&this.focus_handle, cx);
                                     cx.notify();
                                 }),

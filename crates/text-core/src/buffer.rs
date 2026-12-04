@@ -158,7 +158,7 @@ impl Buffer {
         let original = OriginalText::open(path)?;
         let len = original.len();
         self.original = original;
-        self.added.clear();
+        self.added = String::new();
         self.pieces = PieceList::default();
         if len > 0 {
             self.pieces.push_initial(Piece {
@@ -310,6 +310,9 @@ impl Buffer {
         };
         self.apply(&edit);
         self.redo.clear();
+        if self.redo.capacity() > 16 {
+            self.redo.shrink_to_fit();
+        }
         if self.saved_undo_depth.is_some_and(|d| self.undo.len() < d) {
             self.saved_undo_depth = None;
         }
@@ -323,6 +326,7 @@ impl Buffer {
             if !(self.merge_next && Self::merge_into_last(&mut self.undo, &edit)) {
                 self.undo.push(vec![edit]);
             }
+            self.prune_undo_history();
             self.merge_next = typed;
         }
         Ok(())
@@ -379,6 +383,48 @@ impl Buffer {
         if let Some(group) = self.open_group.take() {
             if !group.is_empty() {
                 self.undo.push(group);
+                self.prune_undo_history();
+            }
+        }
+    }
+
+    /// Keeps undo history bounded by byte budget so large pastes/deletes
+    /// release old edit snapshots promptly without limiting tiny typing runs.
+    /// Always keeps at least the most recent undo step.
+    fn prune_undo_history(&mut self) {
+        const MAX_UNDO_BYTES: usize = 8 * 1024 * 1024;
+
+        let group_bytes = |group: &[Edit]| -> usize {
+            group
+                .iter()
+                .map(|e| e.removed.capacity() + e.inserted.capacity())
+                .sum()
+        };
+
+        let last_large = self
+            .undo
+            .last()
+            .is_some_and(|g| group_bytes(g) >= 4096);
+        if !last_large && !self.undo.len().is_multiple_of(64) {
+            return;
+        }
+
+        let mut total_bytes: usize = self.undo.iter().map(|g| group_bytes(g)).sum();
+        if total_bytes <= MAX_UNDO_BYTES {
+            return;
+        }
+        let mut drop_count = 0usize;
+        while self.undo.len().saturating_sub(drop_count) > 1 && total_bytes > MAX_UNDO_BYTES {
+            total_bytes = total_bytes.saturating_sub(group_bytes(&self.undo[drop_count]));
+            drop_count += 1;
+        }
+        if drop_count > 0 {
+            self.undo.drain(..drop_count);
+            if self.undo.capacity() > self.undo.len().saturating_mul(2).max(32) {
+                self.undo.shrink_to_fit();
+            }
+            if let Some(depth) = self.saved_undo_depth {
+                self.saved_undo_depth = depth.checked_sub(drop_count);
             }
         }
     }

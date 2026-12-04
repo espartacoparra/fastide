@@ -277,6 +277,7 @@ impl QueryScanner {
 impl Drop for TerminalSession {
     fn drop(&mut self) {
         let _ = self.child.kill();
+        let _ = self.child.try_wait();
     }
 }
 

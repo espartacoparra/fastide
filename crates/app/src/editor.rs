@@ -372,6 +372,21 @@ impl EditorView {
         cx.notify();
     }
 
+    /// Drops transient UI/layout caches when this editor tab becomes inactive
+    /// so shaped lines, hover popups, and completions release memory promptly.
+    pub fn release_inactive_caches(&mut self, clear_find_matches: bool) {
+        self.last_layout = None;
+        self.hover_text = None;
+        self.inline_completions.clear();
+        self.inline_completions.shrink_to_fit();
+        self.inline_selected = 0;
+        if clear_find_matches && !self.find_matches.is_empty() {
+            self.find_matches.clear();
+            self.find_matches.shrink_to_fit();
+            self.find_index = 0;
+        }
+    }
+
     pub fn replace_current(
         &mut self,
         query: &str,

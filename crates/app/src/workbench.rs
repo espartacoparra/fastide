@@ -51,6 +51,7 @@ const MIN_TERMINAL_HEIGHT: f32 = 90.0;
 const MAX_TERMINAL_HEIGHT: f32 = 520.0;
 const EXPLORER_VISIBLE_ROWS: usize = 45;
 const MAX_LSP_SYNC_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CLOSED_TABS: usize = 50;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LeftPanel {
@@ -397,7 +398,7 @@ pub struct Workbench {
     split_editor: Option<Entity<EditorView>>,
     closed_tabs: Vec<PathBuf>,
     zen_restore: Option<(bool, bool, bool)>,
-    editor_subs: Vec<gpui::Subscription>,
+    editor_subs: HashMap<gpui::EntityId, gpui::Subscription>,
     // Phase 4: Explorer + watchers (one per workspace root)
     file_tree: Option<FileTree>,
     watchers: Vec<WorkspaceWatcher>,
@@ -600,10 +601,15 @@ impl Workbench {
                 let keep_going = this.update_in(cx, |wb, window, cx| {
                     wb.reap_exited_terminals(window, cx);
                     let mut changed = wb.sync_terminal_sizes_from_layout();
-                    for term in &wb.terminals {
-                        if term.take_dirty() {
-                            changed = true;
+                    if wb.terminal_open {
+                        for term in &wb.terminals {
+                            if term.take_dirty() {
+                                changed = true;
+                            }
                         }
+                    }
+                    if tick_count.is_multiple_of(15_000) {
+                        crate::memory::reclaim_memory();
                     }
                     if tick_count.is_multiple_of(80) {
                         // Debounced live LSP did_change sync while typing for real-time diagnostics.
@@ -691,7 +697,7 @@ impl Workbench {
             split_editor: None,
             closed_tabs: Vec::new(),
             zen_restore: None,
-            editor_subs: Vec::new(),
+            editor_subs: HashMap::new(),
             file_tree,
             watchers: Vec::new(),
             selected_tree_path: None,
@@ -1039,7 +1045,7 @@ impl Workbench {
             }
             cx.notify();
         });
-        self.editor_subs.push(sub);
+        self.editor_subs.insert(editor.entity_id(), sub);
     }
 
     fn apply_settings_to_editor(&self, editor: &Entity<EditorView>, cx: &mut Context<Self>) {
@@ -1378,12 +1384,69 @@ impl Workbench {
         }
     }
 
+    pub(super) fn close_git_diff(&mut self) {
+        self.diff_open = false;
+        self.git_diff = None;
+        crate::memory::reclaim_memory();
+    }
+
+    fn push_closed_tab(&mut self, path: PathBuf) {
+        self.closed_tabs.push(path);
+        if self.closed_tabs.len() > MAX_CLOSED_TABS {
+            let excess = self.closed_tabs.len() - MAX_CLOSED_TABS;
+            self.closed_tabs.drain(..excess);
+        }
+    }
+
+    fn release_inactive_tab_caches(&self, prev_idx: usize, cx: &mut Context<Self>) {
+        if let Some(prev) = self.tabs.get(prev_idx).cloned() {
+            let clear_find = !self.find_open;
+            prev.update(cx, |e, _| e.release_inactive_caches(clear_find));
+        }
+    }
+
+    fn notify_lsp_tab_closed(
+        &mut self,
+        path: Option<PathBuf>,
+        lang_id: &str,
+        cx: &Context<Self>,
+    ) {
+        let server_key = server_key_for_language(lang_id);
+        if server_key.is_empty() {
+            return;
+        }
+        if let Some(path) = path {
+            let still_open = self
+                .tabs
+                .iter()
+                .chain(self.split_editor.iter())
+                .any(|e| e.read(cx).file_path().is_some_and(|p| p == &path));
+            if !still_open {
+                if let Some(client) = self.lsp_clients.get(server_key) {
+                    client.did_close(&path);
+                }
+            }
+        }
+        let any_using_server = self
+            .tabs
+            .iter()
+            .chain(self.split_editor.iter())
+            .any(|e| server_key_for_language(e.read(cx).language().lsp_id()) == server_key);
+        if !any_using_server {
+            self.lsp_clients.remove(server_key);
+        }
+    }
+
     fn open_or_focus_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let prev_tab = self.active_tab;
         if let Some(idx) = self
             .tabs
             .iter()
             .position(|e| e.read(cx).file_path().is_some_and(|p| p == &path))
         {
+            if prev_tab != idx {
+                self.release_inactive_tab_caches(prev_tab, cx);
+            }
             self.active_tab = idx;
             self.diff_open = false;
             self.focus_active_editor(window, cx);
@@ -1392,6 +1455,7 @@ impl Workbench {
             cx.notify();
             return;
         }
+        self.release_inactive_tab_caches(prev_tab, cx);
         let editor = cx.new(|cx| {
             let mut e = EditorView::new(Some(path), window, cx);
             e.font_scale = self.editor_font_scale;
@@ -1409,6 +1473,7 @@ impl Workbench {
     }
 
     fn open_new_untitled(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.release_inactive_tab_caches(self.active_tab, cx);
         let editor = cx.new(|cx| EditorView::new(None, window, cx));
         self.tabs.push(editor.clone());
         self.track_editor(editor, cx);
@@ -1432,10 +1497,21 @@ impl Workbench {
         if idx >= self.tabs.len() {
             return;
         }
-        if let Some(path) = self.tabs[idx].read(cx).file_path().cloned() {
-            self.closed_tabs.push(path);
+        let (entity_id, path, lang_id) = {
+            let editor = &self.tabs[idx];
+            let view = editor.read(cx);
+            (
+                editor.entity_id(),
+                view.file_path().cloned(),
+                view.language().lsp_id(),
+            )
+        };
+        if let Some(path) = path.clone() {
+            self.push_closed_tab(path);
         }
         self.tabs.remove(idx);
+        self.editor_subs.remove(&entity_id);
+        self.notify_lsp_tab_closed(path, lang_id, cx);
         if self.tabs.is_empty() {
             self.active_tab = 0;
         } else if self.active_tab >= self.tabs.len() {
@@ -1445,21 +1521,37 @@ impl Workbench {
         self.refresh_active_editor_decorations(cx);
         self.sync_title(window, cx);
         self.save_session(cx);
+        crate::memory::reclaim_memory();
         cx.notify();
     }
 
     pub(super) fn force_close_all_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        for editor in &self.tabs {
-            if let Some(path) = editor.read(cx).file_path().cloned() {
-                self.closed_tabs.push(path);
+        let closed: Vec<(Option<PathBuf>, &'static str)> = self
+            .tabs
+            .iter()
+            .map(|editor| {
+                let view = editor.read(cx);
+                (view.file_path().cloned(), view.language().lsp_id())
+            })
+            .collect();
+        for (path, lang_id) in closed {
+            if let Some(p) = path.as_ref() {
+                self.push_closed_tab(p.clone());
+                let server_key = server_key_for_language(lang_id);
+                if let Some(client) = self.lsp_clients.get(server_key) {
+                    client.did_close(p);
+                }
             }
         }
         self.tabs.clear();
         self.editor_subs.clear();
+        self.split_editor = None;
+        self.lsp_clients.clear();
         self.active_tab = 0;
         self.focus_active_editor(window, cx);
         self.sync_title(window, cx);
         self.save_session(cx);
+        crate::memory::reclaim_memory();
         cx.notify();
     }
 
@@ -1515,6 +1607,9 @@ impl Workbench {
 
     fn switch_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
         if idx < self.tabs.len() {
+            if self.active_tab != idx {
+                self.release_inactive_tab_caches(self.active_tab, cx);
+            }
             self.active_tab = idx;
             self.diff_open = false;
             self.focus_active_editor(window, cx);
@@ -1560,6 +1655,14 @@ impl Workbench {
         self.palette_open = false;
         self.palette_query.clear();
         self.palette_selected = 0;
+        self.symbol_items.clear();
+        self.symbol_items.shrink_to_fit();
+        self.problem_items.clear();
+        self.problem_items.shrink_to_fit();
+        self.reference_items.clear();
+        self.reference_items.shrink_to_fit();
+        self.branch_items.clear();
+        self.branch_items.shrink_to_fit();
         if let Some(prev) = self.theme_before_preview.take() {
             self.apply_theme(prev, cx);
         }
@@ -1570,6 +1673,7 @@ impl Workbench {
             self.terminal_open = term;
         }
         self.focus_active_editor(window, cx);
+        crate::memory::reclaim_memory();
         cx.notify();
     }
 
@@ -1671,13 +1775,23 @@ impl Workbench {
         self.explorer_prompt = None;
         self.global_search_query.clear();
         self.global_search_results.clear();
+        self.global_search_results.shrink_to_fit();
         self.lsp_clients.clear();
         self.completion_items.clear();
         self.symbol_items.clear();
+        self.symbol_items.shrink_to_fit();
         self.problem_items.clear();
+        self.problem_items.shrink_to_fit();
+        self.reference_items.clear();
+        self.reference_items.shrink_to_fit();
+        self.branch_items.clear();
+        self.branch_items.shrink_to_fit();
         self.last_lsp_synced_version = 0;
         self.tabs.clear();
         self.editor_subs.clear();
+        self.split_editor = None;
+        self.closed_tabs.clear();
+        crate::memory::reclaim_memory();
 
         self.start_background_workspace_load(root, cx);
 
@@ -3122,7 +3236,7 @@ impl Workbench {
         }
 
         if self.diff_open && event.keystroke.key == "escape" {
-            self.diff_open = false;
+            self.close_git_diff();
             self.focus_active_editor(window, cx);
             cx.notify();
             cx.stop_propagation();
@@ -4190,7 +4304,7 @@ impl Workbench {
                                     MouseButton::Left,
                                     cx.listener(|this, _e, _w, cx| {
                                         cx.stop_propagation();
-                                        this.diff_open = false;
+                                        this.close_git_diff();
                                         cx.notify();
                                     }),
                                 )

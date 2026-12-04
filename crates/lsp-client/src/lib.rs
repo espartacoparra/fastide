@@ -306,7 +306,11 @@ impl LspClient {
                 {
                     if let Some((uri, items)) = parse_publish_diagnostics(&msg) {
                         if let Ok(mut map) = diags_bg.lock() {
-                            map.insert(uri, items);
+                            if items.is_empty() {
+                                map.remove(&uri);
+                            } else {
+                                map.insert(uri, items);
+                            }
                             dirty_bg.store(true, Ordering::Release);
                         }
                     }
@@ -392,6 +396,22 @@ impl LspClient {
         let uri = path_to_uri(path);
         let _ = self.notify(
             "textDocument/didSave",
+            json!({ "textDocument": { "uri": uri } }),
+        );
+    }
+
+    pub fn did_close(&self, path: &Path) {
+        let uri = path_to_uri(path);
+        if let Ok(mut versions) = self.doc_versions.lock() {
+            versions.remove(&uri);
+        }
+        if let Ok(mut diags) = self.diagnostics.lock() {
+            if diags.remove(&uri).is_some() {
+                self.diag_dirty.store(true, Ordering::Release);
+            }
+        }
+        let _ = self.notify(
+            "textDocument/didClose",
             json!({ "textDocument": { "uri": uri } }),
         );
     }
@@ -657,12 +677,17 @@ impl LspClient {
         if let Ok(mut map) = self.pending.lock() {
             map.insert(id, tx);
         }
-        self.send_raw(&json!({
+        if let Err(err) = self.send_raw(&json!({
             "jsonrpc": "2.0",
             "id": id,
             "method": method,
             "params": params
-        }))?;
+        })) {
+            if let Ok(mut map) = self.pending.lock() {
+                map.remove(&id);
+            }
+            return Err(err);
+        }
         let res = rx
             .recv_timeout(timeout)
             .map_err(|_| format!("LSP request '{method}' timed out"));

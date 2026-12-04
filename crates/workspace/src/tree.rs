@@ -108,7 +108,8 @@ impl FileTree {
             return false;
         };
         self.roots.remove(pos);
-        self.expanded.remove(root);
+        self.expanded.retain(|p| !p.starts_with(root));
+        self.children.retain(|p, _| !p.starts_with(root));
         self.refresh();
         true
     }
@@ -162,6 +163,7 @@ impl FileTree {
     pub fn toggle_dir(&mut self, path: &Path) {
         if self.expanded.contains(path) {
             self.expanded.remove(path);
+            self.children.retain(|p, _| !p.starts_with(path));
         } else {
             self.expanded.insert(path.to_path_buf());
             self.load_dir(path);

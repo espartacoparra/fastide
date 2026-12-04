@@ -479,6 +479,7 @@ impl Workbench {
             return;
         }
         self.terminals.remove(idx);
+        crate::memory::reclaim_memory();
         if self.terminals.is_empty() {
             self.active_terminal = 0;
             self.hide_terminal(window, cx);

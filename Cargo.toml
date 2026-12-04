@@ -12,6 +12,7 @@ members = [
     "crates/lsp-client",
     "crates/vscode-compat",
     "crates/app",
+    "crates/tui",
 ]
 
 [workspace.package]
