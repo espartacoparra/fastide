@@ -95,7 +95,11 @@ impl Element for TerminalElement {
         window: &mut Window,
         _cx: &mut App,
     ) -> Self::PrepaintState {
-        let cell_w = Workbench::terminal_char_width(window);
+        let cell_w = self
+            .layout
+            .get()
+            .map(|l| l.cell_w)
+            .unwrap_or_else(|| Workbench::terminal_char_width(window));
         let cell_h = TERM_LINE_PX;
         let cols = (f32::from(bounds.size.width) / cell_w)
             .floor()
@@ -161,7 +165,8 @@ impl Element for TerminalElement {
                 let expected_w = span.cols as f32 * cell_w;
                 if span.is_ascii
                     && span.cols > 1
-                    && (f32::from(shaped.width()) - expected_w).abs() > 1.0
+                    && (f32::from(shaped.width()) - expected_w).abs()
+                        > (expected_w * 0.04).max(2.5)
                 {
                     // Safety net: if a font/style ever deviates from fixed cell_w,
                     // lock each ASCII cell onto its exact grid column so the cursor
@@ -545,7 +550,6 @@ impl Workbench {
             app_cursor,
         ) {
             let _ = term.write_input(&data);
-            cx.notify();
         }
     }
 

@@ -48,6 +48,10 @@ pub(crate) fn preset_bindings(preset: Preset) -> Vec<RawBinding> {
         ("{m}+shift+o", "workbench.action.gotoSymbol", None),
         ("{m}+b", "workbench.action.toggleSidebarVisibility", None),
         ("{m}+alt+b", "workbench.action.toggleAuxiliaryBar", None),
+        ("ctrl+:", "workbench.action.terminal.toggleTerminal", None),
+        ("ctrl+shift+:", "workbench.action.terminal.toggleTerminal", None),
+        ("ctrl+shift+;", "workbench.action.terminal.toggleTerminal", None),
+        ("ctrl+shift+.", "workbench.action.terminal.toggleTerminal", None),
         ("ctrl+`", "workbench.action.terminal.toggleTerminal", None),
         // Layout-friendly alternatives: backtick is a dead key on es/latam/fr layouts.
         ("ctrl+j", "workbench.action.togglePanel", None),
@@ -64,7 +68,11 @@ pub(crate) fn preset_bindings(preset: Preset) -> Vec<RawBinding> {
         // Files & Tabs
         ("{m}+n", "workbench.action.files.newUntitledFile", None),
         ("{m}+s", "workbench.action.files.save", None),
+        ("{m}+shift+s", "workbench.action.files.saveAs", None),
         ("{m}+alt+s", "workbench.action.files.saveAll", None),
+        ("alt+z", "editor.action.toggleWordWrap", None),
+        ("shift+alt+f", "editor.action.formatDocument", Some("editorTextFocus")),
+        ("shift+f12", "editor.action.goToReferences", Some("editorTextFocus")),
         ("{m}+w", "workbench.action.closeActiveEditor", None),
         ("{m}+shift+t", "workbench.action.reopenClosedEditor", None),
         ("{m}+\\", "workbench.action.splitEditor", None),

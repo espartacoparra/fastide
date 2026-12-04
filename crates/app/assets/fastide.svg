@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1e242c"/>
+      <stop offset="100%" stop-color="#12161b"/>
+    </linearGradient>
+    <linearGradient id="cat" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#4ade80"/>
+      <stop offset="100%" stop-color="#16a34a"/>
+    </linearGradient>
+    <linearGradient id="glow" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#bef264"/>
+      <stop offset="100%" stop-color="#22c55e"/>
+    </linearGradient>
+  </defs>
+  <!-- Rounded app icon background -->
+  <rect x="24" y="24" width="464" height="464" rx="108" fill="url(#bg)" stroke="#22c55e" stroke-opacity="0.35" stroke-width="6"/>
+  <!-- Martian alien antennae sprouting from ears -->
+  <path d="M168 184 C148 128, 128 108, 114 96" fill="none" stroke="url(#glow)" stroke-width="14" stroke-linecap="round"/>
+  <circle cx="110" cy="92" r="22" fill="#bef264"/>
+  <circle cx="104" cy="86" r="7" fill="#ffffff" opacity="0.7"/>
+  <path d="M344 184 C364 128, 384 108, 398 96" fill="none" stroke="url(#glow)" stroke-width="14" stroke-linecap="round"/>
+  <circle cx="402" cy="92" r="22" fill="#bef264"/>
+  <circle cx="396" cy="86" r="7" fill="#ffffff" opacity="0.7"/>
+  <!-- Martian/cat pointed ears -->
+  <path d="M126 250 L132 138 L216 196 Z" fill="url(#cat)"/>
+  <path d="M144 228 L148 164 L196 198 Z" fill="#86efac" opacity="0.55"/>
+  <path d="M386 250 L380 138 L296 196 Z" fill="url(#cat)"/>
+  <path d="M368 228 L364 164 L316 198 Z" fill="#86efac" opacity="0.55"/>
+  <!-- Cat head -->
+  <ellipse cx="256" cy="294" rx="146" ry="126" fill="url(#cat)"/>
+  <!-- Expressive eyes -->
+  <ellipse cx="200" cy="284" rx="28" ry="34" fill="#0f172a"/>
+  <ellipse cx="312" cy="284" rx="28" ry="34" fill="#0f172a"/>
+  <circle cx="192" cy="272" r="10" fill="#bef264"/>
+  <circle cx="304" cy="272" r="10" fill="#bef264"/>
+  <circle cx="208" cy="296" r="4" fill="#ffffff" opacity="0.8"/>
+  <circle cx="320" cy="296" r="4" fill="#ffffff" opacity="0.8"/>
+  <!-- Cute nose and smile -->
+  <polygon points="256,320 242,306 270,306" fill="#0f172a"/>
+  <path d="M256 320 Q242 342 224 334 M256 320 Q270 342 288 334" fill="none" stroke="#0f172a" stroke-width="8" stroke-linecap="round"/>
+  <!-- Whiskers -->
+  <g stroke="#14532d" stroke-width="7" stroke-linecap="round" opacity="0.85">
+    <line x1="126" y1="306" x2="174" y2="314"/>
+    <line x1="124" y1="334" x2="174" y2="332"/>
+    <line x1="386" y1="306" x2="338" y2="314"/>
+    <line x1="388" y1="334" x2="338" y2="332"/>
+  </g>
+</svg>

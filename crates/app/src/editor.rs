@@ -121,15 +121,22 @@ pub struct EditorView {
     pub(crate) find_index: usize,
     pub(crate) find_case_sensitive: bool,
     pub(crate) find_whole_word: bool,
+    pub(crate) find_regex: bool,
     pub(crate) focus_handle: FocusHandle,
     pub(crate) scroll_y: Pixels,
     pub(crate) scroll_x: Pixels,
     pub(crate) marked_range: Option<Range<usize>>,
     pub(crate) last_layout: Option<EditorLayout>,
     pub(crate) font_scale: f32,
+    pub(crate) word_wrap: bool,
+    pub(crate) tab_size: usize,
+    pub(crate) insert_spaces: bool,
+    pub(crate) trim_trailing_whitespace_on_save: bool,
     pub(crate) edit_version: u64,
+    pub(crate) theme: Theme,
     inline_completions: Vec<lsp_client::CompletionItem>,
     inline_selected: usize,
+    hover_text: Option<String>,
     is_selecting: bool,
     status_message: Option<String>,
 }
@@ -160,18 +167,29 @@ impl EditorView {
             find_index: 0,
             find_case_sensitive: false,
             find_whole_word: false,
+            find_regex: false,
             focus_handle,
             scroll_y: px(0.0),
             scroll_x: px(0.0),
             marked_range: None,
             last_layout: None,
             font_scale: 1.0,
+            word_wrap: true,
+            tab_size: 4,
+            insert_spaces: true,
+            trim_trailing_whitespace_on_save: false,
             edit_version: 0,
+            theme: Theme::dark_plus(),
             inline_completions: Vec::new(),
             inline_selected: 0,
+            hover_text: None,
             is_selecting: false,
             status_message,
         }
+    }
+
+    pub fn buffer_len(&self) -> usize {
+        self.buffer.len()
     }
 
     pub fn buffer_text(&self) -> String {
@@ -265,11 +283,13 @@ impl EditorView {
         &mut self,
         case_sensitive: bool,
         whole_word: bool,
+        use_regex: bool,
         query: &str,
         cx: &mut Context<Self>,
     ) {
         self.find_case_sensitive = case_sensitive;
         self.find_whole_word = whole_word;
+        self.find_regex = use_regex;
         self.update_find(query, cx);
     }
 
@@ -278,26 +298,50 @@ impl EditorView {
         self.find_index = 0;
         if !query.is_empty() {
             let text = self.buffer.text();
-            let (haystack, needle) = if self.find_case_sensitive {
-                (text.clone(), query.to_string())
-            } else {
-                (text.to_lowercase(), query.to_lowercase())
-            };
             let bytes = text.as_bytes();
             let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
-            let mut pos = 0;
-            while let Some(rel) = haystack[pos..].find(&needle) {
-                let start = pos + rel;
-                let end = (start + query.len()).min(text.len());
-                let word_ok = !self.find_whole_word
-                    || ((start == 0 || !is_word(bytes[start - 1]))
-                        && (end >= bytes.len() || !is_word(bytes[end])));
-                if word_ok && self.buffer.slice(start..end).is_ok() {
-                    self.find_matches.push(start..end);
+            if self.find_regex {
+                if let Ok(re) = regex::RegexBuilder::new(query)
+                    .case_insensitive(!self.find_case_sensitive)
+                    .build()
+                {
+                    for m in re.find_iter(&text) {
+                        let start = m.start();
+                        let end = m.end();
+                        if end <= start {
+                            continue;
+                        }
+                        let word_ok = !self.find_whole_word
+                            || ((start == 0 || !is_word(bytes[start - 1]))
+                                && (end >= bytes.len() || !is_word(bytes[end])));
+                        if word_ok && self.buffer.slice(start..end).is_ok() {
+                            self.find_matches.push(start..end);
+                        }
+                        if self.find_matches.len() >= 2_000 {
+                            break;
+                        }
+                    }
                 }
-                pos = start + needle.len().max(1);
-                if self.find_matches.len() >= 2_000 {
-                    break;
+            } else {
+                let (haystack, needle) = if self.find_case_sensitive {
+                    (text.clone(), query.to_string())
+                } else {
+                    (text.to_lowercase(), query.to_lowercase())
+                };
+                let mut pos = 0;
+                while let Some(rel) = haystack[pos..].find(&needle) {
+                    let start = pos + rel;
+                    let end = (start + query.len()).min(text.len());
+                    let word_ok = !self.find_whole_word
+                        || ((start == 0 || !is_word(bytes[start - 1]))
+                            && (end >= bytes.len() || !is_word(bytes[end])));
+                    if word_ok && self.buffer.slice(start..end).is_ok() {
+                        self.find_matches.push(start..end);
+                    }
+                    pos = start + needle.len().max(1);
+                    if self.find_matches.len() >= 2_000 {
+                        break;
+                    }
                 }
             }
         }
@@ -484,6 +528,83 @@ impl EditorView {
 
     pub fn save_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.on_save(&Save, window, cx);
+    }
+
+    pub fn save_file_as(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                if let Err(err) = std::fs::create_dir_all(parent) {
+                    self.status_message = Some(format!("Save failed: {err}"));
+                    cx.notify();
+                    return false;
+                }
+            }
+        }
+        if self.trim_trailing_whitespace_on_save {
+            self.trim_trailing_whitespace(window, cx);
+        }
+        match self.buffer.save(&path) {
+            Ok(()) => {
+                self.file_path = Some(path);
+                self.language = Language::from_path(self.file_path.as_deref());
+                self.status_message = Some("Saved".to_string());
+                self.sync_window_title(window);
+                cx.emit(EditorEvent::Saved);
+                cx.notify();
+                true
+            }
+            Err(err) => {
+                self.status_message = Some(format!("Save failed: {err}"));
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    pub fn line_ending_label(&self) -> &'static str {
+        if let Some(range) = self.buffer.line_range(0) {
+            if let Ok(line) = self.buffer.slice(range) {
+                if line.ends_with('\r') {
+                    return "CRLF";
+                }
+            }
+        }
+        "LF"
+    }
+
+    /// Toggles the buffer between LF (`\n`) and CRLF (`\r\n`) as a single
+    /// undoable edit, returning the new line-ending label.
+    pub fn toggle_line_ending(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> &'static str {
+        let current = self.line_ending_label();
+        let text = self.buffer.text();
+        let (converted, next_label) = if current == "CRLF" {
+            (text.replace("\r\n", "\n"), "LF")
+        } else {
+            (text.replace("\r\n", "\n").replace('\n', "\r\n"), "CRLF")
+        };
+        if converted != text {
+            self.marked_range = None;
+            self.buffer.break_undo_group();
+            let len = self.buffer.len();
+            if self.buffer.replace(0..len, &converted).is_ok() {
+                self.selections.clamp(&self.buffer);
+                self.edit_version = self.edit_version.wrapping_add(1);
+                self.sync_window_title(window);
+                window.notify_text_input_changed(&self.focus_handle);
+            }
+        }
+        self.status_message = Some(format!("Line endings: {next_label}"));
+        cx.notify();
+        next_label
     }
 
     pub fn delete_current_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -999,13 +1120,64 @@ impl EditorView {
     }
 
     pub fn dismiss_inline_completions(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.inline_completions.is_empty() {
-            return false;
+        let mut changed = false;
+        if !self.inline_completions.is_empty() {
+            self.inline_completions.clear();
+            self.inline_selected = 0;
+            changed = true;
         }
-        self.inline_completions.clear();
+        if self.hover_text.take().is_some() {
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+        changed
+    }
+
+    pub fn show_hover(&mut self, text: String, cx: &mut Context<Self>) {
+        self.hover_text = Some(text);
+        cx.notify();
+    }
+
+    pub fn show_inline_completions(
+        &mut self,
+        mut items: Vec<lsp_client::CompletionItem>,
+        cx: &mut Context<Self>,
+    ) {
+        items.truncate(12);
+        self.inline_completions = items;
         self.inline_selected = 0;
         cx.notify();
-        true
+    }
+
+    pub fn apply_lsp_edits(
+        &mut self,
+        edits: &[lsp_client::TextEdit],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if edits.is_empty() {
+            return false;
+        }
+        let original = self.buffer.text();
+        let updated = lsp_client::apply_text_edits(&original, edits);
+        if updated == original {
+            return false;
+        }
+        self.marked_range = None;
+        self.buffer.break_undo_group();
+        let len = self.buffer.len();
+        if self.buffer.replace(0..len, &updated).is_ok() {
+            self.selections.clamp(&self.buffer);
+            self.edit_version = self.edit_version.wrapping_add(1);
+            self.ensure_cursor_visible();
+            self.sync_window_title(window);
+            window.notify_text_input_changed(&self.focus_handle);
+            cx.notify();
+            return true;
+        }
+        false
     }
 
     fn refresh_inline_completions(&mut self) {
@@ -1487,10 +1659,13 @@ impl EditorView {
     fn on_save(&mut self, _: &Save, window: &mut Window, cx: &mut Context<Self>) {
         let Some(path) = self.file_path.clone() else {
             self.status_message =
-                Some("No file path (pass a path on the command line)".to_string());
+                Some("No file path — use Save As (Ctrl+Shift+S)".to_string());
             cx.notify();
             return;
         };
+        if self.trim_trailing_whitespace_on_save {
+            self.trim_trailing_whitespace(window, cx);
+        }
         match self.buffer.save(&path) {
             Ok(()) => {
                 self.status_message = Some("Saved".to_string());
@@ -1506,6 +1681,7 @@ impl EditorView {
 
     fn insert_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.marked_range = None;
+        self.hover_text = None;
 
         // VSCode-style auto-close pairs, selection wrapping, skip-over, and HTML/JSX closing tags.
         if text.len() == 1 && self.selections.len() == 1 {
@@ -1847,7 +2023,7 @@ impl EntityInputHandler for EditorView {
 
 impl Render for EditorView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = Theme::dark_plus();
+        let theme = self.theme.clone();
 
         let mut viewport = div()
             .relative()
@@ -1930,6 +2106,57 @@ impl Render for EditorView {
                         );
                     }
                     viewport = viewport.child(popup);
+                }
+            }
+        } else if let Some(hover) = &self.hover_text {
+            if let Some(layout) = &self.last_layout {
+                let head = self.selections.primary().head;
+                if let Some(caret) = layout.caret_bounds_for_offset(head) {
+                    let lines: Vec<String> = hover.lines().take(12).map(ToString::to_string).collect();
+                    let popup_w = 460.0_f32;
+                    let popup_h = (lines.len() as f32 * 18.0 + 18.0).min(240.0);
+                    let max_x = (f32::from(layout.bounds.size.width) - popup_w - 8.0).max(4.0);
+                    let local_x = (f32::from(caret.origin.x - layout.bounds.origin.x))
+                        .clamp(4.0, max_x);
+                    let above_y =
+                        f32::from(caret.origin.y - layout.bounds.origin.y) - popup_h - 4.0;
+                    let local_y = if above_y >= 4.0 {
+                        above_y
+                    } else {
+                        f32::from(caret.origin.y - layout.bounds.origin.y + caret.size.height)
+                            + 4.0
+                    };
+
+                    let mut card = div()
+                        .id("editor-hover-popup")
+                        .absolute()
+                        .left(px(local_x))
+                        .top(px(local_y))
+                        .w(px(popup_w))
+                        .max_h(px(240.0))
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .bg(hsla(theme.palette_bg))
+                        .border_1()
+                        .border_color(hsla(theme.palette_border))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .overflow_hidden()
+                        .text_size(px(12.0))
+                        .text_color(hsla(theme.editor_fg))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _e, _w, cx| {
+                                cx.stop_propagation();
+                                this.hover_text = None;
+                                cx.notify();
+                            }),
+                        );
+                    for line in lines {
+                        card = card.child(line);
+                    }
+                    viewport = viewport.child(card);
                 }
             }
         }

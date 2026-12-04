@@ -44,6 +44,77 @@ pub struct CompletionItem {
     pub detail: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextEdit {
+    pub start_line: usize,
+    pub start_col: usize,
+    pub end_line: usize,
+    pub end_col: usize,
+    pub new_text: String,
+}
+
+fn parse_text_edit(val: &Value) -> Option<TextEdit> {
+    let range = val.get("range")?;
+    let start = range.get("start")?;
+    let end = range.get("end")?;
+    Some(TextEdit {
+        start_line: start.get("line")?.as_u64()? as usize,
+        start_col: start.get("character")?.as_u64()? as usize,
+        end_line: end.get("line")?.as_u64()? as usize,
+        end_col: end.get("character")?.as_u64()? as usize,
+        new_text: val.get("newText")?.as_str()?.to_string(),
+    })
+}
+
+/// Applies LSP `TextEdit`s (0-based line/character coordinates) to `content`.
+pub fn apply_text_edits(content: &str, edits: &[TextEdit]) -> String {
+    if edits.is_empty() {
+        return content.to_string();
+    }
+    let mut line_starts = vec![0usize];
+    for (idx, b) in content.bytes().enumerate() {
+        if b == b'\n' {
+            line_starts.push(idx + 1);
+        }
+    }
+    let pos_to_byte = |line: usize, col: usize| -> usize {
+        let Some(&line_start) = line_starts.get(line) else {
+            return content.len();
+        };
+        let line_end = line_starts
+            .get(line + 1)
+            .copied()
+            .unwrap_or(content.len());
+        let line_str = &content[line_start..line_end];
+        let mut chars = 0usize;
+        for (rel, ch) in line_str.char_indices() {
+            if chars == col {
+                return line_start + rel;
+            }
+            chars += ch.len_utf16();
+        }
+        line_end
+    };
+
+    let mut byte_edits: Vec<(usize, usize, &str)> = edits
+        .iter()
+        .map(|e| {
+            let s = pos_to_byte(e.start_line, e.start_col);
+            let en = pos_to_byte(e.end_line, e.end_col).max(s);
+            (s, en, e.new_text.as_str())
+        })
+        .collect();
+    byte_edits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+    let mut out = content.to_string();
+    for (s, e, new_text) in byte_edits {
+        if s <= e && e <= out.len() && out.is_char_boundary(s) && out.is_char_boundary(e) {
+            out.replace_range(s..e, new_text);
+        }
+    }
+    out
+}
+
 /// Canonical server pool key so related language IDs (e.g. ts/tsx/js/jsx)
 /// share a single LSP process just like VS Code.
 pub fn server_key_for_language(lang_id: &str) -> &'static str {
@@ -137,6 +208,8 @@ pub fn frame_message(payload: &Value) -> Vec<u8> {
     format!("Content-Length: {}\r\n\r\n{}", body.len(), body).into_bytes()
 }
 
+const MAX_LSP_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
+
 /// Reads one `Content-Length`-framed JSON-RPC message from `reader`.
 pub fn read_framed_message(reader: &mut impl BufRead) -> std::io::Result<Option<Value>> {
     let mut content_length: Option<usize> = None;
@@ -158,6 +231,12 @@ pub fn read_framed_message(reader: &mut impl BufRead) -> std::io::Result<Option<
     let Some(len) = content_length else {
         return Ok(None);
     };
+    if len > MAX_LSP_MESSAGE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("LSP message too large: {len} bytes"),
+        ));
+    }
     let mut buf = vec![0u8; len];
     reader.read_exact(&mut buf)?;
     let val = serde_json::from_slice(&buf)
@@ -166,13 +245,20 @@ pub fn read_framed_message(reader: &mut impl BufRead) -> std::io::Result<Option<
 }
 
 pub struct LspClient {
-    _child: Child,
+    child: Child,
     stdin: Mutex<ChildStdin>,
     next_id: AtomicU64,
     pending: Arc<Mutex<HashMap<u64, mpsc::Sender<Value>>>>,
     diagnostics: Arc<Mutex<HashMap<String, Vec<Diagnostic>>>>,
     diag_dirty: Arc<AtomicBool>,
     doc_versions: Mutex<HashMap<String, i64>>,
+}
+
+impl Drop for LspClient {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 impl LspClient {
@@ -229,7 +315,7 @@ impl LspClient {
         });
 
         let client = Self {
-            _child: child,
+            child,
             stdin: Mutex::new(stdin),
             next_id: AtomicU64::new(1),
             pending,
@@ -411,6 +497,100 @@ impl LspClient {
         None
     }
 
+    pub fn format_document(
+        &self,
+        path: &Path,
+        tab_size: usize,
+        insert_spaces: bool,
+    ) -> Vec<TextEdit> {
+        let Ok(resp) = self.request(
+            "textDocument/formatting",
+            json!({
+                "textDocument": { "uri": path_to_uri(path) },
+                "options": { "tabSize": tab_size, "insertSpaces": insert_spaces }
+            }),
+            std::time::Duration::from_millis(1200),
+        ) else {
+            return Vec::new();
+        };
+        resp.get("result")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(parse_text_edit).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn references(&self, path: &Path, line: usize, col: usize) -> Vec<Location> {
+        let Ok(resp) = self.request(
+            "textDocument/references",
+            json!({
+                "textDocument": { "uri": path_to_uri(path) },
+                "position": { "line": line, "character": col },
+                "context": { "includeDeclaration": true }
+            }),
+            std::time::Duration::from_millis(1200),
+        ) else {
+            return Vec::new();
+        };
+        resp.get("result")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .take(100)
+                    .filter_map(|loc| {
+                        let uri = loc.get("uri")?.as_str()?;
+                        let start = loc.get("range")?.get("start")?;
+                        Some(Location {
+                            path: uri_to_path(uri)?,
+                            line: start.get("line")?.as_u64()? as usize,
+                            col: start.get("character")?.as_u64()? as usize,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn rename_symbol(
+        &self,
+        path: &Path,
+        line: usize,
+        col: usize,
+        new_name: &str,
+    ) -> Vec<(PathBuf, Vec<TextEdit>)> {
+        let Ok(resp) = self.request(
+            "textDocument/rename",
+            json!({
+                "textDocument": { "uri": path_to_uri(path) },
+                "position": { "line": line, "character": col },
+                "newName": new_name
+            }),
+            std::time::Duration::from_millis(1200),
+        ) else {
+            return Vec::new();
+        };
+        let Some(changes) = resp
+            .get("result")
+            .and_then(|r| r.get("changes"))
+            .and_then(Value::as_object)
+        else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (uri, val) in changes {
+            let Some(p) = uri_to_path(uri) else {
+                continue;
+            };
+            let edits: Vec<TextEdit> = val
+                .as_array()
+                .map(|arr| arr.iter().filter_map(parse_text_edit).collect())
+                .unwrap_or_default();
+            if !edits.is_empty() {
+                out.push((p, edits));
+            }
+        }
+        out
+    }
+
     /// Returns all currently published diagnostics across all files known to this server.
     pub fn all_diagnostics(&self) -> Vec<(PathBuf, Diagnostic)> {
         let Ok(map) = self.diagnostics.lock() else {
@@ -483,8 +663,15 @@ impl LspClient {
             "method": method,
             "params": params
         }))?;
-        rx.recv_timeout(timeout)
-            .map_err(|_| format!("LSP request '{method}' timed out"))
+        let res = rx
+            .recv_timeout(timeout)
+            .map_err(|_| format!("LSP request '{method}' timed out"));
+        if res.is_err() {
+            if let Ok(mut map) = self.pending.lock() {
+                map.remove(&id);
+            }
+        }
+        res
     }
 
     fn send_raw(&self, payload: &Value) -> Result<(), String> {
@@ -558,5 +745,29 @@ mod tests {
         assert_eq!(diags.len(), 1);
         assert_eq!(diags[0].line, 3);
         assert_eq!(diags[0].severity, DiagnosticSeverity::Error);
+    }
+
+    #[test]
+    fn apply_text_edits_replaces_multiple_ranges_in_reverse_order() {
+        let src = "fn main() {\n    let foo = 1;\n    println!(\"{foo}\");\n}\n";
+        let edits = vec![
+            TextEdit {
+                start_line: 1,
+                start_col: 8,
+                end_line: 1,
+                end_col: 11,
+                new_text: "bar".to_string(),
+            },
+            TextEdit {
+                start_line: 2,
+                start_col: 15,
+                end_line: 2,
+                end_col: 18,
+                new_text: "bar".to_string(),
+            },
+        ];
+        let out = apply_text_edits(src, &edits);
+        assert!(out.contains("let bar = 1;"));
+        assert!(out.contains("\"{bar}\""));
     }
 }

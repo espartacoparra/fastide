@@ -621,14 +621,8 @@ impl TerminalSession {
                     continue;
                 }
                 let cell_width: u16 = if cell.is_wide() { 2 } else { 1 };
-                let mut text = cell.contents();
-                if text.is_empty() {
-                    text = " ".to_string();
-                }
-                let is_ascii = cell_width == 1
-                    && text.len() == 1
-                    && text.as_bytes()[0].is_ascii()
-                    && !text.as_bytes()[0].is_ascii_control();
+                let is_cursor_cell = draw_cursor && r == cursor.0 && c == cursor.1;
+                let has_contents = cell.has_contents();
                 let mut fg = map_color(cell.fgcolor());
                 let mut bg = map_color(cell.bgcolor());
                 if cell.inverse() {
@@ -637,13 +631,52 @@ impl TerminalSession {
                     fg = Some(b);
                     bg = Some(f);
                 }
-                if draw_cursor && r == cursor.0 && c == cursor.1 {
+                if is_cursor_cell {
                     fg = Some(0x1e1e1e);
                     bg = Some(0xcccccc);
                 }
+                let underline = cell.underline();
+                // Skip completely blank default cells so we don't allocate or shape empty rows.
+                if !has_contents && bg.is_none() && !underline {
+                    continue;
+                }
+
                 let bold = cell.bold();
                 let italic = cell.italic();
-                let underline = cell.underline();
+                if !has_contents {
+                    match spans.last_mut() {
+                        Some(last)
+                            if last.is_ascii
+                                && last.col + last.cols == c
+                                && last.fg == fg
+                                && last.bg == bg
+                                && last.bold == bold
+                                && last.italic == italic
+                                && last.underline == underline =>
+                        {
+                            last.text.push(' ');
+                            last.cols += 1;
+                        }
+                        _ => spans.push(TermSpan {
+                            col: c,
+                            cols: 1,
+                            is_ascii: true,
+                            text: " ".to_string(),
+                            fg,
+                            bg,
+                            bold,
+                            italic,
+                            underline,
+                        }),
+                    }
+                    continue;
+                }
+
+                let text = cell.contents();
+                let is_ascii = cell_width == 1
+                    && text.len() == 1
+                    && text.as_bytes()[0].is_ascii()
+                    && !text.as_bytes()[0].is_ascii_control();
 
                 match spans.last_mut() {
                     Some(last)

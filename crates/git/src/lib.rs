@@ -9,6 +9,9 @@ use std::process::{Command, Output};
 /// Maximum directory depth to scan below the workspace root when discovering
 /// nested Git repositories (subprojects / submodules).
 const MAX_DISCOVER_DEPTH: usize = 5;
+const MAX_UNTRACKED_READ_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_DIFF_BYTES: usize = 512 * 1024;
+const MAX_STATUS_ENTRIES: usize = 2_000;
 
 fn should_skip_scan_dir(name: &str) -> bool {
     name.starts_with('.')
@@ -256,7 +259,7 @@ impl GitRepo {
             ..GitStatus::default()
         };
 
-        let Some(out) = self.run(&["status", "--porcelain=v1", "-z", "-uall"]) else {
+        let Some(out) = self.run(&["status", "--porcelain=v1", "-z", "-unormal"]) else {
             return status;
         };
         if !out.status.success() {
@@ -354,9 +357,101 @@ impl GitRepo {
         }
     }
 
+    pub fn branches(&self) -> Vec<String> {
+        let Some(out) = self.run(&["branch", "--format=%(refname:short)"]) else {
+            return Vec::new();
+        };
+        if !out.status.success() {
+            return Vec::new();
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    pub fn checkout_branch(&self, name: &str) -> Result<String, String> {
+        self.run_message(&["checkout", name.trim()], &format!("Switched to {name}"))
+    }
+
+    pub fn create_branch(&self, name: &str) -> Result<String, String> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err("Enter a branch name".to_string());
+        }
+        self.run_message(
+            &["checkout", "-b", trimmed],
+            &format!("Created & switched to {trimmed}"),
+        )
+    }
+
+    pub fn fetch(&self) -> Result<String, String> {
+        self.run_message(&["fetch", "--all", "--prune"], "Fetched remotes")
+    }
+
+    pub fn pull(&self) -> Result<String, String> {
+        self.run_message(&["pull"], "Pulled latest changes")
+    }
+
+    pub fn push(&self) -> Result<String, String> {
+        self.run_message(&["push"], "Pushed commits")
+    }
+
+    pub fn stash(&self) -> Result<String, String> {
+        self.run_message(&["stash", "push", "-u"], "Stashed changes")
+    }
+
+    pub fn stash_pop(&self) -> Result<String, String> {
+        self.run_message(&["stash", "pop"], "Popped latest stash")
+    }
+
+    fn run_message(&self, args: &[&str], default_ok: &str) -> Result<String, String> {
+        let out = self
+            .run(args)
+            .ok_or_else(|| "failed to run git".to_string())?;
+        if out.status.success() {
+            let line = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            Ok(if line.is_empty() {
+                default_ok.to_string()
+            } else {
+                line
+            })
+        } else {
+            let err = String::from_utf8_lossy(&out.stderr)
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let fallback = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .next()
+                .unwrap_or("git command failed")
+                .trim()
+                .to_string();
+            Err(if err.is_empty() { fallback } else { err })
+        }
+    }
+
     pub fn diff_file(&self, entry: &GitEntry, staged: bool) -> String {
         if entry.code == 'U' && !staged {
             let full = self.root.join(&entry.path);
+            if full.is_dir() {
+                return "(untracked directory)".to_string();
+            }
+            if std::fs::metadata(&full)
+                .map(|m| m.len() > MAX_UNTRACKED_READ_BYTES)
+                .unwrap_or(false)
+            {
+                return "(file too large to preview)".to_string();
+            }
             return match std::fs::read_to_string(full) {
                 Ok(content) => {
                     let lines: Vec<&str> = content.lines().take(300).collect();
@@ -378,7 +473,14 @@ impl GitRepo {
         args.push("--");
         args.push(&entry.path);
         self.run(&args)
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .map(|o| {
+                let slice = if o.stdout.len() > MAX_DIFF_BYTES {
+                    &o.stdout[..MAX_DIFF_BYTES]
+                } else {
+                    &o.stdout[..]
+                };
+                String::from_utf8_lossy(slice).into_owned()
+            })
             .unwrap_or_default()
     }
 
@@ -391,9 +493,14 @@ impl GitRepo {
 
         if !self.is_tracked(&rel) {
             let mut marks = HashMap::new();
-            if let Ok(content) = std::fs::read_to_string(file_path) {
-                for i in 0..content.lines().count().min(20_000) {
-                    marks.insert(i, GutterMark::Added);
+            if std::fs::metadata(file_path)
+                .map(|m| m.len() <= MAX_UNTRACKED_READ_BYTES)
+                .unwrap_or(false)
+            {
+                if let Ok(content) = std::fs::read_to_string(file_path) {
+                    for i in 0..content.lines().count().min(20_000) {
+                        marks.insert(i, GutterMark::Added);
+                    }
                 }
             }
             return marks;
@@ -500,12 +607,17 @@ pub fn parse_porcelain_z(bytes: &[u8]) -> (Vec<GitEntry>, Vec<GitEntry>) {
             None
         };
 
+        if staged.len() >= MAX_STATUS_ENTRIES && unstaged.len() >= MAX_STATUS_ENTRIES {
+            break;
+        }
         if x == '?' && y == '?' {
-            unstaged.push(GitEntry {
-                path,
-                code: 'U',
-                orig_path: None,
-            });
+            if unstaged.len() < MAX_STATUS_ENTRIES {
+                unstaged.push(GitEntry {
+                    path,
+                    code: 'U',
+                    orig_path: None,
+                });
+            }
             continue;
         }
         if x == '!' {
@@ -513,21 +625,23 @@ pub fn parse_porcelain_z(bytes: &[u8]) -> (Vec<GitEntry>, Vec<GitEntry>) {
         }
         let conflict = x == 'U' || y == 'U' || (x == 'A' && y == 'A') || (x == 'D' && y == 'D');
         if conflict {
-            unstaged.push(GitEntry {
-                path,
-                code: 'C',
-                orig_path: None,
-            });
+            if unstaged.len() < MAX_STATUS_ENTRIES {
+                unstaged.push(GitEntry {
+                    path,
+                    code: 'C',
+                    orig_path: None,
+                });
+            }
             continue;
         }
-        if x != ' ' {
+        if x != ' ' && staged.len() < MAX_STATUS_ENTRIES {
             staged.push(GitEntry {
                 path: path.clone(),
                 code: x,
                 orig_path: orig_path.clone(),
             });
         }
-        if y != ' ' {
+        if y != ' ' && unstaged.len() < MAX_STATUS_ENTRIES {
             unstaged.push(GitEntry {
                 path,
                 code: y,

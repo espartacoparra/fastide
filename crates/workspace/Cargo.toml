@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
+regex = "1"
 
 [lints]
 workspace = true

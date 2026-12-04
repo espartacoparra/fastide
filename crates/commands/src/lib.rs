@@ -242,7 +242,55 @@ pub const BUILTIN_COMMANDS: &[CommandMeta] = &[
     ),
     CommandMeta::new("workbench.action.files.openFolder", "File", "Open Folder"),
     CommandMeta::new("workbench.action.files.save", "File", "Save"),
+    CommandMeta::new("workbench.action.files.saveAs", "File", "Save As..."),
     CommandMeta::new("workbench.action.files.saveAll", "File", "Save All"),
+    CommandMeta::new(
+        "workbench.action.openSettingsJson",
+        "Preferences",
+        "Open Settings (JSON)",
+    ),
+    CommandMeta::new(
+        "editor.action.toggleWordWrap",
+        "View",
+        "Toggle Word Wrap",
+    ),
+    CommandMeta::new(
+        "workbench.action.editor.changeEOL",
+        "File",
+        "Change End of Line Sequence (LF/CRLF)",
+    ),
+    CommandMeta::new(
+        "editor.action.formatDocument",
+        "Editor",
+        "Format Document",
+    ),
+    CommandMeta::new(
+        "editor.action.goToReferences",
+        "Go",
+        "Go to References",
+    ),
+    CommandMeta::new(
+        "workbench.action.selectTheme",
+        "Preferences",
+        "Color Theme",
+    ),
+    CommandMeta::new(
+        "workbench.action.selectLayout",
+        "View",
+        "Select Layout Preset...",
+    ),
+    CommandMeta::new(
+        "workbench.action.customizeLayout",
+        "View",
+        "Customize Layout...",
+    ),
+    CommandMeta::new("git.checkout", "Git", "Checkout Branch..."),
+    CommandMeta::new("git.createBranch", "Git", "Create Branch..."),
+    CommandMeta::new("git.fetch", "Git", "Fetch"),
+    CommandMeta::new("git.pull", "Git", "Pull"),
+    CommandMeta::new("git.push", "Git", "Push"),
+    CommandMeta::new("git.stash", "Git", "Stash"),
+    CommandMeta::new("git.stashPop", "Git", "Pop Stash"),
     CommandMeta::new("workbench.action.closeActiveEditor", "View", "Close Editor"),
     CommandMeta::new("workbench.action.closeAllEditors", "View", "Close All Editors"),
     CommandMeta::new(
@@ -277,6 +325,11 @@ pub const BUILTIN_COMMANDS: &[CommandMeta] = &[
         "copyRelativeFilePath",
         "File",
         "Copy Relative Path of Active File",
+    ),
+    CommandMeta::new(
+        "workbench.action.addRootFolder",
+        "File",
+        "Add Folder to Workspace...",
     ),
     // Editor — basic & clipboard
     CommandMeta::new("undo", "Edit", "Undo"),

@@ -1445,6 +1445,8 @@ dependencies = [
  "gpui-pre-platform",
  "keymap",
  "lsp-client",
+ "regex",
+ "serde_json",
  "syntax",
  "terminal",
  "text-core",
@@ -6654,6 +6656,7 @@ name = "workspace"
 version = "0.1.0"
 dependencies = [
  "notify",
+ "regex",
 ]
 
 [[package]]

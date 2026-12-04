@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use git::{side_by_side_diff, DiffKind, GitEntry, GitRepo, GitStatus};
 use gpui::{
     div, px, rgb, Context, CursorStyle, Div, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, ParentElement, StatefulInteractiveElement, Styled, Window,
+    MouseButton, MouseDownEvent, ParentElement, Pixels, Point, StatefulInteractiveElement, Styled,
+    Window,
 };
 
 use super::{InputFocus, Workbench, TABS_BAR_HEIGHT};
@@ -786,16 +787,23 @@ impl Workbench {
                     .child("No textual changes to show."),
             );
         } else {
-            for (idx, row) in side_by_side_diff(&view.text).into_iter().enumerate() {
+            const MAX_RENDERED_DIFF_ROWS: usize = 1_000;
+            let all_rows = side_by_side_diff(&view.text);
+            let total_rows = all_rows.len();
+            for (idx, row) in all_rows.into_iter().take(MAX_RENDERED_DIFF_ROWS).enumerate() {
                 if row.kind == DiffKind::Hunk {
                     body = body.child(
                         div()
                             .id(("diff-hunk", idx))
                             .w_full()
-                            .px(px(8.0))
-                            .py(px(2.0))
+                            .px(px(10.0))
+                            .py(px(3.0))
                             .flex_shrink_0()
-                            .text_color(rgb(0x569cd6))
+                            .bg(rgb(0x1f2d3d))
+                            .border_t_1()
+                            .border_b_1()
+                            .border_color(hsla(t.panel_border))
+                            .text_color(rgb(0x75beff))
                             .child(row.header),
                     );
                     continue;
@@ -819,7 +827,7 @@ impl Workbench {
                     .flex_1()
                     .flex_row()
                     .h(px(18.0))
-                    .flex_shrink_0()
+                    .overflow_hidden()
                     .child(
                         div()
                             .w(px(46.0))
@@ -827,12 +835,15 @@ impl Workbench {
                             .flex()
                             .justify_end()
                             .pr(px(6.0))
+                            .border_r_1()
+                            .border_color(hsla(t.panel_border))
                             .text_color(hsla(t.muted_fg))
                             .child(old_no),
                     )
                     .child(
                         div()
                             .flex_1()
+                            .overflow_hidden()
                             .px(px(6.0))
                             .whitespace_nowrap()
                             .child(old_text),
@@ -846,7 +857,7 @@ impl Workbench {
                     .flex_1()
                     .flex_row()
                     .h(px(18.0))
-                    .flex_shrink_0()
+                    .overflow_hidden()
                     .child(
                         div()
                             .w(px(46.0))
@@ -854,12 +865,15 @@ impl Workbench {
                             .flex()
                             .justify_end()
                             .pr(px(6.0))
+                            .border_r_1()
+                            .border_color(hsla(t.panel_border))
                             .text_color(hsla(t.muted_fg))
                             .child(new_no),
                     )
                     .child(
                         div()
                             .flex_1()
+                            .overflow_hidden()
                             .px(px(6.0))
                             .whitespace_nowrap()
                             .child(new_text),
@@ -877,7 +891,24 @@ impl Workbench {
                         .h(px(18.0))
                         .flex_shrink_0()
                         .child(left)
+                        .child(
+                            div()
+                                .w(px(2.0))
+                                .h_full()
+                                .flex_shrink_0()
+                                .bg(rgb(0x525252)),
+                        )
                         .child(right),
+                );
+            }
+            if total_rows > MAX_RENDERED_DIFF_ROWS {
+                body = body.child(
+                    div()
+                        .p(px(8.0))
+                        .text_color(hsla(t.muted_fg))
+                        .child(format!(
+                            "Diff truncated: showing first {MAX_RENDERED_DIFF_ROWS} of {total_rows} rows."
+                        )),
                 );
             }
         }
@@ -932,6 +963,51 @@ impl Workbench {
                             .child("×"),
                     ),
             )
+            .child(
+                div()
+                    .h(px(24.0))
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .flex_shrink_0()
+                    .bg(hsla(t.sidebar_bg))
+                    .border_t_1()
+                    .border_b_1()
+                    .border_color(hsla(t.panel_border))
+                    .text_size(px(11.0))
+                    .text_color(hsla(t.muted_fg))
+                    .child(
+                        div()
+                            .flex_1()
+                            .h_full()
+                            .px(px(10.0))
+                            .flex()
+                            .items_center()
+                            .overflow_hidden()
+                            .child(format!("Original — {}", view.entry.file_name())),
+                    )
+                    .child(
+                        div()
+                            .w(px(2.0))
+                            .h_full()
+                            .flex_shrink_0()
+                            .bg(rgb(0x525252)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .h_full()
+                            .px(px(10.0))
+                            .flex()
+                            .items_center()
+                            .overflow_hidden()
+                            .child(if view.staged {
+                                format!("Staged (Index) — {}", view.entry.file_name())
+                            } else {
+                                format!("Modified (Working Tree) — {}", view.entry.file_name())
+                            }),
+                    ),
+            )
             .child(body)
     }
 
@@ -958,13 +1034,47 @@ impl Workbench {
                     .text_color(hsla(t.sidebar_header_fg))
                     .child("SOURCE CONTROL")
                     .child(
-                        self.git_icon_button("git-refresh", icons::REFRESH, hsla(t.sidebar_fg))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _e, _w, cx| {
-                                    this.rediscover_and_refresh_git(cx);
-                                    cx.notify();
-                                }),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .children((!self.ignored_git_repos.is_empty()).then(|| {
+                                let hidden_count = self.ignored_git_repos.len();
+                                div()
+                                    .id("git-restore-ignored")
+                                    .px(px(5.0))
+                                    .py(px(2.0))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(0x75beff))
+                                    .hover(|s| s.bg(hsla(t.palette_selected_bg)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _e, _w, cx| {
+                                            this.ignored_git_repos.clear();
+                                            this.save_session(cx);
+                                            this.rediscover_and_refresh_git(cx);
+                                            this.notice = Some(
+                                                "Restored hidden Git repositories".to_string(),
+                                            );
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(format!("+{hidden_count}"))
+                            }))
+                            .child(
+                                self.git_icon_button(
+                                    "git-refresh",
+                                    icons::REFRESH,
+                                    hsla(t.sidebar_fg),
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _e, _w, cx| {
+                                        this.rediscover_and_refresh_git(cx);
+                                        cx.notify();
+                                    }),
+                                ),
                             ),
                     ),
             );
@@ -1058,6 +1168,16 @@ impl Workbench {
                 .border_t_1()
                 .border_color(hsla(t.panel_border))
                 .hover(|s| s.bg(hsla(t.current_line_bg)))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, e: &MouseDownEvent, _w, cx| {
+                        cx.stop_propagation();
+                        this.active_git_repo = repo_idx;
+                        this.active_menu = None;
+                        this.git_repo_context_menu = Some((repo_idx, e.position));
+                        cx.notify();
+                    }),
+                )
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _e, _w, cx| {
@@ -1254,6 +1374,8 @@ impl Workbench {
                 );
             }
 
+            const MAX_RENDERED_GIT_ENTRIES: usize = 200;
+
             if !status.staged.is_empty() {
                 let unstage_all = self
                     .git_icon_button(
@@ -1271,8 +1393,26 @@ impl Workbench {
                     format!("STAGED CHANGES ({})", status.staged.len()),
                     vec![unstage_all],
                 ));
-                for (idx, entry) in status.staged.iter().enumerate() {
+                for (idx, entry) in status
+                    .staged
+                    .iter()
+                    .take(MAX_RENDERED_GIT_ENTRIES)
+                    .enumerate()
+                {
                     list = list.child(self.git_row(cx, repo_idx, idx, entry, true));
+                }
+                if status.staged.len() > MAX_RENDERED_GIT_ENTRIES {
+                    list = list.child(
+                        div()
+                            .px(px(12.0))
+                            .py(px(4.0))
+                            .text_size(px(11.0))
+                            .text_color(hsla(t.muted_fg))
+                            .child(format!(
+                                "… and {} more staged files",
+                                status.staged.len() - MAX_RENDERED_GIT_ENTRIES
+                            )),
+                    );
                 }
             }
 
@@ -1293,14 +1433,255 @@ impl Workbench {
                     format!("CHANGES ({})", status.unstaged.len()),
                     vec![stage_all],
                 ));
-                for (idx, entry) in status.unstaged.iter().enumerate() {
+                for (idx, entry) in status
+                    .unstaged
+                    .iter()
+                    .take(MAX_RENDERED_GIT_ENTRIES)
+                    .enumerate()
+                {
                     list = list.child(self.git_row(cx, repo_idx, idx, entry, false));
+                }
+                if status.unstaged.len() > MAX_RENDERED_GIT_ENTRIES {
+                    list = list.child(
+                        div()
+                            .px(px(12.0))
+                            .py(px(4.0))
+                            .text_size(px(11.0))
+                            .text_color(hsla(t.muted_fg))
+                            .child(format!(
+                                "… and {} more changed files",
+                                status.unstaged.len() - MAX_RENDERED_GIT_ENTRIES
+                            )),
+                    );
                 }
             }
         }
 
         panel = panel.child(list);
         panel
+    }
+
+    pub(super) fn stop_tracking_git_repo(&mut self, repo_idx: usize, cx: &mut Context<Self>) {
+        if repo_idx >= self.git_repos.len() {
+            return;
+        }
+        let removed = self.git_repos.remove(repo_idx);
+        let root = removed.repo.root().to_path_buf();
+        self.ignored_git_repos.insert(root.clone());
+        if self
+            .git_diff
+            .as_ref()
+            .is_some_and(|d| d.repo_root == root)
+        {
+            self.git_diff = None;
+            self.diff_open = false;
+        }
+        if self.active_git_repo >= self.git_repos.len() {
+            self.active_git_repo = 0;
+        }
+        self.save_session(cx);
+        self.notice = Some(format!(
+            "Stopped tracking repository: {}",
+            removed.display_name
+        ));
+        cx.notify();
+    }
+
+    pub(super) fn render_git_repo_context_menu(
+        &self,
+        repo_idx: usize,
+        pos: Point<Pixels>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let t = &self.theme;
+        let menu_w = 220.0_f32;
+        let left = (f32::from(pos.x) - menu_w + 16.0).max(8.0);
+        let top = f32::from(pos.y).max(36.0);
+
+        let item = |id: &'static str, label: &'static str, danger: bool| {
+            div()
+                .id(id)
+                .h(px(26.0))
+                .px(px(12.0))
+                .flex()
+                .items_center()
+                .cursor(CursorStyle::PointingHand)
+                .text_size(px(12.0))
+                .text_color(if danger {
+                    gpui::Hsla::from(rgb(0xf48771))
+                } else {
+                    hsla(t.sidebar_fg)
+                })
+                .hover(|s| s.bg(hsla(t.palette_selected_bg)))
+                .child(label)
+        };
+
+        let sep = || div().h(px(1.0)).w_full().my(px(4.0)).bg(hsla(t.panel_border));
+
+        let repo_name = self
+            .git_repos
+            .get(repo_idx)
+            .map(|r| r.display_name.clone())
+            .unwrap_or_else(|| "Repository".to_string());
+
+        div()
+            .id("git-ctx-backdrop")
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .size_full()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _e, _w, cx| {
+                    this.git_repo_context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _e, _w, cx| {
+                    this.git_repo_context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("git-ctx-menu")
+                    .absolute()
+                    .left(px(left))
+                    .top(px(top))
+                    .w(px(menu_w))
+                    .py(px(4.0))
+                    .flex()
+                    .flex_col()
+                    .bg(hsla(t.palette_bg))
+                    .border_1()
+                    .border_color(hsla(t.palette_border))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_this, _e, _w, cx| {
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .px(px(12.0))
+                            .py(px(4.0))
+                            .text_size(px(11.0))
+                            .text_color(hsla(t.muted_fg))
+                            .child(repo_name),
+                    )
+                    .child(sep())
+                    .child(item("git-ctx-refresh", "Refresh Status", false).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _e, _w, cx| {
+                            cx.stop_propagation();
+                            this.git_repo_context_menu = None;
+                            this.refresh_git_repo(repo_idx, cx);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(
+                        item("git-ctx-checkout", "Checkout Branch...", false).on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _e, w, cx| {
+                                cx.stop_propagation();
+                                this.git_repo_context_menu = None;
+                                this.active_git_repo = repo_idx;
+                                this.execute_command("git.checkout", w, cx);
+                            }),
+                        ),
+                    )
+                    .child(
+                        item("git-ctx-create-branch", "Create Branch...", false).on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _e, w, cx| {
+                                cx.stop_propagation();
+                                this.git_repo_context_menu = None;
+                                this.active_git_repo = repo_idx;
+                                this.execute_command("git.createBranch", w, cx);
+                            }),
+                        ),
+                    )
+                    .child(sep())
+                    .child(item("git-ctx-fetch", "Fetch", false).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _e, w, cx| {
+                            cx.stop_propagation();
+                            this.git_repo_context_menu = None;
+                            this.active_git_repo = repo_idx;
+                            this.execute_command("git.fetch", w, cx);
+                        }),
+                    ))
+                    .child(item("git-ctx-pull", "Pull", false).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _e, w, cx| {
+                            cx.stop_propagation();
+                            this.git_repo_context_menu = None;
+                            this.active_git_repo = repo_idx;
+                            this.execute_command("git.pull", w, cx);
+                        }),
+                    ))
+                    .child(item("git-ctx-push", "Push", false).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _e, w, cx| {
+                            cx.stop_propagation();
+                            this.git_repo_context_menu = None;
+                            this.active_git_repo = repo_idx;
+                            this.execute_command("git.push", w, cx);
+                        }),
+                    ))
+                    .child(sep())
+                    .child(item("git-ctx-stash", "Stash Changes", false).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _e, w, cx| {
+                            cx.stop_propagation();
+                            this.git_repo_context_menu = None;
+                            this.active_git_repo = repo_idx;
+                            this.execute_command("git.stash", w, cx);
+                        }),
+                    ))
+                    .child(item("git-ctx-stash-pop", "Pop Stash", false).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _e, w, cx| {
+                            cx.stop_propagation();
+                            this.git_repo_context_menu = None;
+                            this.active_git_repo = repo_idx;
+                            this.execute_command("git.stashPop", w, cx);
+                        }),
+                    ))
+                    .child(sep())
+                    .child(item("git-ctx-stage-all", "Stage All Changes", false).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _e, _w, cx| {
+                            cx.stop_propagation();
+                            this.git_repo_context_menu = None;
+                            this.git_stage_all_repo(repo_idx, cx);
+                        }),
+                    ))
+                    .child(
+                        item("git-ctx-unstage-all", "Unstage All Changes", false).on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _e, _w, cx| {
+                                cx.stop_propagation();
+                                this.git_repo_context_menu = None;
+                                this.git_unstage_all_repo(repo_idx, cx);
+                            }),
+                        ),
+                    )
+                    .child(sep())
+                    .child(
+                        item("git-ctx-stop-track", "Stop Tracking Repository", true)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _e, _w, cx| {
+                                    cx.stop_propagation();
+                                    this.git_repo_context_menu = None;
+                                    this.stop_tracking_git_repo(repo_idx, cx);
+                                }),
+                            ),
+                    ),
+            )
     }
 }
 

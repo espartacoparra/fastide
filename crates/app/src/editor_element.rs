@@ -11,7 +11,6 @@ use gpui::{
 };
 use lsp_client::DiagnosticSeverity;
 use syntax::{highlight_line, matching_bracket, Language};
-use theme::Theme;
 
 use crate::editor::EditorView;
 use crate::theme::hsla;
@@ -145,6 +144,7 @@ impl Element for EditorElement {
 
         let (
             font_scale,
+            word_wrap,
             total_lines,
             scroll_y,
             scroll_x,
@@ -163,6 +163,7 @@ impl Element for EditorElement {
         ) = {
             let view = self.editor.read(cx);
             let font_scale = view.font_scale;
+            let word_wrap = view.word_wrap;
             let line_h_px = LINE_HEIGHT_PX * font_scale;
             let total_lines = view.buffer.line_count();
             let scroll_y = view.clamped_scroll_y(bounds.size.height);
@@ -265,6 +266,7 @@ impl Element for EditorElement {
             let is_focused = view.focus_handle.is_focused(window);
             (
                 font_scale,
+                word_wrap,
                 total_lines,
                 scroll_y,
                 scroll_x,
@@ -286,7 +288,7 @@ impl Element for EditorElement {
         let line_height = px(LINE_HEIGHT_PX * font_scale);
         let font_size = px(FONT_SIZE_PX * font_scale);
 
-        let theme = Theme::dark_plus();
+        let theme = self.editor.read(cx).theme.clone();
 
         // Measure max line number width for dynamic gutter sizing.
         let digits = total_lines.max(1).ilog10() as usize + 1;
@@ -304,14 +306,27 @@ impl Element for EditorElement {
             .shape_line(sample_digits, font_size, &[sample_run], None)
             .width();
         let gutter_width = px(GUTTER_PAD_LEFT_PX) + digits_width + px(GUTTER_PAD_RIGHT_PX);
-        let text_origin_x = bounds.origin.x + gutter_width + px(TEXT_PAD_LEFT_PX) - scroll_x;
+        let effective_scroll_x = if word_wrap { px(0.0) } else { scroll_x };
+        let digits_count = digits.max(3) as f32;
+        let char_width = (f32::from(digits_width) / digits_count).max(4.0);
+        let available_text_width =
+            (f32::from(bounds.size.width) - f32::from(gutter_width) - TEXT_PAD_LEFT_PX - 12.0)
+                .max(char_width * 4.0);
+        let max_cols = (available_text_width / char_width).floor().max(4.0) as usize;
+        let text_origin_x =
+            bounds.origin.x + gutter_width + px(TEXT_PAD_LEFT_PX) - effective_scroll_x;
 
         let mut visible_lines = Vec::with_capacity(raw_lines.len());
         let mut gutter_lines = Vec::with_capacity(raw_lines.len());
+        let max_y = bounds.origin.y + bounds.size.height + line_height;
+        let first_line_idx = raw_lines.first().map(|(idx, _, _)| *idx).unwrap_or(0);
+        let mut cur_y =
+            bounds.origin.y + px(TOP_PADDING_PX) + line_height * (first_line_idx as f32) - scroll_y;
 
         for (line_idx, byte_range, text) in raw_lines {
-            let origin_y =
-                bounds.origin.y + px(TOP_PADDING_PX) + line_height * (line_idx as f32) - scroll_y;
+            if cur_y > max_y {
+                break;
+            }
 
             let diag_sev = diag_lines.get(&line_idx).copied();
             let runs = build_line_runs(
@@ -323,10 +338,6 @@ impl Element for EditorElement {
                 &font,
                 hsla(theme.ime_underline),
             );
-            let shaped =
-                window
-                    .text_system()
-                    .shape_line(SharedString::from(text), font_size, &runs, None);
 
             let num_str: SharedString = (line_idx + 1).to_string().into();
             let num_color = if line_idx == primary_line {
@@ -346,13 +357,33 @@ impl Element for EditorElement {
                 .text_system()
                 .shape_line(num_str, font_size, &[num_run], None);
 
-            visible_lines.push(VisibleLine {
-                line_index: line_idx,
-                byte_range,
-                shaped,
-                origin_y,
-            });
-            gutter_lines.push((line_idx, shaped_num, origin_y));
+            let chunks = if word_wrap {
+                wrap_line_ranges(&text, max_cols)
+            } else {
+                vec![0..text.len()]
+            };
+            for (chunk_idx, chunk) in chunks.into_iter().enumerate() {
+                if cur_y > max_y {
+                    break;
+                }
+                let chunk_runs = slice_runs(&runs, chunk.clone());
+                let chunk_text = SharedString::from(text[chunk.clone()].to_string());
+                let shaped =
+                    window
+                        .text_system()
+                        .shape_line(chunk_text, font_size, &chunk_runs, None);
+
+                visible_lines.push(VisibleLine {
+                    line_index: line_idx,
+                    byte_range: (byte_range.start + chunk.start)..(byte_range.start + chunk.end),
+                    shaped,
+                    origin_y: cur_y,
+                });
+                if chunk_idx == 0 {
+                    gutter_lines.push((line_idx, shaped_num.clone(), cur_y));
+                }
+                cur_y += line_height;
+            }
         }
 
         let layout = EditorLayout {
@@ -404,7 +435,7 @@ impl Element for EditorElement {
             view.last_layout = Some(layout_snapshot);
         });
 
-        let theme = Theme::dark_plus();
+        let theme = self.editor.read(cx).theme.clone();
         let layout = &prepaint.layout;
         let line_height = layout.line_height;
         let gutter_width = layout.gutter_width;
@@ -424,7 +455,7 @@ impl Element for EditorElement {
                 bounds: text_area_bounds,
             }),
             |window| {
-                // Current line highlight
+                // Current line highlight (covers all wrapped visual rows of the active logical line)
                 for vline in &layout.visible_lines {
                     if vline.line_index == prepaint.primary_line {
                         let row_bounds = Bounds::new(
@@ -432,7 +463,6 @@ impl Element for EditorElement {
                             size(text_area_bounds.size.width, line_height),
                         );
                         window.paint_quad(fill(row_bounds, hsla(theme.current_line_bg)));
-                        break;
                     }
                 }
 
@@ -658,4 +688,106 @@ fn build_line_runs(
         });
     }
     runs
+}
+
+/// Splits a single logical line into byte ranges (UTF-8 safe) that each fit
+/// within `max_cols` characters. Prefers breaking after whitespace when one
+/// occurs in the second half of the row; otherwise hard-wraps mid-word so narrow
+/// viewports still keep every character visible.
+fn wrap_line_ranges(text: &str, max_cols: usize) -> Vec<Range<usize>> {
+    let max_cols = max_cols.max(1);
+    if text.is_empty() {
+        return vec![0..0];
+    }
+
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    while start < text.len() {
+        let rest = &text[start..];
+        let mut cols = 0usize;
+        let mut split_at: Option<usize> = None;
+        let mut last_ws_after: Option<usize> = None;
+
+        for (rel_idx, ch) in rest.char_indices() {
+            if cols == max_cols {
+                split_at = Some(match last_ws_after {
+                    Some(ws) if ws > 0 => start + ws,
+                    _ => start + rel_idx,
+                });
+                break;
+            }
+            cols += 1;
+            if ch.is_whitespace() && cols >= max_cols / 2 {
+                last_ws_after = Some(rel_idx + ch.len_utf8());
+            }
+        }
+
+        match split_at {
+            Some(end) if end > start => {
+                out.push(start..end);
+                start = end;
+            }
+            _ => {
+                out.push(start..text.len());
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Extracts the sub-slice of syntax-highlighted `TextRun`s overlapping `range`.
+fn slice_runs(runs: &[TextRun], range: Range<usize>) -> Vec<TextRun> {
+    if range.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    for run in runs {
+        let run_end = pos + run.len;
+        let overlap_start = pos.max(range.start);
+        let overlap_end = run_end.min(range.end);
+        if overlap_end > overlap_start {
+            let mut sliced = run.clone();
+            sliced.len = overlap_end - overlap_start;
+            out.push(sliced);
+        }
+        pos = run_end;
+        if pos >= range.end {
+            break;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrap_line_keeps_short_and_empty_lines_single_row() {
+        assert_eq!(wrap_line_ranges("", 20), vec![0..0]);
+        assert_eq!(wrap_line_ranges("hello world", 20), vec![0..11]);
+    }
+
+    #[test]
+    fn wrap_line_breaks_on_whitespace_and_hard_wraps_long_tokens() {
+        let text = "alpha beta gamma delta";
+        let ranges = wrap_line_ranges(text, 12);
+        let pieces: Vec<&str> = ranges.iter().map(|r| &text[r.clone()]).collect();
+        assert_eq!(pieces, vec!["alpha beta ", "gamma delta"]);
+
+        let long_word = "abcdefghijklmnopqrstuvwxyz";
+        let hard = wrap_line_ranges(long_word, 8);
+        let hard_pieces: Vec<&str> = hard.iter().map(|r| &long_word[r.clone()]).collect();
+        assert_eq!(hard_pieces, vec!["abcdefgh", "ijklmnop", "qrstuvwx", "yz"]);
+    }
+
+    #[test]
+    fn wrap_line_handles_utf8_multibyte_chars() {
+        let text = "áéíóúñüç";
+        let ranges = wrap_line_ranges(text, 3);
+        let pieces: Vec<&str> = ranges.iter().map(|r| &text[r.clone()]).collect();
+        assert_eq!(pieces, vec!["áéí", "óúñ", "üç"]);
+    }
 }

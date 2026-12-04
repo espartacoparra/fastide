@@ -4,9 +4,14 @@
 
 use std::path::{Path, PathBuf};
 
+use super::layout::{LayoutConfig, LayoutPreset, PanelSlot, TerminalSlot};
+
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct SessionState {
     pub workspace: Option<PathBuf>,
+    pub extra_workspaces: Vec<PathBuf>,
+    pub ignored_git_repos: Vec<PathBuf>,
+    pub layout: LayoutConfig,
     pub tabs: Vec<PathBuf>,
     pub active_tab: usize,
     pub left_open: bool,
@@ -21,6 +26,9 @@ impl Default for SessionState {
     fn default() -> Self {
         Self {
             workspace: None,
+            extra_workspaces: Vec::new(),
+            ignored_git_repos: Vec::new(),
+            layout: LayoutConfig::default(),
             tabs: Vec::new(),
             active_tab: 0,
             left_open: true,
@@ -39,6 +47,17 @@ impl SessionState {
         if let Some(ws) = &self.workspace {
             out.push_str(&format!("workspace={}\n", ws.display()));
         }
+        for extra in &self.extra_workspaces {
+            out.push_str(&format!("extra_workspace={}\n", extra.display()));
+        }
+        for ignored in &self.ignored_git_repos {
+            out.push_str(&format!("ignored_git_repo={}\n", ignored.display()));
+        }
+        out.push_str(&format!("layout_explorer={}\n", self.layout.explorer.as_str()));
+        out.push_str(&format!("layout_git={}\n", self.layout.git.as_str()));
+        out.push_str(&format!("layout_terminal={}\n", self.layout.terminal.as_str()));
+        out.push_str(&format!("layout_activity_bar={}\n", self.layout.activity_bar));
+        out.push_str(&format!("layout_status_bar={}\n", self.layout.status_bar));
         out.push_str(&format!("active_tab={}\n", self.active_tab));
         out.push_str(&format!("left_open={}\n", self.left_open));
         out.push_str(&format!("right_open={}\n", self.right_open));
@@ -60,6 +79,40 @@ impl SessionState {
             };
             match k.trim() {
                 "workspace" if !v.is_empty() => state.workspace = Some(PathBuf::from(v)),
+                "extra_workspace" if !v.is_empty() => {
+                    state.extra_workspaces.push(PathBuf::from(v));
+                }
+                "ignored_git_repo" if !v.is_empty() => {
+                    state.ignored_git_repos.push(PathBuf::from(v));
+                }
+                "layout_explorer" => {
+                    if let Some(slot) = PanelSlot::parse(v) {
+                        state.layout.explorer = slot;
+                        state.layout.preset = LayoutPreset::Custom;
+                    }
+                }
+                "layout_git" => {
+                    if let Some(slot) = PanelSlot::parse(v) {
+                        state.layout.git = slot;
+                        state.layout.preset = LayoutPreset::Custom;
+                    }
+                }
+                "layout_terminal" => {
+                    if let Some(slot) = TerminalSlot::parse(v) {
+                        state.layout.terminal = slot;
+                        state.layout.preset = LayoutPreset::Custom;
+                    }
+                }
+                "layout_activity_bar" => {
+                    if let Ok(b) = v.parse() {
+                        state.layout.activity_bar = b;
+                    }
+                }
+                "layout_status_bar" => {
+                    if let Ok(b) = v.parse() {
+                        state.layout.status_bar = b;
+                    }
+                }
                 "active_tab" => {
                     if let Ok(n) = v.parse() {
                         state.active_tab = n;
@@ -123,6 +176,16 @@ mod tests {
     fn session_roundtrip_preserves_tabs_and_layout() {
         let orig = SessionState {
             workspace: Some(PathBuf::from("/home/dev/project")),
+            extra_workspaces: vec![PathBuf::from("/home/dev/other-project")],
+            ignored_git_repos: vec![PathBuf::from("/home/dev/project/vendor")],
+            layout: LayoutConfig {
+                preset: LayoutPreset::Custom,
+                explorer: PanelSlot::Right,
+                git: PanelSlot::Left,
+                terminal: TerminalSlot::Bottom,
+                activity_bar: true,
+                status_bar: true,
+            },
             tabs: vec![
                 PathBuf::from("/home/dev/project/src/main.rs"),
                 PathBuf::from("/home/dev/project/Cargo.toml"),
