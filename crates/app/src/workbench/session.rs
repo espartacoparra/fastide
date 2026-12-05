@@ -20,6 +20,7 @@ pub(super) struct SessionState {
     pub right_width: f32,
     pub terminal_height: f32,
     pub editor_font_scale: f32,
+    pub color_theme: Option<String>,
 }
 
 impl Default for SessionState {
@@ -37,6 +38,7 @@ impl Default for SessionState {
             right_width: 270.0,
             terminal_height: 190.0,
             editor_font_scale: 1.0,
+            color_theme: None,
         }
     }
 }
@@ -65,6 +67,11 @@ impl SessionState {
         out.push_str(&format!("right_width={:.1}\n", self.right_width));
         out.push_str(&format!("terminal_height={:.1}\n", self.terminal_height));
         out.push_str(&format!("editor_font_scale={:.2}\n", self.editor_font_scale));
+        if let Some(theme) = &self.color_theme {
+            if !theme.is_empty() {
+                out.push_str(&format!("color_theme={theme}\n"));
+            }
+        }
         for tab in &self.tabs {
             out.push_str(&format!("tab={}\n", tab.display()));
         }
@@ -77,6 +84,7 @@ impl SessionState {
             let Some((k, v)) = line.split_once('=') else {
                 continue;
             };
+            let v = v.trim();
             match k.trim() {
                 "workspace" if !v.is_empty() => state.workspace = Some(PathBuf::from(v)),
                 "extra_workspace" if !v.is_empty() => {
@@ -140,7 +148,7 @@ impl SessionState {
                 }
                 "terminal_height" => {
                     if let Ok(f) = v.parse::<f32>() {
-                        state.terminal_height = f.clamp(90.0, 520.0);
+                        state.terminal_height = f.clamp(112.0, 520.0);
                     }
                 }
                 "editor_font_scale" => {
@@ -148,6 +156,7 @@ impl SessionState {
                         state.editor_font_scale = f.clamp(0.6, 2.2);
                     }
                 }
+                "color_theme" if !v.is_empty() => state.color_theme = Some(v.to_string()),
                 "tab" if !v.is_empty() => state.tabs.push(PathBuf::from(v)),
                 _ => {}
             }
@@ -164,7 +173,16 @@ impl SessionState {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let _ = std::fs::write(path, self.encode());
+        let encoded = self.encode();
+        let tmp = path.with_extension(format!("conf.tmp.{}", std::process::id()));
+        if std::fs::write(&tmp, &encoded).is_ok() {
+            if std::fs::rename(&tmp, path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+                let _ = std::fs::write(path, encoded);
+            }
+        } else {
+            let _ = std::fs::write(path, encoded);
+        }
     }
 }
 
@@ -197,6 +215,7 @@ mod tests {
             right_width: 310.0,
             terminal_height: 220.0,
             editor_font_scale: 1.2,
+            color_theme: Some("Tokyo Night".to_string()),
         };
         let encoded = orig.encode();
         let decoded = SessionState::decode(&encoded);

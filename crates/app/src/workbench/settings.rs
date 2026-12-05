@@ -13,6 +13,7 @@ pub(super) struct Settings {
     pub trim_trailing_whitespace: bool,
     pub format_on_save: bool,
     pub color_theme: String,
+    pub color_theme_configured: bool,
 }
 
 impl Default for Settings {
@@ -25,6 +26,7 @@ impl Default for Settings {
             trim_trailing_whitespace: false,
             format_on_save: false,
             color_theme: "Dark+".to_string(),
+            color_theme_configured: false,
         }
     }
 }
@@ -96,9 +98,35 @@ impl Settings {
         }
         if let Some(v) = obj.get("workbench.colorTheme").and_then(Value::as_str) {
             self.color_theme = v.to_string();
+            self.color_theme_configured = true;
         }
 
         Ok(())
+    }
+
+    /// Updates `"workbench.colorTheme"` in an existing `settings.json` file so
+    /// theme changes made via the Theme Picker stay in sync with user settings.
+    pub fn persist_color_theme(path: &Path, theme_name: &str) {
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return;
+        };
+        let escaped = serde_json::to_string(theme_name).unwrap_or_else(|_| format!("\"{theme_name}\""));
+        let updated = if let Some(replaced) = replace_json_string_field(&raw, "workbench.colorTheme", &escaped) {
+            replaced
+        } else if let Ok(mut val) = serde_json::from_str::<Value>(&strip_jsonc(&raw)) {
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "workbench.colorTheme".to_string(),
+                    Value::String(theme_name.to_string()),
+                );
+                serde_json::to_string_pretty(&val).unwrap_or(raw)
+            } else {
+                return;
+            }
+        } else {
+            return;
+        };
+        let _ = std::fs::write(path, updated);
     }
 
     pub fn default_template() -> &'static str {
@@ -204,6 +232,83 @@ fn strip_jsonc(input: &str) -> String {
     out
 }
 
+/// Replaces the string literal value of a top-level JSONC key while preserving
+/// comments and surrounding formatting.
+fn replace_json_string_field(raw: &str, key: &str, new_quoted_val: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if raw[i..].starts_with(&needle) {
+            let mut j = i + needle.len();
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b':' {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'"' {
+                    let val_start = j;
+                    j += 1;
+                    let mut escaped = false;
+                    while j < bytes.len() {
+                        let b = bytes[j];
+                        if escaped {
+                            escaped = false;
+                        } else if b == b'\\' {
+                            escaped = true;
+                        } else if b == b'"' {
+                            let val_end = j + 1;
+                            let mut out = String::with_capacity(raw.len() + new_quoted_val.len());
+                            out.push_str(&raw[..val_start]);
+                            out.push_str(new_quoted_val);
+                            out.push_str(&raw[val_end..]);
+                            return Some(out);
+                        }
+                        j += 1;
+                    }
+                }
+            }
+        }
+        if bytes[i] == b'"' {
+            i += 1;
+            let mut escaped = false;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,6 +337,29 @@ mod tests {
     fn default_template_parses_cleanly() {
         let mut s = Settings::default();
         s.apply_jsonc(Settings::default_template()).unwrap();
-        assert_eq!(s, Settings::default());
+        assert_eq!(
+            s,
+            Settings {
+                color_theme_configured: true,
+                ..Settings::default()
+            }
+        );
+    }
+
+    #[test]
+    fn persist_color_theme_preserves_comments_and_updates_value() {
+        let path = std::env::temp_dir().join(format!(
+            "fastide-settings-theme-test-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(&path, Settings::default_template()).unwrap();
+        Settings::persist_color_theme(&path, "Tokyo Night");
+        let updated = std::fs::read_to_string(&path).unwrap();
+        assert!(updated.contains("// fastIde User Settings"));
+        let mut reloaded = Settings::default();
+        reloaded.apply_jsonc(&updated).unwrap();
+        assert_eq!(reloaded.color_theme, "Tokyo Night");
+        assert!(reloaded.color_theme_configured);
+        let _ = std::fs::remove_file(&path);
     }
 }

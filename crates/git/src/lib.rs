@@ -10,6 +10,8 @@ use std::process::{Command, Output};
 /// nested Git repositories (subprojects / submodules).
 const MAX_DISCOVER_DEPTH: usize = 5;
 const MAX_UNTRACKED_READ_BYTES: u64 = 2 * 1024 * 1024;
+/// Maximum file size (in bytes) eligible for live in-memory gutter diffing.
+pub const MAX_LIVE_DIFF_BYTES: usize = 1024 * 1024;
 const MAX_DIFF_BYTES: usize = 512 * 1024;
 const MAX_STATUS_ENTRIES: usize = 2_000;
 
@@ -97,6 +99,16 @@ pub enum GutterMark {
     Added,
     Modified,
     Deleted,
+}
+
+/// Cached baseline for computing live in-memory gutter diff markers without
+/// requiring a file save or spawning `git` on every edit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GutterBaseline {
+    /// File is tracked and exists in `HEAD` with this UTF-8 content.
+    Head(String),
+    /// File is untracked or newly staged (not present in `HEAD`).
+    Untracked,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -523,6 +535,30 @@ impl GitRepo {
         parse_unified_zero_hunks(&String::from_utf8_lossy(&out.stdout))
     }
 
+    /// Loads the `HEAD` baseline for `file_path` so the editor can recompute
+    /// gutter diff markers live in memory on every edit (add, modify, delete).
+    /// Returns `None` if `file_path` is outside this repo or exceeds
+    /// [`MAX_LIVE_DIFF_BYTES`].
+    pub fn gutter_baseline(&self, file_path: &Path) -> Option<GutterBaseline> {
+        let rel = self.relative_path(file_path)?;
+        if !self.is_tracked(&rel) {
+            return Some(GutterBaseline::Untracked);
+        }
+        let git_rel = rel.replace('\\', "/");
+        let spec = format!("HEAD:{git_rel}");
+        let out = self.run(&["show", &spec])?;
+        if !out.status.success() {
+            // Newly staged file not yet committed to HEAD.
+            return Some(GutterBaseline::Untracked);
+        }
+        if out.stdout.len() > MAX_LIVE_DIFF_BYTES {
+            return None;
+        }
+        Some(GutterBaseline::Head(
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        ))
+    }
+
     fn is_tracked(&self, rel: &str) -> bool {
         self.run(&["ls-files", "--error-unmatch", "--", rel])
             .is_some_and(|o| o.status.success())
@@ -688,6 +724,212 @@ pub fn parse_unified_zero_hunks(diff: &str) -> HashMap<usize, GutterMark> {
         }
     }
     marks
+}
+
+/// Computes 0-based line gutter diff markers comparing in-memory `current` text
+/// against a cached [`GutterBaseline`].
+pub fn gutter_markers_from_baseline(
+    baseline: &GutterBaseline,
+    current: &str,
+) -> HashMap<usize, GutterMark> {
+    let mut marks = HashMap::new();
+    match baseline {
+        GutterBaseline::Untracked => {
+            if current.len() <= MAX_UNTRACKED_READ_BYTES as usize {
+                for i in 0..current.lines().count().min(20_000) {
+                    marks.insert(i, GutterMark::Added);
+                }
+            }
+            marks
+        }
+        GutterBaseline::Head(base) => {
+            if base == current {
+                return marks;
+            }
+            let old: Vec<&str> = base.lines().collect();
+            let new: Vec<&str> = current.lines().collect();
+
+            let mut prefix = 0;
+            let min_len = old.len().min(new.len());
+            while prefix < min_len && old[prefix] == new[prefix] {
+                prefix += 1;
+            }
+
+            let mut suffix = 0;
+            while suffix < (old.len() - prefix).min(new.len() - prefix)
+                && old[old.len() - 1 - suffix] == new[new.len() - 1 - suffix]
+            {
+                suffix += 1;
+            }
+
+            let a = &old[prefix..old.len() - suffix];
+            let b = &new[prefix..new.len() - suffix];
+
+            if a.is_empty() && b.is_empty() {
+                return marks;
+            }
+            if a.is_empty() {
+                for i in 0..b.len().min(20_000) {
+                    marks.insert(prefix + i, GutterMark::Added);
+                }
+                return marks;
+            }
+            if b.is_empty() {
+                marks.insert(prefix, GutterMark::Deleted);
+                return marks;
+            }
+
+            let ops = myers_diff_ops(a, b, 1024);
+            let Some(ops) = ops else {
+                // Fallback when edit distance exceeds cap: mark changed span modified.
+                for i in 0..b.len().min(20_000) {
+                    marks.insert(prefix + i, GutterMark::Modified);
+                }
+                return marks;
+            };
+
+            let mut new_idx = 0usize;
+            let mut hunk_old = 0usize;
+            let mut hunk_new_start = 0usize;
+            let mut hunk_new = 0usize;
+
+            let flush_hunk = |marks: &mut HashMap<usize, GutterMark>,
+                              hunk_old: &mut usize,
+                              hunk_new_start: usize,
+                              hunk_new: &mut usize| {
+                if *hunk_old == 0 && *hunk_new == 0 {
+                    return;
+                }
+                if *hunk_new == 0 {
+                    marks.insert(prefix + hunk_new_start, GutterMark::Deleted);
+                } else {
+                    let kind = if *hunk_old == 0 {
+                        GutterMark::Added
+                    } else {
+                        GutterMark::Modified
+                    };
+                    for i in 0..*hunk_new {
+                        marks.insert(prefix + hunk_new_start + i, kind);
+                    }
+                }
+                *hunk_old = 0;
+                *hunk_new = 0;
+            };
+
+            for op in ops {
+                match op {
+                    DiffOp::Equal => {
+                        flush_hunk(&mut marks, &mut hunk_old, hunk_new_start, &mut hunk_new);
+                        new_idx += 1;
+                    }
+                    DiffOp::Delete => {
+                        if hunk_old == 0 && hunk_new == 0 {
+                            hunk_new_start = new_idx;
+                        }
+                        hunk_old += 1;
+                    }
+                    DiffOp::Insert => {
+                        if hunk_old == 0 && hunk_new == 0 {
+                            hunk_new_start = new_idx;
+                        }
+                        hunk_new += 1;
+                        new_idx += 1;
+                    }
+                }
+            }
+            flush_hunk(&mut marks, &mut hunk_old, hunk_new_start, &mut hunk_new);
+            marks
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiffOp {
+    Equal,
+    Delete,
+    Insert,
+}
+
+/// Myers O(ND) line diff with bounded edit distance `max_d`.
+/// Returns `None` if the shortest edit script exceeds `max_d`.
+fn myers_diff_ops(a: &[&str], b: &[&str], max_d: usize) -> Option<Vec<DiffOp>> {
+    let n = a.len();
+    let m = b.len();
+    let max = (n + m).min(max_d);
+    let offset = max as isize;
+    let mut v = vec![0usize; 2 * max + 1];
+    let mut trace: Vec<Vec<usize>> = Vec::new();
+
+    let mut found_d = None;
+    'outer: for d in 0..=max {
+        let d_i = d as isize;
+        let lo = (offset - d_i) as usize;
+        let hi = (offset + d_i) as usize;
+        trace.push(v[lo..=hi].to_vec());
+
+        let mut k = -d_i;
+        while k <= d_i {
+            let k_idx = (k + offset) as usize;
+            let mut x = if k == -d_i || (k != d_i && v[k_idx - 1] < v[k_idx + 1]) {
+                v[k_idx + 1]
+            } else {
+                v[k_idx - 1] + 1
+            };
+            let mut y = (x as isize - k) as usize;
+            while x < n && y < m && a[x] == b[y] {
+                x += 1;
+                y += 1;
+            }
+            v[k_idx] = x;
+            if x >= n && y >= m {
+                found_d = Some(d);
+                break 'outer;
+            }
+            k += 2;
+        }
+    }
+
+    let final_d = found_d?;
+    let mut ops = Vec::with_capacity(n + m);
+    let mut x = n;
+    let mut y = m;
+
+    for d in (1..=final_d).rev() {
+        let d_i = d as isize;
+        let v_prev = &trace[d];
+        let k = x as isize - y as isize;
+        let prev_k = if k == -d_i
+            || (k != d_i && v_prev[(k - 1 + d_i) as usize] < v_prev[(k + 1 + d_i) as usize])
+        {
+            k + 1
+        } else {
+            k - 1
+        };
+        let prev_x = v_prev[(prev_k + d_i) as usize];
+        let prev_y = (prev_x as isize - prev_k) as usize;
+
+        while x > prev_x && y > prev_y {
+            ops.push(DiffOp::Equal);
+            x -= 1;
+            y -= 1;
+        }
+        if x == prev_x {
+            ops.push(DiffOp::Insert);
+        } else {
+            ops.push(DiffOp::Delete);
+        }
+        x = prev_x;
+        y = prev_y;
+    }
+
+    while x > 0 && y > 0 {
+        ops.push(DiffOp::Equal);
+        x -= 1;
+        y -= 1;
+    }
+
+    ops.reverse();
+    Some(ops)
 }
 
 fn parse_hunk_range(spec: &str) -> (usize, usize) {
@@ -1102,5 +1344,58 @@ mod tests {
         assert_eq!(GitRepo::find_owning_repo_index(&repos, &loose_file), None);
 
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn live_gutter_markers_update_on_add_and_delete_without_saving() {
+        let dir = temp_repo();
+        let file = dir.join("live.rs");
+        fs::write(&file, "line1\nline2\nline3\n").unwrap();
+
+        let repo = GitRepo::discover(&dir).unwrap();
+
+        // Untracked file: adding and removing lines updates markers live.
+        let untracked_base = repo.gutter_baseline(&file).unwrap();
+        assert_eq!(untracked_base, GutterBaseline::Untracked);
+        let marks = gutter_markers_from_baseline(&untracked_base, "a\nb\nc\n");
+        assert_eq!(marks.len(), 3);
+        let marks_after_delete = gutter_markers_from_baseline(&untracked_base, "a\n");
+        assert_eq!(marks_after_delete.len(), 1);
+        assert_eq!(marks_after_delete.get(&0), Some(&GutterMark::Added));
+        assert!(gutter_markers_from_baseline(&untracked_base, "").is_empty());
+
+        // Commit file, then edit in-memory without saving to disk.
+        repo.commit("initial", true).unwrap();
+        let head_base = repo.gutter_baseline(&file).unwrap();
+        assert_eq!(
+            head_base,
+            GutterBaseline::Head("line1\nline2\nline3\n".to_string())
+        );
+
+        // Add lines -> green markers appear live.
+        let added = gutter_markers_from_baseline(&head_base, "line1\nline2\nnew_a\nnew_b\nline3\n");
+        assert_eq!(added.get(&2), Some(&GutterMark::Added));
+        assert_eq!(added.get(&3), Some(&GutterMark::Added));
+        assert_eq!(added.len(), 2);
+
+        // Delete the added lines (still unsaved!) -> markers disappear immediately.
+        let reverted = gutter_markers_from_baseline(&head_base, "line1\nline2\nline3\n");
+        assert!(reverted.is_empty());
+
+        // Modify + add matches `git diff -U0`.
+        let edited = "line1\nLINE2\nline3\nline4\n";
+        let live_marks = gutter_markers_from_baseline(&head_base, edited);
+        fs::write(&file, edited).unwrap();
+        let git_marks = repo.gutter_markers(&file);
+        assert_eq!(live_marks, git_marks);
+
+        // Delete committed line matches `git diff -U0`.
+        let deleted = "line1\nline3\n";
+        let live_del = gutter_markers_from_baseline(&head_base, deleted);
+        fs::write(&file, deleted).unwrap();
+        let git_del = repo.gutter_markers(&file);
+        assert_eq!(live_del, git_del);
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

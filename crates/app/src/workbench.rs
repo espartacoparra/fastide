@@ -47,7 +47,7 @@ const STATUS_BAR_HEIGHT: f32 = 24.0;
 const TABS_BAR_HEIGHT: f32 = 35.0;
 const MIN_SIDEBAR_WIDTH: f32 = 150.0;
 const MAX_SIDEBAR_WIDTH: f32 = 520.0;
-const MIN_TERMINAL_HEIGHT: f32 = 90.0;
+const MIN_TERMINAL_HEIGHT: f32 = 112.0;
 const MAX_TERMINAL_HEIGHT: f32 = 520.0;
 const EXPLORER_VISIBLE_ROWS: usize = 45;
 const MAX_LSP_SYNC_BYTES: usize = 2 * 1024 * 1024;
@@ -466,20 +466,7 @@ pub struct Workbench {
 
 impl Workbench {
     pub fn new(cli_paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut theme = Theme::dark_plus();
         let mut notice = None;
-
-        // Phase 9: load optional VSCode theme override from ~/.config/fastide/theme.json
-        if let Some(theme_path) = user_config_path("theme.json") {
-            if theme_path.exists() {
-                if let Ok(raw) = std::fs::read_to_string(&theme_path) {
-                    match vscode_compat::load_color_theme(&raw) {
-                        Ok(loaded) => theme = loaded,
-                        Err(err) => notice = Some(err),
-                    }
-                }
-            }
-        }
 
         let commands = CommandRegistry::with_builtins();
         let mut keymap = Keymap::from_preset(Preset::platform_default());
@@ -496,24 +483,15 @@ impl Workbench {
             }
         }
 
-        let mut workspace_roots: Vec<PathBuf> = Vec::new();
-        let mut initial_files = Vec::new();
-        for path in cli_paths {
-            if path.is_dir() {
-                workspace_roots.push(path);
-            } else {
-                initial_files.push(path);
-            }
-        }
-        if workspace_roots.is_empty() {
-            if let Ok(cwd) = std::env::current_dir() {
-                workspace_roots.push(cwd);
-            }
-        }
-
         let saved_session = user_config_path("session.conf")
             .and_then(|p| SessionState::load_from(&p))
             .unwrap_or_default();
+
+        let (mut workspace_roots, initial_files) = resolve_startup_paths(
+            cli_paths,
+            saved_session.workspace.as_deref(),
+            std::env::current_dir().ok(),
+        );
 
         let workspace_root = workspace_roots.first().cloned();
         let (settings, settings_warn) = Settings::load(
@@ -523,14 +501,42 @@ impl Workbench {
         if notice.is_none() {
             notice = settings_warn;
         }
+
+        let mut custom_theme = None;
+        // Phase 9: load optional VSCode theme override from ~/.config/fastide/theme.json
+        if let Some(theme_path) = user_config_path("theme.json") {
+            if theme_path.exists() {
+                if let Ok(raw) = std::fs::read_to_string(&theme_path) {
+                    match vscode_compat::load_color_theme(&raw) {
+                        Ok(loaded) => custom_theme = Some(loaded),
+                        Err(err) => {
+                            if notice.is_none() {
+                                notice = Some(err);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let theme = resolve_startup_theme(
+            &settings,
+            saved_session.color_theme.as_deref(),
+            custom_theme,
+        );
         let same_workspace = match (workspace_root.as_deref(), saved_session.workspace.as_deref()) {
-            (Some(a), Some(b)) => a.canonicalize().ok() == b.canonicalize().ok(),
+            (Some(a), Some(b)) => matches!(
+                (a.canonicalize(), b.canonicalize()),
+                (Ok(ca), Ok(cb)) if ca == cb
+            ),
             _ => false,
         };
         if same_workspace {
             for extra in &saved_session.extra_workspaces {
-                if extra.is_dir() && !workspace_roots.iter().any(|r| r == extra) {
-                    workspace_roots.push(extra.clone());
+                if extra.is_dir() {
+                    let canonical = extra.canonicalize().unwrap_or_else(|_| extra.clone());
+                    if !workspace_roots.iter().any(|r| r == &canonical) {
+                        workspace_roots.push(canonical);
+                    }
                 }
             }
         }
@@ -610,6 +616,18 @@ impl Workbench {
                     }
                     if tick_count.is_multiple_of(15_000) {
                         crate::memory::reclaim_memory();
+                    }
+                    if tick_count.is_multiple_of(20) {
+                        if let Some(editor) = wb.tabs.get(wb.active_tab).cloned() {
+                            if editor.update(cx, |e, cx| e.sync_live_git_markers(cx)) {
+                                changed = true;
+                            }
+                        }
+                        if let Some(split) = wb.split_editor.clone() {
+                            if split.update(cx, |e, cx| e.sync_live_git_markers(cx)) {
+                                changed = true;
+                            }
+                        }
                     }
                     if tick_count.is_multiple_of(80) {
                         // Debounced live LSP did_change sync while typing for real-time diagnostics.
@@ -773,6 +791,7 @@ impl Workbench {
         }
         wb.refresh_active_editor_decorations(cx);
         wb.sync_title(window, cx);
+        wb.save_session(cx);
         let entity = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
             entity
@@ -789,10 +808,19 @@ impl Workbench {
         let extra_workspaces = self
             .file_tree
             .as_ref()
-            .map(|t| t.roots().iter().skip(1).cloned().collect())
+            .map(|t| {
+                t.roots()
+                    .iter()
+                    .skip(1)
+                    .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
+                    .collect()
+            })
             .unwrap_or_default();
+        let workspace = self
+            .workspace_dir()
+            .map(|p| p.canonicalize().unwrap_or_else(|_| p.to_path_buf()));
         let state = SessionState {
-            workspace: self.workspace_dir().map(std::path::Path::to_path_buf),
+            workspace,
             extra_workspaces,
             ignored_git_repos: self.ignored_git_repos.iter().cloned().collect(),
             layout: self.layout,
@@ -808,6 +836,7 @@ impl Workbench {
             right_width: self.right_width,
             terminal_height: self.terminal_height,
             editor_font_scale: self.editor_font_scale,
+            color_theme: Some(self.theme.name.clone()),
         };
         state.save_to(&path);
     }
@@ -1039,8 +1068,7 @@ impl Workbench {
                 }
                 if let Some(repo_idx) = this.git_repo_index_for_path(&path) {
                     this.refresh_git_repo(repo_idx, cx);
-                    let markers = this.git_repos[repo_idx].repo.gutter_markers(&path);
-                    editor.update(cx, |e, cx| e.set_git_markers(markers, cx));
+                    this.update_editor_git_markers(&editor, repo_idx, &path, cx);
                 }
             }
             cx.notify();
@@ -1070,6 +1098,27 @@ impl Workbench {
                 cx.notify();
             });
         }
+        if let Some(split) = self.split_editor.clone() {
+            let t = theme;
+            split.update(cx, |e, cx| {
+                e.theme = t;
+                cx.notify();
+            });
+        }
+        cx.notify();
+    }
+
+    fn commit_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
+        let name = theme.name.clone();
+        self.settings.color_theme = name.clone();
+        self.apply_theme(theme, cx);
+        if let Some(path) = user_config_path("settings.json") {
+            if path.exists() {
+                Settings::persist_color_theme(&path, &name);
+            }
+        }
+        self.save_session(cx);
+        self.notice = Some(format!("Theme: {name}"));
         cx.notify();
     }
 
@@ -1087,6 +1136,7 @@ impl Workbench {
             editor.update(cx, |e, cx| e.set_font_scale(scale, cx));
         }
         self.notice = Some(warn.unwrap_or_else(|| "Settings reloaded".to_string()));
+        self.save_session(cx);
         cx.notify();
     }
 
@@ -1265,6 +1315,24 @@ impl Workbench {
         self.spawn_git_discovery(root, gen, true, cx);
     }
 
+    fn update_editor_git_markers(
+        &self,
+        editor: &Entity<EditorView>,
+        repo_idx: usize,
+        path: &Path,
+        cx: &mut Context<Self>,
+    ) {
+        let repo = &self.git_repos[repo_idx].repo;
+        let baseline = repo.gutter_baseline(path);
+        let fallback =
+            if baseline.is_none() || editor.read(cx).buffer_len() > git::MAX_LIVE_DIFF_BYTES {
+                Some(repo.gutter_markers(path))
+            } else {
+                None
+            };
+        editor.update(cx, |e, cx| e.set_git_baseline(baseline, fallback, cx));
+    }
+
     fn refresh_active_editor_git_markers(
         &mut self,
         only_repo_idx: Option<usize>,
@@ -1278,8 +1346,7 @@ impl Workbench {
         };
         if let Some(repo_idx) = self.git_repo_index_for_path(&path) {
             if only_repo_idx.is_none_or(|target| target == repo_idx) {
-                let markers = self.git_repos[repo_idx].repo.gutter_markers(&path);
-                editor.update(cx, |e, cx| e.set_git_markers(markers, cx));
+                self.update_editor_git_markers(&editor, repo_idx, &path, cx);
             }
         }
     }
@@ -1293,8 +1360,7 @@ impl Workbench {
             return;
         };
         if let Some(repo_idx) = self.git_repo_index_for_path(&path) {
-            let markers = self.git_repos[repo_idx].repo.gutter_markers(&path);
-            editor.update(cx, |e, cx| e.set_git_markers(markers, cx));
+            self.update_editor_git_markers(&editor, repo_idx, &path, cx);
         }
         self.ensure_lsp_for_editor(&editor, cx);
         self.sync_active_diagnostics(cx);
@@ -1766,18 +1832,60 @@ impl Workbench {
                 return;
             }
         };
-        self.file_tree = Some(tree);
+
+        // Release all resources owned by the previous workspace synchronously
+        // before reclaiming memory so buffers, mmaps, LSP servers, terminals,
+        // watchers, and git caches are freed immediately.
+        for editor in &self.tabs {
+            editor.update(cx, |e, _| e.release_all_resources());
+        }
+        if let Some(split) = &self.split_editor {
+            split.update(cx, |e, _| e.release_all_resources());
+        }
+        self.tabs.clear();
+        self.tabs.shrink_to_fit();
+        self.editor_subs.clear();
+        self.editor_subs.shrink_to_fit();
+        self.split_editor = None;
+        self.closed_tabs.clear();
+        self.closed_tabs.shrink_to_fit();
+
+        self.file_tree = None;
+        self.watchers.clear();
+        self.watchers.shrink_to_fit();
+        self.git_repos.clear();
+        self.git_repos.shrink_to_fit();
+        self.active_git_repo = 0;
         self.git_diff = None;
         self.diff_open = false;
         self.git_init_feedback = None;
+        self.git_repo_context_menu = None;
         self.selected_tree_path = None;
         self.explorer_scroll_row = 0;
         self.explorer_prompt = None;
+
+        self.terminals.clear();
+        self.terminals.shrink_to_fit();
+        self.active_terminal = 0;
+        self.terminal_open = false;
+        self.terminal_error = None;
+
         self.global_search_query.clear();
+        self.global_search_query.shrink_to_fit();
+        self.global_replace_query.clear();
+        self.global_replace_query.shrink_to_fit();
         self.global_search_results.clear();
         self.global_search_results.shrink_to_fit();
+        self.find_open = false;
+        self.find_query.clear();
+        self.find_query.shrink_to_fit();
+        self.replace_query.clear();
+        self.replace_query.shrink_to_fit();
+
         self.lsp_clients.clear();
+        self.lsp_clients.shrink_to_fit();
         self.completion_items.clear();
+        self.completion_items.shrink_to_fit();
         self.symbol_items.clear();
         self.symbol_items.shrink_to_fit();
         self.problem_items.clear();
@@ -1787,11 +1895,19 @@ impl Workbench {
         self.branch_items.clear();
         self.branch_items.shrink_to_fit();
         self.last_lsp_synced_version = 0;
-        self.tabs.clear();
-        self.editor_subs.clear();
-        self.split_editor = None;
-        self.closed_tabs.clear();
-        crate::memory::reclaim_memory();
+
+        self.file_tree = Some(tree);
+        crate::memory::reclaim_memory_now();
+
+        // Schedule a follow-up trim after GPUI flushes and drops the old
+        // Entity<EditorView> allocations at the end of this update cycle.
+        cx.spawn(async move |_this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(60))
+                .await;
+            crate::memory::reclaim_memory_now();
+        })
+        .detach();
 
         self.start_background_workspace_load(root, cx);
 
@@ -1856,10 +1972,14 @@ impl Workbench {
         if !removed {
             return;
         }
+        self.watchers.retain(|w| w.root() != root);
+        self.watchers.shrink_to_fit();
         self.git_repos.retain(|r| !r.repo.root().starts_with(root));
+        self.git_repos.shrink_to_fit();
         if self.active_git_repo >= self.git_repos.len() {
             self.active_git_repo = 0;
         }
+        crate::memory::reclaim_memory_now();
         self.clamp_explorer_scroll();
         self.sync_title(window, cx);
         self.save_session(cx);
@@ -3117,10 +3237,7 @@ impl Workbench {
                 self.theme_before_preview = None;
                 self.close_palette(window, cx);
                 if let Some(theme) = chosen {
-                    let name = theme.name.clone();
-                    self.apply_theme(theme, cx);
-                    self.notice = Some(format!("Theme: {name}"));
-                    cx.notify();
+                    self.commit_theme(theme, cx);
                 }
             }
             PaletteMode::LayoutPicker => {
@@ -3397,6 +3514,14 @@ impl Workbench {
         cx.notify();
     }
 
+    pub(super) fn effective_terminal_height(&self, window: &Window) -> f32 {
+        clamp_terminal_height(
+            self.terminal_height,
+            f32::from(window.viewport_size().height),
+            self.layout.status_bar,
+        )
+    }
+
     fn start_resize(
         &mut self,
         target: ResizeTarget,
@@ -3454,9 +3579,11 @@ impl Workbench {
         &mut self,
         _event: &MouseUpEvent,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
-        self.resizing = None;
+        if self.resizing.take().is_some() {
+            self.save_session(cx);
+        }
     }
 
     fn render_menu_bar(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -5159,12 +5286,9 @@ impl Workbench {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _e, w, cx| {
-                                    let name = theme_obj.name.clone();
                                     this.theme_before_preview = None;
                                     this.close_palette(w, cx);
-                                    this.apply_theme(theme_obj.clone(), cx);
-                                    this.notice = Some(format!("Theme: {name}"));
-                                    cx.notify();
+                                    this.commit_theme(theme_obj.clone(), cx);
                                 }),
                             )
                             .child(label)
@@ -5418,11 +5542,13 @@ impl Focusable for Workbench {
 }
 
 impl Render for Workbench {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = &self.theme;
 
         let mut center = div()
             .flex_1()
+            .min_h_0()
+            .min_w_0()
             .h_full()
             .flex()
             .flex_col()
@@ -5488,6 +5614,7 @@ impl Render for Workbench {
         } else if let Some(active_editor) = self.tabs.get(self.active_tab).cloned() {
             let mut editor_row = div()
                 .flex_1()
+                .min_h_0()
                 .w_full()
                 .flex()
                 .flex_row()
@@ -5576,7 +5703,9 @@ impl Render for Workbench {
             center = center.child(
                 div()
                     .flex_1()
+                    .min_h_0()
                     .w_full()
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
                     .items_center()
@@ -5606,6 +5735,7 @@ impl Render for Workbench {
         }
 
         if self.terminal_open && self.layout.terminal == TerminalSlot::Bottom {
+            let term_h = self.effective_terminal_height(window);
             center = center
                 .child(
                     div()
@@ -5622,11 +5752,12 @@ impl Render for Workbench {
                             }),
                         ),
                 )
-                .child(self.render_terminal_panel(cx));
+                .child(self.render_terminal_panel(Some(term_h), cx));
         }
 
         let mut body = div()
             .flex_1()
+            .min_h_0()
             .w_full()
             .flex()
             .flex_row()
@@ -5702,7 +5833,7 @@ impl Render for Workbench {
                     .flex()
                     .flex_col()
                     .overflow_hidden()
-                    .child(self.render_terminal_panel(cx))
+                    .child(self.render_terminal_panel(None, cx))
             } else {
                 self.render_right_sidebar(cx)
             };
@@ -5828,7 +5959,163 @@ fn user_config_path(filename: &str) -> Option<PathBuf> {
             return Some(PathBuf::from(xdg).join("fastide").join(filename));
         }
     }
-    std::env::var_os("HOME")
+    if let Some(home) = std::env::var_os("HOME") {
+        return Some(PathBuf::from(home).join(".config").join("fastide").join(filename));
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        return Some(PathBuf::from(appdata).join("fastide").join(filename));
+    }
+    std::env::var_os("USERPROFILE")
         .map(PathBuf::from)
         .map(|home| home.join(".config").join("fastide").join(filename))
+}
+
+fn clamp_terminal_height(requested: f32, viewport_h: f32, status_bar: bool) -> f32 {
+    if viewport_h <= 0.0 {
+        return requested.clamp(MIN_TERMINAL_HEIGHT, MAX_TERMINAL_HEIGHT);
+    }
+    let chrome_h = MENU_BAR_HEIGHT
+        + TABS_BAR_HEIGHT
+        + if status_bar { STATUS_BAR_HEIGHT } else { 0.0 }
+        + 4.0;
+    let min_editor_h = 120.0;
+    let max_for_viewport = (viewport_h - chrome_h - min_editor_h).max(MIN_TERMINAL_HEIGHT);
+    requested.clamp(MIN_TERMINAL_HEIGHT, MAX_TERMINAL_HEIGHT.min(max_for_viewport))
+}
+
+fn resolve_startup_theme(
+    settings: &Settings,
+    saved_theme: Option<&str>,
+    custom_theme: Option<Theme>,
+) -> Theme {
+    if let Some(custom) = custom_theme {
+        if let Some(saved_name) = saved_theme {
+            if !custom.name.eq_ignore_ascii_case(saved_name) {
+                if let Some(saved) = Theme::find_by_name(saved_name) {
+                    return saved;
+                }
+            }
+        }
+        return custom;
+    }
+    if settings.color_theme_configured {
+        return Theme::by_name(&settings.color_theme);
+    }
+    if let Some(saved) = saved_theme.and_then(Theme::find_by_name) {
+        return saved;
+    }
+    Theme::by_name(&settings.color_theme)
+}
+
+fn canonicalize_dir(path: PathBuf) -> PathBuf {
+    path.canonicalize().unwrap_or(path)
+}
+
+/// Resolves the initial workspace roots and files to open on startup.
+///
+/// Explicit CLI directories take priority. When launched with no CLI paths,
+/// the last saved session workspace is restored if it still exists on disk;
+/// otherwise `cwd` is used as a fallback.
+fn resolve_startup_paths(
+    cli_paths: Vec<PathBuf>,
+    saved_workspace: Option<&Path>,
+    cwd: Option<PathBuf>,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut workspace_roots = Vec::new();
+    let mut initial_files = Vec::new();
+    for path in cli_paths {
+        if path.is_dir() {
+            let dir = canonicalize_dir(path);
+            if !workspace_roots.iter().any(|existing| existing == &dir) {
+                workspace_roots.push(dir);
+            }
+        } else {
+            initial_files.push(path);
+        }
+    }
+    if workspace_roots.is_empty() {
+        if initial_files.is_empty() {
+            if let Some(ws) = saved_workspace.filter(|p| p.is_dir()) {
+                workspace_roots.push(canonicalize_dir(ws.to_path_buf()));
+            }
+        }
+        if workspace_roots.is_empty() {
+            if let Some(dir) = cwd {
+                workspace_roots.push(canonicalize_dir(dir));
+            }
+        }
+    }
+    (workspace_roots, initial_files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_restores_saved_workspace_when_no_cli_paths_given() {
+        let base = std::env::temp_dir().join(format!("fastide-ws-test-{}", std::process::id()));
+        let saved = base.join("saved-ws");
+        let cwd = base.join("cwd-ws");
+        let cli_dir = base.join("cli-ws");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&saved).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&cli_dir).unwrap();
+
+        // No CLI paths -> restores saved workspace.
+        let (roots, files) = resolve_startup_paths(Vec::new(), Some(&saved), Some(cwd.clone()));
+        assert_eq!(roots, vec![saved.clone()]);
+        assert!(files.is_empty());
+
+        // Missing saved workspace -> falls back to cwd.
+        let missing = base.join("deleted-ws");
+        let (roots, _) = resolve_startup_paths(Vec::new(), Some(&missing), Some(cwd.clone()));
+        assert_eq!(roots, vec![cwd.clone()]);
+
+        // Explicit CLI directory overrides saved workspace.
+        let (roots, _) =
+            resolve_startup_paths(vec![cli_dir.clone()], Some(&saved), Some(cwd.clone()));
+        assert_eq!(roots, vec![cli_dir]);
+
+        // Explicit CLI file opens file with cwd instead of overriding with saved workspace.
+        let file = cwd.join("main.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+        let (roots, files) =
+            resolve_startup_paths(vec![file.clone()], Some(&saved), Some(cwd.clone()));
+        assert_eq!(roots, vec![cwd.canonicalize().unwrap()]);
+        assert_eq!(files, vec![file]);
+
+        // Relative CLI path (e.g. `.`) is canonicalized so session persistence never saves `.`.
+        let (roots, _) = resolve_startup_paths(vec![PathBuf::from(".")], Some(&saved), None);
+        assert_eq!(roots.len(), 1);
+        assert!(roots[0].is_absolute());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn startup_theme_respects_session_and_explicit_settings() {
+        let default_settings = Settings::default();
+        let from_session = resolve_startup_theme(&default_settings, Some("Tokyo Night"), None);
+        assert_eq!(from_session.name, "Tokyo Night");
+
+        let mut explicit_settings = Settings::default();
+        explicit_settings
+            .apply_jsonc(r#"{ "workbench.colorTheme": "Nord" }"#)
+            .unwrap();
+        let from_settings =
+            resolve_startup_theme(&explicit_settings, Some("Dark+ (default dark)"), None);
+        assert_eq!(from_settings.name, "Nord");
+    }
+
+    #[test]
+    fn terminal_height_clamps_to_non_fullscreen_viewport() {
+        // Large viewport preserves requested height.
+        assert_eq!(clamp_terminal_height(260.0, 900.0, true), 260.0);
+        // Smaller non-fullscreen viewport clamps oversized terminal height so the bottom stays visible.
+        let clamped = clamp_terminal_height(450.0, 520.0, true);
+        assert!(clamped < 450.0);
+        assert!(clamped >= MIN_TERMINAL_HEIGHT);
+    }
 }

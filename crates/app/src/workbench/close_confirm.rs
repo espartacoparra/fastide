@@ -161,6 +161,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> bool {
         if self.allow_window_close {
+            self.save_session(cx);
             return true;
         }
         let dirty: Vec<(String, bool)> = self
@@ -173,6 +174,7 @@ impl Workbench {
             })
             .collect();
         if dirty.is_empty() {
+            self.save_session(cx);
             return true;
         }
         let can_save_all = dirty.iter().all(|(_, has_path)| *has_path);

@@ -53,6 +53,7 @@ struct DirtyState {
 }
 
 pub struct WorkspaceWatcher {
+    root: PathBuf,
     _watcher: RecommendedWatcher,
     dirty: Arc<AtomicBool>,
     state: Arc<Mutex<DirtyState>>,
@@ -137,10 +138,15 @@ impl WorkspaceWatcher {
         }
 
         Ok(Self {
+            root: root.to_path_buf(),
             _watcher: watcher,
             dirty,
             state,
         })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
     }
 
     /// Returns `true` once if any relevant filesystem change occurred since the

@@ -53,6 +53,8 @@ pub struct Buffer {
     /// Undo stack depth at the last saved/loaded state, or `None` if that state
     /// was discarded by editing after undoing past it.
     saved_undo_depth: Option<usize>,
+    /// Monotonically incremented on every text mutation (`replace`, `undo`, `redo`).
+    revision: u64,
 }
 
 impl Default for Buffer {
@@ -66,6 +68,7 @@ impl Default for Buffer {
             open_group: None,
             merge_next: false,
             saved_undo_depth: Some(0),
+            revision: 0,
         }
     }
 }
@@ -105,6 +108,11 @@ impl Buffer {
             });
         }
         Ok(b)
+    }
+
+    /// Monotonic counter incremented on every text mutation (`replace`, `undo`, `redo`).
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// Whether the buffer differs from the last opened or saved state.
@@ -616,6 +624,7 @@ impl Buffer {
         let end = edit.offset + edit.removed.len();
         self.pieces.remove_range(edit.offset..end);
         self.insert_text(edit.offset, &edit.inserted);
+        self.revision = self.revision.wrapping_add(1);
     }
 
     fn insert_text(&mut self, offset: usize, text: &str) {

@@ -67,12 +67,27 @@ mod imp {
             let _ = malloc_trim(0);
         }
     }
+
+    pub fn reclaim_memory_now() {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        LAST_TRIM_MS.store(now_ms, Ordering::Relaxed);
+        // SAFETY: `malloc_trim(0)` is thread-safe in glibc and releases free
+        // heap pages back to the OS without invalidating live allocations.
+        #[allow(unsafe_code)]
+        unsafe {
+            let _ = malloc_trim(0);
+        }
+    }
 }
 
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 mod imp {
     pub fn configure_allocator() {}
     pub fn reclaim_memory() {}
+    pub fn reclaim_memory_now() {}
 }
 
 /// Tunes the process allocator for low memory retention and prompt OS page release.
@@ -85,4 +100,10 @@ pub fn configure_allocator() {
 /// Safe to call frequently; throttled internally.
 pub fn reclaim_memory() {
     imp::reclaim_memory();
+}
+
+/// Immediately returns freed heap pages to the operating system, bypassing the
+/// normal throttle. Use after heavy teardown (e.g. switching workspaces).
+pub fn reclaim_memory_now() {
+    imp::reclaim_memory_now();
 }

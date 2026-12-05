@@ -106,7 +106,7 @@ impl Element for TerminalElement {
             .max(20.0) as u16;
         let rows = (f32::from(bounds.size.height) / cell_h)
             .floor()
-            .max(4.0) as u16;
+            .max(1.0) as u16;
 
         self.layout.set(Some(TerminalLayout {
             origin_x: f32::from(bounds.origin.x),
@@ -387,8 +387,8 @@ impl Workbench {
         let cols = ((center_w - TERM_PADDING_PX * 2.0) / char_w)
             .floor()
             .max(20.0) as u16;
-        let body_h = self.terminal_height - TERM_HEADER_PX - TERM_PADDING_PX * 2.0;
-        let rows = (body_h / TERM_LINE_PX).floor().max(4.0) as u16;
+        let body_h = self.effective_terminal_height(window) - TERM_HEADER_PX - TERM_PADDING_PX * 2.0;
+        let rows = (body_h / TERM_LINE_PX).floor().max(1.0) as u16;
         (rows, cols)
     }
 
@@ -683,7 +683,11 @@ impl Workbench {
         cx.notify();
     }
 
-    pub(super) fn render_terminal_panel(&self, cx: &Context<Self>) -> impl IntoElement {
+    pub(super) fn render_terminal_panel(
+        &self,
+        height: Option<f32>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let t = &self.theme;
         let focused = self.input_focus == InputFocus::Terminal;
 
@@ -753,6 +757,7 @@ impl Workbench {
         let mut body = div()
             .id("terminal-screen")
             .flex_1()
+            .min_h_0()
             .w_full()
             .p(px(TERM_PADDING_PX))
             .overflow_hidden()
@@ -815,14 +820,19 @@ impl Workbench {
                 );
         }
 
-        div()
+        let panel = div()
             .id("terminal-panel")
-            .h(px(self.terminal_height))
             .w_full()
-            .flex_shrink_0()
             .flex()
             .flex_col()
-            .bg(hsla(t.panel_bg))
+            .overflow_hidden()
+            .bg(hsla(t.panel_bg));
+        let panel = match height {
+            Some(h) => panel.h(px(h)).flex_shrink_0(),
+            None => panel.flex_1().h_full().min_h_0(),
+        };
+
+        panel
             .child(
                 div()
                     .h(px(TERM_HEADER_PX))

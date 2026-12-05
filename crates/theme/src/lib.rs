@@ -549,21 +549,26 @@ impl Theme {
         ]
     }
 
-    pub fn by_name(name: &str) -> Self {
+    pub fn find_by_name(name: &str) -> Option<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
-            "light" | "light+" | "light+ (default light)" => Self::light_plus(),
-            "hc" | "high contrast" | "high contrast dark" => Self::high_contrast(),
-            "dracula" => Self::dracula(),
-            "one dark" | "one dark pro" => Self::one_dark_pro(),
-            "tokyo night" | "tokyonight" => Self::tokyo_night(),
-            "catppuccin" | "catppuccin mocha" => Self::catppuccin_mocha(),
-            "gruvbox" | "gruvbox dark" => Self::gruvbox_dark(),
-            "nord" => Self::nord(),
-            "solarized" | "solarized dark" => Self::solarized_dark(),
-            "monokai" | "monokai pro" => Self::monokai_pro(),
-            "github" | "github dark" => Self::github_dark(),
-            _ => Self::dark_plus(),
+            "dark" | "dark+" | "dark+ (default dark)" => Some(Self::dark_plus()),
+            "light" | "light+" | "light+ (default light)" => Some(Self::light_plus()),
+            "hc" | "high contrast" | "high contrast dark" => Some(Self::high_contrast()),
+            "dracula" => Some(Self::dracula()),
+            "one dark" | "one dark pro" => Some(Self::one_dark_pro()),
+            "tokyo night" | "tokyonight" => Some(Self::tokyo_night()),
+            "catppuccin" | "catppuccin mocha" => Some(Self::catppuccin_mocha()),
+            "gruvbox" | "gruvbox dark" => Some(Self::gruvbox_dark()),
+            "nord" => Some(Self::nord()),
+            "solarized" | "solarized dark" => Some(Self::solarized_dark()),
+            "monokai" | "monokai pro" => Some(Self::monokai_pro()),
+            "github" | "github dark" => Some(Self::github_dark()),
+            _ => None,
         }
+    }
+
+    pub fn by_name(name: &str) -> Self {
+        Self::find_by_name(name).unwrap_or_else(Self::dark_plus)
     }
 
     /// Built-in VSCode Dark+ theme.

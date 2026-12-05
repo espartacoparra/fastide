@@ -3,7 +3,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use git::GutterMark;
+use git::{GutterBaseline, GutterMark, MAX_LIVE_DIFF_BYTES, gutter_markers_from_baseline};
 use gpui::{
     actions, div, px, Bounds, ClipboardItem, Context, EntityInputHandler, FocusHandle, Focusable,
     Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, InteractiveElement, IntoElement,
@@ -116,6 +116,8 @@ pub struct EditorView {
     pub(crate) file_path: Option<PathBuf>,
     pub(crate) language: Language,
     pub(crate) git_markers: HashMap<usize, GutterMark>,
+    pub(crate) git_baseline: Option<GutterBaseline>,
+    git_markers_revision: u64,
     pub(crate) diagnostics: Vec<Diagnostic>,
     pub(crate) find_matches: Vec<Range<usize>>,
     pub(crate) find_index: usize,
@@ -162,6 +164,8 @@ impl EditorView {
             file_path,
             language,
             git_markers: HashMap::new(),
+            git_baseline: None,
+            git_markers_revision: 0,
             diagnostics: Vec::new(),
             find_matches: Vec::new(),
             find_index: 0,
@@ -212,7 +216,7 @@ impl EditorView {
     }
 
     pub fn edit_version(&self) -> u64 {
-        self.edit_version
+        self.buffer.revision()
     }
 
     /// Whole-word rename across the current buffer (`F2` fallback when no LSP is active).
@@ -269,9 +273,52 @@ impl EditorView {
         count
     }
 
-    pub fn set_git_markers(&mut self, markers: HashMap<usize, GutterMark>, cx: &mut Context<Self>) {
-        self.git_markers = markers;
+    pub fn set_git_baseline(
+        &mut self,
+        baseline: Option<GutterBaseline>,
+        fallback_markers: Option<HashMap<usize, GutterMark>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.git_baseline = baseline;
+        self.git_markers_revision = self.buffer.revision();
+        if let Some(base) = &self.git_baseline {
+            if self.buffer.len() <= MAX_LIVE_DIFF_BYTES {
+                let text = self.buffer.text();
+                self.git_markers = gutter_markers_from_baseline(base, &text);
+                cx.notify();
+                return;
+            }
+        }
+        if let Some(markers) = fallback_markers {
+            self.git_markers = markers;
+        } else {
+            self.git_markers.clear();
+        }
         cx.notify();
+    }
+
+    /// Recomputes live git gutter markers from the in-memory buffer when the
+    /// buffer revision has changed since the last computation.
+    pub fn sync_live_git_markers(&mut self, cx: &mut Context<Self>) -> bool {
+        let rev = self.buffer.revision();
+        if self.git_markers_revision == rev {
+            return false;
+        }
+        self.git_markers_revision = rev;
+        let Some(base) = &self.git_baseline else {
+            return false;
+        };
+        if self.buffer.len() > MAX_LIVE_DIFF_BYTES {
+            return false;
+        }
+        let text = self.buffer.text();
+        let markers = gutter_markers_from_baseline(base, &text);
+        if self.git_markers != markers {
+            self.git_markers = markers;
+            cx.notify();
+            return true;
+        }
+        false
     }
 
     pub fn set_diagnostics(&mut self, diags: Vec<Diagnostic>, cx: &mut Context<Self>) {
@@ -385,6 +432,22 @@ impl EditorView {
             self.find_matches.shrink_to_fit();
             self.find_index = 0;
         }
+    }
+
+    /// Immediately releases buffers, git baselines, diagnostics, and layout
+    /// caches before this editor entity is dropped (e.g. when switching
+    /// workspaces) so heap and mmap pages can be reclaimed without waiting for
+    /// deferred entity cleanup.
+    pub fn release_all_resources(&mut self) {
+        self.buffer = Buffer::new();
+        self.selections = SelectionSet::new();
+        self.git_baseline = None;
+        self.git_markers.clear();
+        self.git_markers.shrink_to_fit();
+        self.diagnostics.clear();
+        self.diagnostics.shrink_to_fit();
+        self.status_message = None;
+        self.release_inactive_caches(true);
     }
 
     pub fn replace_current(

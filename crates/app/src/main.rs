@@ -78,7 +78,11 @@ fn main() {
 
         bind_keys(cx);
 
-        let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
+        let initial_size = initial_window_size(
+            cx.primary_display()
+                .map(|display| display.visible_bounds().size),
+        );
+        let bounds = Bounds::centered(None, initial_size, cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             ..Default::default()
@@ -92,6 +96,24 @@ fn main() {
 
         cx.activate(true);
     });
+}
+
+fn initial_window_size(display_size: Option<gpui::Size<gpui::Pixels>>) -> gpui::Size<gpui::Pixels> {
+    const DEFAULT_W: f32 = 1280.0;
+    const DEFAULT_H: f32 = 800.0;
+    const MIN_W: f32 = 640.0;
+    const MIN_H: f32 = 480.0;
+    // Leave margin for window titlebar / desktop panels when visible_bounds
+    // reports the full monitor size (common on Linux WMs).
+    const MARGIN_W: f32 = 40.0;
+    const MARGIN_H: f32 = 80.0;
+
+    let Some(usable) = display_size else {
+        return size(px(DEFAULT_W), px(DEFAULT_H));
+    };
+    let max_w = (f32::from(usable.width) - MARGIN_W).max(MIN_W);
+    let max_h = (f32::from(usable.height) - MARGIN_H).max(MIN_H);
+    size(px(DEFAULT_W.min(max_w)), px(DEFAULT_H.min(max_h)))
 }
 
 #[cfg(test)]
@@ -111,5 +133,20 @@ mod tests {
         let (fg2, paths2) = parse_cli_args([OsString::from("README.md")]);
         assert!(!fg2);
         assert_eq!(paths2, vec![PathBuf::from("README.md")]);
+    }
+
+    #[test]
+    fn initial_window_size_fits_within_small_display() {
+        let full_hd = initial_window_size(Some(size(px(1920.0), px(1080.0))));
+        assert_eq!(f32::from(full_hd.width), 1280.0);
+        assert_eq!(f32::from(full_hd.height), 800.0);
+
+        let laptop = initial_window_size(Some(size(px(1366.0), px(768.0))));
+        assert_eq!(f32::from(laptop.width), 1280.0);
+        assert_eq!(f32::from(laptop.height), 688.0);
+
+        let scaled = initial_window_size(Some(size(px(1280.0), px(720.0))));
+        assert_eq!(f32::from(scaled.width), 1240.0);
+        assert_eq!(f32::from(scaled.height), 640.0);
     }
 }
