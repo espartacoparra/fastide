@@ -8,6 +8,7 @@ use std::process::{Command, Output};
 
 /// Builds a `git` command that never flashes a console window on Windows.
 fn git_command() -> Command {
+    #[allow(unused_mut)]
     let mut cmd = Command::new("git");
     #[cfg(windows)]
     {
