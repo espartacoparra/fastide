@@ -62,6 +62,8 @@ pub enum PaletteMode {
     LayoutConfig,
     SaveAs,
     OpenFolder,
+    GitMenu,
+    GitBranches,
 }
 
 #[derive(Debug, Clone)]
@@ -324,6 +326,7 @@ pub struct TuiApp {
     pub diff_view: Option<DiffView>,
     git_gen: u64,
     git_refresh_in_flight: bool,
+    git_refresh_pending: bool,
     git_status_tx: Sender<GitStatusResult>,
     git_status_rx: Receiver<GitStatusResult>,
     git_discover_tx: Sender<GitDiscoverResult>,
@@ -347,6 +350,7 @@ pub struct TuiApp {
     pub palette_files: Vec<PathBuf>,
     pub palette_symbols: Vec<DocumentSymbol>,
     pub palette_problems: Vec<(PathBuf, Diagnostic)>,
+    pub palette_git_branches: Vec<String>,
     pub confirm_action: Option<ConfirmAction>,
 
     // LSP
@@ -437,6 +441,7 @@ impl TuiApp {
             diff_view: None,
             git_gen: 1,
             git_refresh_in_flight: false,
+            git_refresh_pending: false,
             git_status_tx,
             git_status_rx,
             git_discover_tx,
@@ -454,6 +459,7 @@ impl TuiApp {
             palette_files: Vec::new(),
             palette_symbols: Vec::new(),
             palette_problems: Vec::new(),
+            palette_git_branches: Vec::new(),
             confirm_action: None,
             lsp_clients: HashMap::new(),
             last_lsp_synced_version: 0,
@@ -560,6 +566,7 @@ impl TuiApp {
         self.search_selected = 0;
         self.git_gen = self.git_gen.wrapping_add(1);
         self.git_refresh_in_flight = false;
+        self.git_refresh_pending = false;
         self.git_repo = GitRepo::discover(&root);
         self.git_repos = self.git_repo.clone().into_iter().collect();
         self.active_git_repo = 0;
@@ -613,29 +620,42 @@ impl TuiApp {
                     .and_then(|cur| self.git_repos.iter().position(|r| r.root() == cur))
                     .unwrap_or(0);
                 self.git_repo = self.git_repos.get(self.active_git_repo).cloned();
+                self.refresh_active_git_gutter();
                 self.request_git_status_refresh();
                 changed = true;
             }
         }
 
         // Drain async Git status results without blocking UI.
+        let mut git_status_changed = false;
         while let Ok(res) = self.git_status_rx.try_recv() {
             if res.gen == self.git_gen {
                 self.git_refresh_in_flight = false;
                 if res.repo_idx == self.active_git_repo {
-                    self.git_status = res.status;
-                    self.git_loading = false;
-                    let total = self.git_status.staged.len() + self.git_status.unstaged.len();
-                    if total == 0 {
-                        self.git_selected = 0;
-                        self.git_scroll = 0;
-                    } else {
-                        self.git_selected = self.git_selected.min(total - 1);
-                        self.ensure_git_selected_visible();
+                    let status_changed = self.git_status != res.status || self.git_loading;
+                    if status_changed {
+                        self.git_status = res.status;
+                        self.git_loading = false;
+                        let total = self.git_status.staged.len() + self.git_status.unstaged.len();
+                        if total == 0 {
+                            self.git_selected = 0;
+                            self.git_scroll = 0;
+                        } else {
+                            self.git_selected = self.git_selected.min(total - 1);
+                            self.ensure_git_selected_visible();
+                        }
+                        git_status_changed = true;
+                        changed = true;
                     }
-                    changed = true;
                 }
             }
+        }
+        if git_status_changed {
+            self.refresh_active_git_gutter();
+        }
+        if self.git_refresh_pending && !self.git_refresh_in_flight {
+            self.git_refresh_pending = false;
+            self.request_git_status_refresh();
         }
 
         // Reap exited terminal and poll PTY output only when visible.
@@ -670,6 +690,12 @@ impl TuiApp {
                     changed = true;
                 }
             }
+        }
+
+        // Every ~2s (66 ticks): poll Git status in background to catch `.git/`
+        // operations (commit, add, checkout, stash) made in the terminal.
+        if tick_count.is_multiple_of(66) && self.git_repo.is_some() {
+            self.request_git_status_refresh();
         }
 
         // Every ~60s (2000 ticks): reclaim idle heap pages.
@@ -848,7 +874,13 @@ impl TuiApp {
 
         // Dispatch to active focus pane.
         match self.focus {
-            FocusPane::Editor => self.handle_editor_key(key),
+            FocusPane::Editor => {
+                let before_ver = self.active_editor().map(|e| e.edit_version);
+                self.handle_editor_key(key);
+                if self.active_editor().map(|e| e.edit_version) != before_ver {
+                    self.recompute_active_live_git_markers();
+                }
+            }
             FocusPane::Sidebar => self.handle_sidebar_key(key),
             FocusPane::FindInput | FocusPane::ReplaceInput => self.handle_find_key(key),
             FocusPane::SearchInput => self.handle_search_input_key(key),
@@ -1048,6 +1080,31 @@ impl TuiApp {
                 if self.focus == FocusPane::Palette || self.focus == FocusPane::ConfirmClose {
                     return;
                 }
+                if btn == MouseButton::Right
+                    && self.sidebar_open
+                    && (contains(rects.git_sidebar, col, row)
+                        || (contains(rects.sidebar, col, row)
+                            && self.sidebar_tab == SidebarTab::Git))
+                {
+                    let git_rect = if contains(rects.git_sidebar, col, row) {
+                        rects.git_sidebar
+                    } else {
+                        rects.sidebar
+                    };
+                    self.focus = FocusPane::Sidebar;
+                    self.sidebar_tab = SidebarTab::Git;
+                    let rel_row = row.saturating_sub(git_rect.y);
+                    if rel_row >= 3 {
+                        let idx = self.git_scroll + (rel_row as usize - 3);
+                        let total = self.git_status.staged.len() + self.git_status.unstaged.len();
+                        if idx < total {
+                            self.git_selected = idx;
+                            self.ensure_git_selected_visible();
+                        }
+                    }
+                    self.open_palette(PaletteMode::GitMenu);
+                    return;
+                }
                 if self.terminal_open && contains(rects.terminal, col, row) {
                     self.focus = FocusPane::Terminal;
                     self.forward_terminal_mouse(
@@ -1095,7 +1152,11 @@ impl TuiApp {
                             moved: false,
                         });
                     } else {
-                        self.handle_git_row_click(rel_row.saturating_sub(1) as usize);
+                        self.handle_git_row_click(
+                            rel_row.saturating_sub(1) as usize,
+                            col,
+                            rects.git_sidebar,
+                        );
                     }
                 } else if self.sidebar_open && contains(rects.sidebar, col, row) {
                     self.focus = FocusPane::Sidebar;
@@ -1113,7 +1174,11 @@ impl TuiApp {
                         if rects.git_sidebar.width > 0 && self.sidebar_tab == SidebarTab::Git {
                             self.sidebar_tab = SidebarTab::Explorer;
                         }
-                        self.handle_sidebar_row_click(rel_row.saturating_sub(1) as usize);
+                        self.handle_sidebar_row_click(
+                            rel_row.saturating_sub(1) as usize,
+                            col,
+                            rects.sidebar,
+                        );
                     }
                 } else if self.terminal_open && contains(rects.terminal, col, row) {
                     self.focus = FocusPane::Terminal;
@@ -1276,7 +1341,7 @@ impl TuiApp {
         }
     }
 
-    fn handle_sidebar_row_click(&mut self, rel_idx: usize) {
+    fn handle_sidebar_row_click(&mut self, rel_idx: usize, col: u16, rect: Rect) {
         match self.sidebar_tab {
             SidebarTab::Explorer => {
                 let idx = self.explorer_scroll + rel_idx;
@@ -1309,16 +1374,19 @@ impl TuiApp {
                 }
             }
             SidebarTab::Git => {
-                self.handle_git_row_click(rel_idx);
+                self.handle_git_row_click(rel_idx, col, rect);
             }
         }
     }
 
-    fn handle_git_row_click(&mut self, rel_idx: usize) {
-        // Row 0 is branch/repo header, row 1 is commit message input, files start at row 2.
+    fn handle_git_row_click(&mut self, rel_idx: usize, col: u16, rect: Rect) {
+        // Row 0 is branch/repo header (with `[⋯]` menu button on right), row 1 is commit message input, files start at row 2.
         match rel_idx {
             0 => {
-                if self.git_repos.len() > 1 {
+                let menu_start = rect.x.saturating_add(rect.width.saturating_sub(5));
+                if col >= menu_start {
+                    self.open_palette(PaletteMode::GitMenu);
+                } else if self.git_repos.len() > 1 {
                     self.cycle_git_repo(1);
                 } else {
                     self.refresh_git_status();
@@ -1347,6 +1415,7 @@ impl TuiApp {
                     ed.insert_text(text);
                 }
                 self.ensure_active_cursor_visible();
+                self.recompute_active_live_git_markers();
             }
             FocusPane::Terminal => {
                 if let Some(term) = &mut self.terminal {
@@ -1926,6 +1995,9 @@ impl TuiApp {
             KeyCode::Char('c') => {
                 self.focus = FocusPane::GitCommitInput;
             }
+            KeyCode::Char('m') => {
+                self.open_palette(PaletteMode::GitMenu);
+            }
             KeyCode::Char('r') => {
                 self.refresh_git_status();
                 self.notice = Some("Git status refreshed".to_string());
@@ -2021,6 +2093,7 @@ impl TuiApp {
             return;
         };
         if self.git_refresh_in_flight {
+            self.git_refresh_pending = true;
             return;
         }
         self.git_refresh_in_flight = true;
@@ -2057,6 +2130,7 @@ impl TuiApp {
         self.git_selected = 0;
         self.git_scroll = 0;
         self.git_refresh_in_flight = false;
+        self.git_refresh_pending = false;
         self.request_git_status_refresh();
         if let Some(repo) = &self.git_repo {
             let name = repo
@@ -2321,6 +2395,7 @@ impl TuiApp {
         self.palette_files.clear();
         self.palette_symbols.clear();
         self.palette_problems.clear();
+        self.palette_git_branches.clear();
 
         match mode {
             PaletteMode::QuickOpen => {
@@ -2362,6 +2437,18 @@ impl TuiApp {
                     .position(|p| *p == self.layout.preset)
                     .unwrap_or(TuiLayoutPreset::SELECTABLE.len());
             }
+            PaletteMode::GitBranches => {
+                if let Some(repo) = &self.git_repo {
+                    self.palette_git_branches = repo.branches();
+                    if let Some(idx) = self
+                        .palette_git_branches
+                        .iter()
+                        .position(|b| b == &self.git_status.branch)
+                    {
+                        self.palette_selected = idx;
+                    }
+                }
+            }
             _ => {}
         }
         self.focus = FocusPane::Palette;
@@ -2385,6 +2472,8 @@ impl TuiApp {
         self.palette_symbols.shrink_to_fit();
         self.palette_problems.clear();
         self.palette_problems.shrink_to_fit();
+        self.palette_git_branches.clear();
+        self.palette_git_branches.shrink_to_fit();
         self.focus = FocusPane::Editor;
         memory::reclaim_memory();
     }
@@ -2650,6 +2739,219 @@ impl TuiApp {
                     ),
                 ]
             }
+            PaletteMode::GitMenu => self
+                .git_menu_actions()
+                .into_iter()
+                .filter(|(_, label, _)| q.is_empty() || label.to_lowercase().contains(&q))
+                .map(|(_, label, hint)| (label, hint.to_string()))
+                .collect(),
+            PaletteMode::GitBranches => self
+                .palette_git_branches
+                .iter()
+                .filter(|b| q.is_empty() || b.to_lowercase().contains(&q))
+                .map(|b| {
+                    let tag = if *b == self.git_status.branch {
+                        "(current)".to_string()
+                    } else {
+                        String::new()
+                    };
+                    (b.clone(), tag)
+                })
+                .collect(),
+        }
+    }
+
+    fn git_menu_actions(&self) -> Vec<(&'static str, String, &'static str)> {
+        let mut actions = Vec::new();
+        if let Some((staged, entry)) = self.git_entries_flat().get(self.git_selected) {
+            let fname = entry.file_name().to_string();
+            actions.push(("file.open", format!("Open File: {fname}"), "editor"));
+            actions.push(("file.diff", format!("View Diff: {fname}"), "Enter"));
+            if *staged {
+                actions.push(("file.toggle_stage", format!("Unstage: {fname}"), "Space"));
+            } else {
+                actions.push(("file.toggle_stage", format!("Stage: {fname}"), "Space"));
+            }
+            actions.push((
+                "file.discard",
+                format!("Discard Changes: {fname}"),
+                "revert",
+            ));
+        }
+        actions.push(("repo.stage_all", "Stage All Changes".to_string(), "git add"));
+        actions.push((
+            "repo.unstage_all",
+            "Unstage All Changes".to_string(),
+            "git reset",
+        ));
+        actions.push(("repo.commit", "Commit Staged Changes...".to_string(), "c"));
+        actions.push(("repo.branches", "Switch Branch...".to_string(), "checkout"));
+        actions.push(("repo.pull", "Pull".to_string(), "git pull"));
+        actions.push(("repo.push", "Push".to_string(), "git push"));
+        actions.push(("repo.fetch", "Fetch".to_string(), "git fetch"));
+        actions.push(("repo.stash", "Stash Changes".to_string(), "git stash"));
+        actions.push(("repo.stash_pop", "Stash Pop".to_string(), "stash pop"));
+        actions.push(("repo.refresh", "Refresh Git Status".to_string(), "r"));
+        if self.git_repos.len() > 1 {
+            actions.push(("repo.next", "Next Git Repository".to_string(), "]"));
+        }
+        actions
+    }
+
+    fn execute_git_menu_action(&mut self, id: &str) {
+        match id {
+            "file.open" => {
+                let target = self.git_repo.as_ref().and_then(|repo| {
+                    self.git_entries_flat()
+                        .get(self.git_selected)
+                        .map(|(_, e)| repo.root().join(&e.path))
+                });
+                if let Some(path) = target {
+                    self.diff_view = None;
+                    self.open_or_focus_file(path);
+                    self.focus = FocusPane::Editor;
+                }
+            }
+            "file.diff" => {
+                self.open_selected_git_diff();
+            }
+            "file.toggle_stage" => {
+                let item = self
+                    .git_entries_flat()
+                    .get(self.git_selected)
+                    .map(|(staged, e)| (*staged, e.path.clone()));
+                if let (Some((staged, path)), Some(repo)) = (item, &self.git_repo) {
+                    let res = if staged {
+                        repo.unstage(&path)
+                    } else {
+                        repo.stage(&path)
+                    };
+                    match res {
+                        Ok(()) => self.refresh_git_status(),
+                        Err(e) => self.notice = Some(format!("Git error: {e}")),
+                    }
+                }
+            }
+            "file.discard" => {
+                let item = self
+                    .git_entries_flat()
+                    .get(self.git_selected)
+                    .map(|(_, e)| (*e).clone());
+                if let (Some(entry), Some(repo)) = (item, self.git_repo.clone()) {
+                    let abs_path = repo.root().join(&entry.path);
+                    match repo.discard(&entry) {
+                        Ok(()) => {
+                            for ed in &mut self.tabs {
+                                if ed.file_path.as_deref() == Some(abs_path.as_path())
+                                    && abs_path.exists()
+                                {
+                                    if let Ok(buf) = text_core::Buffer::from_file(&abs_path) {
+                                        ed.buffer = buf;
+                                        ed.edit_version = ed.edit_version.wrapping_add(1);
+                                    }
+                                }
+                            }
+                            self.refresh_git_status();
+                            self.refresh_active_git_gutter();
+                            self.notice = Some(format!("Discarded {}", entry.file_name()));
+                        }
+                        Err(e) => self.notice = Some(format!("Discard failed: {e}")),
+                    }
+                }
+            }
+            "repo.stage_all" => {
+                if let Some(repo) = &self.git_repo {
+                    match repo.stage_all() {
+                        Ok(()) => {
+                            self.refresh_git_status();
+                            self.notice = Some("Staged all changes".to_string());
+                        }
+                        Err(e) => self.notice = Some(format!("Stage all failed: {e}")),
+                    }
+                }
+            }
+            "repo.unstage_all" => {
+                if let Some(repo) = &self.git_repo {
+                    match repo.unstage_all() {
+                        Ok(()) => {
+                            self.refresh_git_status();
+                            self.notice = Some("Unstaged all changes".to_string());
+                        }
+                        Err(e) => self.notice = Some(format!("Unstage all failed: {e}")),
+                    }
+                }
+            }
+            "repo.commit" => {
+                self.sidebar_open = true;
+                self.sidebar_tab = SidebarTab::Git;
+                self.focus = FocusPane::GitCommitInput;
+            }
+            "repo.branches" => {
+                self.open_palette(PaletteMode::GitBranches);
+            }
+            "repo.pull" => {
+                if let Some(repo) = &self.git_repo {
+                    match repo.pull() {
+                        Ok(msg) => {
+                            self.refresh_git_status();
+                            self.notice = Some(format!("Pull: {msg}"));
+                        }
+                        Err(e) => self.notice = Some(format!("Pull failed: {e}")),
+                    }
+                }
+            }
+            "repo.push" => {
+                if let Some(repo) = &self.git_repo {
+                    match repo.push() {
+                        Ok(msg) => {
+                            self.refresh_git_status();
+                            self.notice = Some(format!("Push: {msg}"));
+                        }
+                        Err(e) => self.notice = Some(format!("Push failed: {e}")),
+                    }
+                }
+            }
+            "repo.fetch" => {
+                if let Some(repo) = &self.git_repo {
+                    match repo.fetch() {
+                        Ok(msg) => {
+                            self.refresh_git_status();
+                            self.notice = Some(format!("Fetch: {msg}"));
+                        }
+                        Err(e) => self.notice = Some(format!("Fetch failed: {e}")),
+                    }
+                }
+            }
+            "repo.stash" => {
+                if let Some(repo) = &self.git_repo {
+                    match repo.stash() {
+                        Ok(msg) => {
+                            self.refresh_git_status();
+                            self.notice = Some(format!("Stash: {msg}"));
+                        }
+                        Err(e) => self.notice = Some(format!("Stash failed: {e}")),
+                    }
+                }
+            }
+            "repo.stash_pop" => {
+                if let Some(repo) = &self.git_repo {
+                    match repo.stash_pop() {
+                        Ok(msg) => {
+                            self.refresh_git_status();
+                            self.notice = Some(format!("Stash pop: {msg}"));
+                        }
+                        Err(e) => self.notice = Some(format!("Stash pop failed: {e}")),
+                    }
+                }
+            }
+            "repo.refresh" => {
+                self.refresh_git_status();
+                self.notice = Some("Git status refreshed".to_string());
+            }
+            "repo.next" => {
+                self.cycle_git_repo(1);
+            }
+            _ => {}
         }
     }
 
@@ -2859,6 +3161,38 @@ impl TuiApp {
                 if !raw.is_empty() {
                     let target = expand_user_path(&raw, self.workspace_dir());
                     self.open_workspace(target);
+                }
+            }
+            PaletteMode::GitMenu => {
+                let q = query.to_lowercase();
+                let action_id = self
+                    .git_menu_actions()
+                    .into_iter()
+                    .filter(|(_, label, _)| q.is_empty() || label.to_lowercase().contains(&q))
+                    .nth(sel)
+                    .map(|(id, _, _)| id);
+                self.close_palette();
+                if let Some(id) = action_id {
+                    self.execute_git_menu_action(id);
+                }
+            }
+            PaletteMode::GitBranches => {
+                let q = query.to_lowercase();
+                let branch = self
+                    .palette_git_branches
+                    .iter()
+                    .filter(|b| q.is_empty() || b.to_lowercase().contains(&q))
+                    .nth(sel)
+                    .cloned();
+                self.close_palette();
+                if let (Some(branch), Some(repo)) = (branch, &self.git_repo) {
+                    match repo.checkout_branch(&branch) {
+                        Ok(msg) => {
+                            self.refresh_git_status();
+                            self.notice = Some(format!("Branch: {msg}"));
+                        }
+                        Err(e) => self.notice = Some(format!("Checkout failed: {e}")),
+                    }
                 }
             }
         }
@@ -3112,12 +3446,7 @@ impl TuiApp {
         };
         self.last_lsp_synced_version = ed.edit_version;
 
-        if let (Some(p), Some(repo)) = (&path, &self.git_repo) {
-            let markers = repo.gutter_markers(p);
-            if let Some(ed_mut) = self.tabs.get_mut(self.active_tab) {
-                ed_mut.git_markers = markers;
-            }
-        }
+        self.refresh_active_git_gutter();
 
         // Lazy-start LSP for this language if available.
         let server_key = server_key_for_language(lang_id);
@@ -3165,6 +3494,73 @@ impl TuiApp {
         }
     }
 
+    fn refresh_active_git_gutter(&mut self) {
+        let Some(ed) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        let path = ed.file_path.clone();
+        let len = ed.buffer.len();
+        let live_text = if len <= git::MAX_LIVE_DIFF_BYTES {
+            Some(ed.buffer.text())
+        } else {
+            None
+        };
+        let owning_repo = path.as_deref().and_then(|p| {
+            GitRepo::find_owning_in(&self.git_repos, p)
+                .or(self.git_repo.as_ref())
+                .cloned()
+                .or_else(|| p.parent().and_then(GitRepo::discover))
+        });
+        if let (Some(p), Some(repo)) = (&path, owning_repo) {
+            let baseline = repo.gutter_baseline(p);
+            let markers = match (&baseline, &live_text) {
+                (Some(base), Some(text)) => git::gutter_markers_from_baseline(base, text),
+                _ => repo.gutter_markers(p),
+            };
+            if let Some(ed_mut) = self.tabs.get_mut(self.active_tab) {
+                ed_mut.git_baseline = baseline;
+                ed_mut.git_markers = markers;
+            }
+        } else if let Some(ed_mut) = self.tabs.get_mut(self.active_tab) {
+            ed_mut.git_baseline = None;
+            ed_mut.git_markers.clear();
+        }
+    }
+
+    fn recompute_active_live_git_markers(&mut self) -> bool {
+        let needs_baseline = self
+            .tabs
+            .get(self.active_tab)
+            .is_some_and(|ed| ed.git_baseline.is_none() && ed.file_path.is_some());
+        if needs_baseline {
+            let prev = self
+                .tabs
+                .get(self.active_tab)
+                .map(|ed| ed.git_markers.clone())
+                .unwrap_or_default();
+            self.refresh_active_git_gutter();
+            return self
+                .tabs
+                .get(self.active_tab)
+                .is_some_and(|ed| ed.git_markers != prev);
+        }
+        let Some(ed) = self.tabs.get_mut(self.active_tab) else {
+            return false;
+        };
+        if ed.buffer.len() > git::MAX_LIVE_DIFF_BYTES {
+            return false;
+        }
+        let Some(baseline) = &ed.git_baseline else {
+            return false;
+        };
+        let markers = git::gutter_markers_from_baseline(baseline, &ed.buffer.text());
+        if markers != ed.git_markers {
+            ed.git_markers = markers;
+            return true;
+        }
+        false
+    }
+
     fn sync_active_lsp_changes(&mut self) -> bool {
         let Some(ed) = self.tabs.get(self.active_tab) else {
             return false;
@@ -3173,8 +3569,12 @@ impl TuiApp {
             return false;
         }
         self.last_lsp_synced_version = ed.edit_version;
+        let gutter_changed = self.recompute_active_live_git_markers();
+        let Some(ed) = self.tabs.get(self.active_tab) else {
+            return gutter_changed;
+        };
         let Some(path) = ed.file_path.clone() else {
-            return false;
+            return gutter_changed;
         };
         let server_key = server_key_for_language(ed.language.lsp_id());
         if let Some(client) = self.lsp_clients.get(server_key) {
@@ -3182,7 +3582,7 @@ impl TuiApp {
                 client.did_change(&path, &ed.buffer.text());
             }
         }
-        false
+        gutter_changed
     }
 
     fn poll_lsp_diagnostics(&mut self) -> bool {

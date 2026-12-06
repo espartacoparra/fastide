@@ -535,10 +535,23 @@ fn draw_sidebar_pane(frame: &mut Frame, app: &TuiApp, area: Rect, forced_tab: Op
                 } else {
                     format!(" ⎇ {branch}")
                 };
-                lines.push(Line::from(Span::styled(
-                    pad_or_truncate(&repo_header, w),
-                    Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD),
-                )));
+                let menu_btn = " [⋯] ";
+                let menu_w = menu_btn.chars().count();
+                let header_budget = w.saturating_sub(menu_w);
+                let header_txt = pad_or_truncate(&repo_header, header_budget);
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        header_txt,
+                        Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        menu_btn,
+                        Style::default()
+                            .fg(rgb(t.tab_active_top_border))
+                            .bg(bg)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]));
 
                 let commit_prefix = " msg: ";
                 let commit_text =
@@ -640,9 +653,9 @@ fn draw_sidebar_pane(frame: &mut Frame, app: &TuiApp, area: Rect, forced_tab: Op
                         lines.push(Line::from(Span::styled("", Style::default().bg(bg))));
                     }
                     let hint = if app.git_repos.len() > 1 {
-                        " ↵:diff Spc:stg [/]:repo Esc:ed"
+                        " ↵:diff Spc:stg m:menu [/]:repo"
                     } else {
-                        " ↵:diff Spc:stg c:msg r:ref Esc:ed"
+                        " ↵:diff Spc:stg m:menu c:msg r:ref"
                     };
                     lines.push(Line::from(Span::styled(
                         pad_or_truncate(hint, w),
@@ -1291,6 +1304,8 @@ fn draw_palette(frame: &mut Frame, app: &TuiApp, area: Rect) {
         PaletteMode::LayoutConfig => " Customize Layout ",
         PaletteMode::SaveAs => " Save As ",
         PaletteMode::OpenFolder => " Open Folder ",
+        PaletteMode::GitMenu => " Git Options ",
+        PaletteMode::GitBranches => " Switch Branch ",
     };
 
     let block = Block::default()

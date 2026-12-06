@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use git::GutterMark;
+use git::{GutterBaseline, GutterMark};
 use lsp_client::Diagnostic;
 use syntax::Language;
 use text_core::{Buffer, Motion, SelectionSet};
@@ -17,6 +17,7 @@ pub struct TuiEditor {
     pub scroll_y: usize,
     pub scroll_x: usize,
     pub git_markers: HashMap<usize, GutterMark>,
+    pub git_baseline: Option<GutterBaseline>,
     pub diagnostics: Vec<Diagnostic>,
     pub find_matches: Vec<Range<usize>>,
     pub find_index: usize,
@@ -45,6 +46,7 @@ impl TuiEditor {
             scroll_y: 0,
             scroll_x: 0,
             git_markers: HashMap::new(),
+            git_baseline: None,
             diagnostics: Vec::new(),
             find_matches: Vec::new(),
             find_index: 0,

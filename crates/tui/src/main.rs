@@ -648,4 +648,97 @@ mod tests {
             "expected forwarded SGR mouse bytes (1b 5b 3c) in PTY"
         );
     }
+
+    #[test]
+    fn git_polling_live_gutter_markers_and_git_menu_work_end_to_end() {
+        use std::process::Command;
+
+        let base = std::env::temp_dir().join(format!(
+            "fastide-tui-git-live-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let file = base.join("demo.rs");
+        std::fs::write(&file, "fn main() {\n    println!(\"v1\");\n}\n").unwrap();
+
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&base)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["add", "demo.rs"]);
+        git(&["commit", "-m", "initial"]);
+
+        let mut app = TuiApp::new_with_session_path(vec![base.clone(), file.clone()], None);
+        // Wait for initial async git status refresh.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            app.tick(1);
+            if !app.git_status.branch.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(app.active_editor().unwrap().git_markers.is_empty());
+
+        // 1. Edit the file in memory WITHOUT saving: gutter markers must appear IMMEDIATELY
+        // on the keystroke (even if baseline wasn't loaded yet, e.g. nested repo / pre-discovery).
+        app.tabs[app.active_tab].git_baseline = None;
+        app.focus = app::FocusPane::Editor;
+        app.handle_key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE));
+        assert!(app.active_editor().unwrap().is_dirty());
+        assert!(
+            !app.active_editor().unwrap().git_markers.is_empty(),
+            "expected live gutter diff markers immediately on keystroke before saving"
+        );
+
+        // 2. Modify on disk + `git add` outside the watcher (simulating terminal `.git/` op):
+        // periodic tick(66) must refresh git_status automatically.
+        app.watcher = None;
+        std::fs::write(&file, "fn main() {\n    println!(\"v2\");\n}\n").unwrap();
+        git(&["add", "demo.rs"]);
+        app.tick(66);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut saw_staged = false;
+        while std::time::Instant::now() < deadline {
+            app.tick(1);
+            if app.git_status.staged.iter().any(|e| e.path == "demo.rs") {
+                saw_staged = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            saw_staged,
+            "periodic git polling should pick up staged demo.rs"
+        );
+
+        // 3. Open Git options menu via `m` from Git sidebar and verify file + repo actions.
+        app.sidebar_open = true;
+        app.sidebar_tab = app::SidebarTab::Git;
+        app.focus = app::FocusPane::Sidebar;
+        app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        assert_eq!(app.focus, app::FocusPane::Palette);
+        assert_eq!(app.palette_mode, app::PaletteMode::GitMenu);
+        let items = app.filtered_palette_items();
+        assert!(items.iter().any(|(l, _)| l.contains("Unstage: demo.rs")));
+        assert!(items.iter().any(|(l, _)| l == "Switch Branch..."));
+        assert!(items.iter().any(|(l, _)| l == "Stage All Changes"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

@@ -532,6 +532,461 @@ impl Theme {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn from_palette(
+        name: &str,
+        editor_bg: u32,
+        editor_fg: u32,
+        sidebar_bg: u32,
+        activity_bg: u32,
+        current_line_bg: u32,
+        selection_bg: u32,
+        border: u32,
+        muted: u32,
+        accent: u32,
+        accent2: u32,
+        status_bg: u32,
+        status_fg: u32,
+    ) -> Self {
+        Self {
+            name: name.to_string(),
+            editor_bg: Rgb(editor_bg),
+            editor_fg: Rgb(editor_fg),
+            gutter_bg: Rgb(editor_bg),
+            gutter_border: Rgb(border),
+            line_number: Rgb(muted),
+            line_number_active: Rgb(editor_fg),
+            current_line_bg: Rgb(current_line_bg),
+            selection_bg: Rgb(selection_bg),
+            cursor: Rgb(accent),
+            ime_underline: Rgb(accent),
+            scrollbar_thumb: Rgb(border),
+            activity_bar_bg: Rgb(activity_bg),
+            activity_bar_fg: Rgb(editor_fg),
+            activity_bar_inactive_fg: Rgb(muted),
+            activity_bar_active_border: Rgb(accent),
+            sidebar_bg: Rgb(sidebar_bg),
+            sidebar_fg: Rgb(editor_fg),
+            sidebar_header_fg: Rgb(muted),
+            panel_bg: Rgb(editor_bg),
+            panel_border: Rgb(border),
+            tabs_bg: Rgb(sidebar_bg),
+            tab_active_bg: Rgb(editor_bg),
+            tab_active_fg: Rgb(editor_fg),
+            tab_inactive_bg: Rgb(sidebar_bg),
+            tab_inactive_fg: Rgb(muted),
+            tab_border: Rgb(border),
+            tab_active_top_border: Rgb(accent),
+            status_bar_bg: Rgb(status_bg),
+            status_bar_fg: Rgb(status_fg),
+            status_bar_chord_bg: Rgb(accent2),
+            palette_bg: Rgb(sidebar_bg),
+            palette_border: Rgb(border),
+            palette_input_bg: Rgb(editor_bg),
+            palette_selected_bg: Rgb(selection_bg),
+            muted_fg: Rgb(muted),
+        }
+    }
+
+    pub fn synthwave_84() -> Self {
+        Self::from_palette(
+            "Synthwave '84",
+            0x262335,
+            0xffffff,
+            0x241b2f,
+            0x171520,
+            0x34294f,
+            0x463465,
+            0x495495,
+            0x848bbd,
+            0xff7edb,
+            0x36f9f6,
+            0x241b2f,
+            0xfede5d,
+        )
+    }
+
+    pub fn cyberpunk_neon() -> Self {
+        Self::from_palette(
+            "Cyberpunk Neon",
+            0x0b0c15,
+            0xe0f2fe,
+            0x07080f,
+            0x05060b,
+            0x16192c,
+            0x2b1d42,
+            0x2f2854,
+            0x7c82a8,
+            0xfcee09,
+            0xff2a6d,
+            0x120d26,
+            0x05d9e8,
+        )
+    }
+
+    pub fn rose_pine() -> Self {
+        Self::from_palette(
+            "Rose Pine",
+            0x191724,
+            0xe0def4,
+            0x1f1d2e,
+            0x191724,
+            0x26233a,
+            0x403d52,
+            0x26233a,
+            0x908caa,
+            0xebbcba,
+            0xc4a7e7,
+            0x1f1d2e,
+            0xe0def4,
+        )
+    }
+
+    pub fn rose_pine_dawn() -> Self {
+        Self::from_palette(
+            "Rose Pine Dawn",
+            0xfaf4ed,
+            0x575279,
+            0xfffaf3,
+            0xf2e9e1,
+            0xf2e9e1,
+            0xdfdad9,
+            0xdfdad9,
+            0x797593,
+            0xd7827e,
+            0x907aa9,
+            0xf2e9e1,
+            0x575279,
+        )
+    }
+
+    pub fn kanagawa() -> Self {
+        Self::from_palette(
+            "Kanagawa", 0x1f1f28, 0xdcd7ba, 0x16161d, 0x16161d, 0x2a2a37, 0x2d4f67, 0x363646,
+            0x727169, 0x7e9cd8, 0x957fb8, 0x16161d, 0xdca561,
+        )
+    }
+
+    pub fn everforest_dark() -> Self {
+        Self::from_palette(
+            "Everforest Dark",
+            0x2d353b,
+            0xd3c6aa,
+            0x272e33,
+            0x232a2e,
+            0x343f44,
+            0x425047,
+            0x475258,
+            0x859289,
+            0xa7c080,
+            0xd699b6,
+            0x232a2e,
+            0xa7c080,
+        )
+    }
+
+    pub fn everforest_light() -> Self {
+        Self::from_palette(
+            "Everforest Light",
+            0xfdf6e3,
+            0x5c6a72,
+            0xf4f0d9,
+            0xefebd4,
+            0xefebd4,
+            0xe0dcc7,
+            0xd8d3ba,
+            0x939f91,
+            0x8da101,
+            0x35a77c,
+            0xefebd4,
+            0x5c6a72,
+        )
+    }
+
+    pub fn ayu_dark() -> Self {
+        Self::from_palette(
+            "Ayu Dark", 0x0b0e14, 0xbfbdb6, 0x0d1017, 0x0a0d12, 0x131721, 0x273747, 0x1c212b,
+            0x636a72, 0xe6b450, 0x59c2ff, 0x0a0d12, 0xe6b450,
+        )
+    }
+
+    pub fn ayu_mirage() -> Self {
+        Self::from_palette(
+            "Ayu Mirage",
+            0x1f2430,
+            0xcbccc6,
+            0x1c212b,
+            0x171b24,
+            0x242936,
+            0x33415e,
+            0x2c3342,
+            0x707a8c,
+            0xffcc66,
+            0x5ccfe6,
+            0x171b24,
+            0xffcc66,
+        )
+    }
+
+    pub fn ayu_light() -> Self {
+        Self::from_palette(
+            "Ayu Light",
+            0xfafafa,
+            0x5c6166,
+            0xf3f4f5,
+            0xededee,
+            0xf0f1f2,
+            0xd1e4f4,
+            0xd8dce0,
+            0x8a9199,
+            0xf2ae49,
+            0x399ee6,
+            0xf3f4f5,
+            0x5c6166,
+        )
+    }
+
+    pub fn night_owl() -> Self {
+        Self::from_palette(
+            "Night Owl",
+            0x011627,
+            0xd6deeb,
+            0x01111d,
+            0x010e1a,
+            0x0b2942,
+            0x1d3b53,
+            0x122d42,
+            0x637777,
+            0x7fdbca,
+            0xc792ea,
+            0x01111d,
+            0x82aaff,
+        )
+    }
+
+    pub fn palenight() -> Self {
+        Self::from_palette(
+            "Palenight",
+            0x292d3e,
+            0xa6accd,
+            0x232736,
+            0x1e212e,
+            0x32374d,
+            0x3c435e,
+            0x3a3f58,
+            0x676e95,
+            0xc792ea,
+            0x89ddff,
+            0x1e212e,
+            0xc792ea,
+        )
+    }
+
+    pub fn cobalt2() -> Self {
+        Self::from_palette(
+            "Cobalt2", 0x193549, 0xffffff, 0x15232d, 0x122738, 0x1f4662, 0x0050a4, 0x234e6d,
+            0x7f9bb2, 0xffc600, 0x80fcff, 0x15232d, 0xffc600,
+        )
+    }
+
+    pub fn horizon_dark() -> Self {
+        Self::from_palette(
+            "Horizon Dark",
+            0x1c1e26,
+            0xd5d8da,
+            0x16161c,
+            0x16161c,
+            0x232530,
+            0x2e303e,
+            0x2e303e,
+            0x6c6f93,
+            0xe95678,
+            0xfab795,
+            0x16161c,
+            0xe95678,
+        )
+    }
+
+    pub fn tokyo_night_storm() -> Self {
+        Self::from_palette(
+            "Tokyo Night Storm",
+            0x24283b,
+            0xc0caf5,
+            0x1f2335,
+            0x1b1e2e,
+            0x292e42,
+            0x364a82,
+            0x3b4261,
+            0x565f89,
+            0x7aa2f7,
+            0xbb9af7,
+            0x1f2335,
+            0x7aa2f7,
+        )
+    }
+
+    pub fn tokyo_night_light() -> Self {
+        Self::from_palette(
+            "Tokyo Night Light",
+            0xe1e2e7,
+            0x3760bf,
+            0xd5d6db,
+            0xcbccd1,
+            0xd0d5e3,
+            0xb6bfe2,
+            0xb4b5b9,
+            0x6172b0,
+            0x2e7de9,
+            0x9854f1,
+            0xd5d6db,
+            0x2e7de9,
+        )
+    }
+
+    pub fn catppuccin_macchiato() -> Self {
+        Self::from_palette(
+            "Catppuccin Macchiato",
+            0x24273a,
+            0xcad3f5,
+            0x1e2030,
+            0x181926,
+            0x363a4f,
+            0x494d64,
+            0x363a4f,
+            0x8087a2,
+            0xc6a0f6,
+            0x8aadf4,
+            0x181926,
+            0xcad3f5,
+        )
+    }
+
+    pub fn catppuccin_frappe() -> Self {
+        Self::from_palette(
+            "Catppuccin Frappe",
+            0x303446,
+            0xc6d0f5,
+            0x292c3c,
+            0x232634,
+            0x414559,
+            0x51576d,
+            0x414559,
+            0x838ba7,
+            0xf4b8e4,
+            0x8caaee,
+            0x232634,
+            0xc6d0f5,
+        )
+    }
+
+    pub fn catppuccin_latte() -> Self {
+        Self::from_palette(
+            "Catppuccin Latte",
+            0xeff1f5,
+            0x4c4f69,
+            0xe6e9ef,
+            0xdce0e8,
+            0xe6e9ef,
+            0xbcc0cc,
+            0xccd0da,
+            0x6c6f85,
+            0x8839ef,
+            0x1e66f5,
+            0xdce0e8,
+            0x4c4f69,
+        )
+    }
+
+    pub fn gruvbox_light() -> Self {
+        Self::from_palette(
+            "Gruvbox Light",
+            0xfbf1c7,
+            0x3c3836,
+            0xf2e5bc,
+            0xebdbb2,
+            0xebdbb2,
+            0xd5c4a1,
+            0xd5c4a1,
+            0x7c6f64,
+            0xd65d0e,
+            0x79740e,
+            0xebdbb2,
+            0x3c3836,
+        )
+    }
+
+    pub fn solarized_light() -> Self {
+        Self::from_palette(
+            "Solarized Light",
+            0xfdf6e3,
+            0x586e75,
+            0xeee8d5,
+            0xe5dfc5,
+            0xeee8d5,
+            0xd3cbb7,
+            0xd3cbb7,
+            0x839496,
+            0x268bd2,
+            0x2aa198,
+            0xeee8d5,
+            0x586e75,
+        )
+    }
+
+    pub fn github_light() -> Self {
+        Self::from_palette(
+            "GitHub Light",
+            0xffffff,
+            0x24292f,
+            0xf6f8fa,
+            0xf6f8fa,
+            0xf6f8fa,
+            0xddf4ff,
+            0xd0d7de,
+            0x57606a,
+            0x0969da,
+            0x8250df,
+            0xf6f8fa,
+            0x24292f,
+        )
+    }
+
+    pub fn emerald_forest() -> Self {
+        Self::from_palette(
+            "Emerald Forest",
+            0x0f1d18,
+            0xdcfce7,
+            0x0b1612,
+            0x07100d,
+            0x162b23,
+            0x1f4738,
+            0x1e3a2f,
+            0x6ee7b7,
+            0x34d399,
+            0xfbbf24,
+            0x07100d,
+            0x34d399,
+        )
+    }
+
+    pub fn crimson_ember() -> Self {
+        Self::from_palette(
+            "Crimson Ember",
+            0x1a1114,
+            0xfce7f3,
+            0x140d10,
+            0x0f090b,
+            0x28181d,
+            0x4c1d2c,
+            0x3d222b,
+            0xa87686,
+            0xf43f5e,
+            0xfb923c,
+            0x140d10,
+            0xfb7185,
+        )
+    }
+
     pub fn all_builtin() -> Vec<Self> {
         vec![
             Self::dark_plus(),
@@ -540,12 +995,36 @@ impl Theme {
             Self::dracula(),
             Self::one_dark_pro(),
             Self::tokyo_night(),
+            Self::tokyo_night_storm(),
+            Self::tokyo_night_light(),
             Self::catppuccin_mocha(),
+            Self::catppuccin_macchiato(),
+            Self::catppuccin_frappe(),
+            Self::catppuccin_latte(),
             Self::gruvbox_dark(),
+            Self::gruvbox_light(),
             Self::nord(),
             Self::solarized_dark(),
+            Self::solarized_light(),
             Self::monokai_pro(),
             Self::github_dark(),
+            Self::github_light(),
+            Self::rose_pine(),
+            Self::rose_pine_dawn(),
+            Self::kanagawa(),
+            Self::everforest_dark(),
+            Self::everforest_light(),
+            Self::ayu_dark(),
+            Self::ayu_mirage(),
+            Self::ayu_light(),
+            Self::night_owl(),
+            Self::palenight(),
+            Self::cobalt2(),
+            Self::horizon_dark(),
+            Self::synthwave_84(),
+            Self::cyberpunk_neon(),
+            Self::emerald_forest(),
+            Self::crimson_ember(),
         ]
     }
 
@@ -557,12 +1036,36 @@ impl Theme {
             "dracula" => Some(Self::dracula()),
             "one dark" | "one dark pro" => Some(Self::one_dark_pro()),
             "tokyo night" | "tokyonight" => Some(Self::tokyo_night()),
+            "tokyo night storm" | "tokyonight storm" => Some(Self::tokyo_night_storm()),
+            "tokyo night light" | "tokyonight light" => Some(Self::tokyo_night_light()),
             "catppuccin" | "catppuccin mocha" => Some(Self::catppuccin_mocha()),
+            "catppuccin macchiato" => Some(Self::catppuccin_macchiato()),
+            "catppuccin frappe" => Some(Self::catppuccin_frappe()),
+            "catppuccin latte" => Some(Self::catppuccin_latte()),
             "gruvbox" | "gruvbox dark" => Some(Self::gruvbox_dark()),
+            "gruvbox light" => Some(Self::gruvbox_light()),
             "nord" => Some(Self::nord()),
             "solarized" | "solarized dark" => Some(Self::solarized_dark()),
+            "solarized light" => Some(Self::solarized_light()),
             "monokai" | "monokai pro" => Some(Self::monokai_pro()),
             "github" | "github dark" => Some(Self::github_dark()),
+            "github light" => Some(Self::github_light()),
+            "rose pine" | "rosé pine" => Some(Self::rose_pine()),
+            "rose pine dawn" | "rosé pine dawn" => Some(Self::rose_pine_dawn()),
+            "kanagawa" => Some(Self::kanagawa()),
+            "everforest" | "everforest dark" => Some(Self::everforest_dark()),
+            "everforest light" => Some(Self::everforest_light()),
+            "ayu" | "ayu dark" => Some(Self::ayu_dark()),
+            "ayu mirage" => Some(Self::ayu_mirage()),
+            "ayu light" => Some(Self::ayu_light()),
+            "night owl" => Some(Self::night_owl()),
+            "palenight" => Some(Self::palenight()),
+            "cobalt2" | "cobalt" => Some(Self::cobalt2()),
+            "horizon" | "horizon dark" => Some(Self::horizon_dark()),
+            "synthwave '84" | "synthwave 84" | "synthwave" => Some(Self::synthwave_84()),
+            "cyberpunk neon" | "cyberpunk" => Some(Self::cyberpunk_neon()),
+            "emerald forest" | "emerald" => Some(Self::emerald_forest()),
+            "crimson ember" | "crimson" => Some(Self::crimson_ember()),
             _ => None,
         }
     }
@@ -694,5 +1197,16 @@ mod tests {
         assert_eq!(theme.editor_bg, Rgb(0x101214));
         assert_eq!(theme.status_bar_bg, Rgb(0xff0055));
         assert_eq!(theme.editor_fg, Theme::dark_plus().editor_fg);
+    }
+
+    #[test]
+    fn all_builtin_themes_roundtrip_by_name_and_have_unique_names() {
+        let themes = Theme::all_builtin();
+        assert!(themes.len() >= 30);
+        let mut names = std::collections::HashSet::new();
+        for t in themes {
+            assert!(names.insert(t.name.clone()), "duplicate theme {}", t.name);
+            assert_eq!(Theme::find_by_name(&t.name), Some(t));
+        }
     }
 }
