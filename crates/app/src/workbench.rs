@@ -6107,6 +6107,12 @@ mod tests {
         let from_settings =
             resolve_startup_theme(&explicit_settings, Some("Dark+ (default dark)"), None);
         assert_eq!(from_settings.name, "Nord");
+
+        // Every builtin theme restores cleanly from saved session state.
+        for builtin in Theme::all_builtin() {
+            let restored = resolve_startup_theme(&default_settings, Some(&builtin.name), None);
+            assert_eq!(restored.name, builtin.name);
+        }
     }
 
     #[test]

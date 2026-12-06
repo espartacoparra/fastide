@@ -362,4 +362,21 @@ mod tests {
         assert!(reloaded.color_theme_configured);
         let _ = std::fs::remove_file(&path);
     }
+
+    #[test]
+    fn persist_color_theme_inserts_field_when_absent() {
+        let path = std::env::temp_dir().join(format!(
+            "fastide-settings-insert-theme-test-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(&path, r#"{ "editor.fontSize": 15 }"#).unwrap();
+        Settings::persist_color_theme(&path, "Gruvbox Dark");
+        let updated = std::fs::read_to_string(&path).unwrap();
+        let mut reloaded = Settings::default();
+        reloaded.apply_jsonc(&updated).unwrap();
+        assert_eq!(reloaded.color_theme, "Gruvbox Dark");
+        assert!(reloaded.color_theme_configured);
+        assert_eq!(reloaded.font_size, 15.0);
+        let _ = std::fs::remove_file(&path);
+    }
 }

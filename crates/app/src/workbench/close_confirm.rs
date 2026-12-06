@@ -153,6 +153,14 @@ impl Workbench {
         );
     }
 
+    fn prepare_for_window_close(&mut self, cx: &mut Context<Self>) {
+        self.save_session(cx);
+        self.terminals.clear();
+        self.terminal_open = false;
+        self.lsp_clients.clear();
+        self.watchers.clear();
+    }
+
     /// Called by the platform window-close hook. Returns `true` when the window
     /// may close immediately, or `false` after opening the confirmation modal.
     pub(super) fn request_close_window(
@@ -161,7 +169,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> bool {
         if self.allow_window_close {
-            self.save_session(cx);
+            self.prepare_for_window_close(cx);
             return true;
         }
         let dirty: Vec<(String, bool)> = self
@@ -174,7 +182,7 @@ impl Workbench {
             })
             .collect();
         if dirty.is_empty() {
-            self.save_session(cx);
+            self.prepare_for_window_close(cx);
             return true;
         }
         let can_save_all = dirty.iter().all(|(_, has_path)| *has_path);
@@ -262,6 +270,7 @@ impl Workbench {
                 CloseConfirmAction::AllTabs => self.force_close_all_tabs(window, cx),
                 CloseConfirmAction::Window => {
                     self.allow_window_close = true;
+                    self.prepare_for_window_close(cx);
                     window.remove_window();
                 }
             },
@@ -294,6 +303,7 @@ impl Workbench {
                     CloseConfirmAction::AllTabs => self.force_close_all_tabs(window, cx),
                     CloseConfirmAction::Window => {
                         self.allow_window_close = true;
+                        self.prepare_for_window_close(cx);
                         window.remove_window();
                     }
                 }

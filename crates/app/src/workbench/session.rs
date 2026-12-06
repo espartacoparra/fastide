@@ -221,4 +221,27 @@ mod tests {
         let decoded = SessionState::decode(&encoded);
         assert_eq!(decoded, orig);
     }
+
+    #[test]
+    fn session_save_and_load_roundtrip_on_disk() {
+        let base = std::env::temp_dir().join(format!(
+            "fastide-app-session-disk-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let path = base.join("nested").join("session.conf");
+
+        let state = SessionState {
+            workspace: Some(PathBuf::from("/tmp/gui-workspace")),
+            color_theme: Some("Catppuccin Mocha".to_string()),
+            ..SessionState::default()
+        };
+        state.save_to(&path);
+
+        let loaded = SessionState::load_from(&path).expect("saved session should load");
+        assert_eq!(loaded.workspace, state.workspace);
+        assert_eq!(loaded.color_theme, state.color_theme);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

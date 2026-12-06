@@ -2,21 +2,31 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use git::{GitEntry, GitRepo, GitStatus};
+use git::{side_by_side_diff, DiffRow, GitEntry, GitRepo, GitStatus};
 use lsp_client::{
     server_candidates_for_language, server_key_for_language, Diagnostic, LspClient,
 };
 use ratatui::layout::Rect;
 use syntax::{extract_symbols, DocumentSymbol};
-use terminal::TerminalSession;
+use terminal::{
+    MouseButtonCode, MouseEventKind as TermMouseKind, MouseModifiers as TermMouseModifiers,
+    TerminalSession,
+};
 use text_core::Motion;
 use theme::Theme;
 use workspace::{FileTree, SearchMatch, WorkspaceWatcher};
 
 use crate::editor::TuiEditor;
+use crate::layout::{PanelPosition, TerminalPosition, TuiLayoutConfig, TuiLayoutPreset};
 use crate::memory;
+use crate::session::{
+    expand_user_path, resolve_startup_paths, resolve_startup_theme, tui_session_path,
+    TuiSessionState,
+};
 
 const MAX_CLOSED_TABS: usize = 50;
 const MAX_LSP_SYNC_BYTES: usize = 2 * 1024 * 1024;
@@ -50,7 +60,10 @@ pub enum PaletteMode {
     GoToSymbol,
     Problems,
     ThemePicker,
+    LayoutPicker,
+    LayoutConfig,
     SaveAs,
+    OpenFolder,
 }
 
 #[derive(Debug, Clone)]
@@ -75,7 +88,9 @@ pub enum ConfirmAction {
 #[derive(Debug, Clone)]
 pub struct DiffView {
     pub title: String,
-    pub lines: Vec<String>,
+    pub file_name: String,
+    pub staged: bool,
+    pub rows: Vec<DiffRow>,
     pub scroll: usize,
 }
 
@@ -83,9 +98,48 @@ pub struct DiffView {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LayoutRects {
     pub tab_bar: Rect,
+    pub workspace_area: Rect,
     pub sidebar: Rect,
+    pub git_sidebar: Rect,
     pub editor: Rect,
     pub terminal: Rect,
+    pub left_resize: Rect,
+    pub right_resize: Rect,
+    pub terminal_resize: Rect,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DraggablePanel {
+    Explorer,
+    Git,
+    Terminal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseDrag {
+    ResizeLeft,
+    ResizeRight,
+    ResizeTerminalBottom,
+    ResizeTerminalRight,
+    MovePanel {
+        panel: DraggablePanel,
+        start_col: u16,
+        start_row: u16,
+        cur_col: u16,
+        cur_row: u16,
+        moved: bool,
+    },
+}
+
+struct GitStatusResult {
+    gen: u64,
+    repo_idx: usize,
+    status: GitStatus,
+}
+
+struct GitDiscoverResult {
+    gen: u64,
+    repos: Vec<GitRepo>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -101,11 +155,16 @@ pub const COMMANDS: &[CommandEntry] = &[
     CommandEntry { id: "file.saveAs", label: "File: Save As...", shortcut: "" },
     CommandEntry { id: "file.close", label: "File: Close Tab", shortcut: "Ctrl+W" },
     CommandEntry { id: "file.reopen", label: "File: Reopen Closed Tab", shortcut: "" },
+    CommandEntry { id: "workspace.openFolder", label: "File: Open Folder...", shortcut: "" },
     CommandEntry { id: "view.explorer", label: "View: Toggle Sidebar / Explorer", shortcut: "Ctrl+B" },
+    CommandEntry { id: "view.focusExplorer", label: "View: Focus Explorer", shortcut: "Alt+E" },
     CommandEntry { id: "view.search", label: "View: Global Search", shortcut: "Alt+S" },
     CommandEntry { id: "view.git", label: "View: Source Control (Git)", shortcut: "Alt+G" },
+    CommandEntry { id: "view.cyclePane", label: "View: Focus Next Pane", shortcut: "F6" },
     CommandEntry { id: "view.terminal", label: "View: Toggle Integrated Terminal", shortcut: "F4" },
-    CommandEntry { id: "view.theme", label: "Preferences: Color Theme", shortcut: "" },
+    CommandEntry { id: "view.layoutPreset", label: "View: Select Layout Preset...", shortcut: "Alt+P" },
+    CommandEntry { id: "view.layout", label: "View: Customize Layout...", shortcut: "Alt+L" },
+    CommandEntry { id: "view.theme", label: "Preferences: Color Theme", shortcut: "Alt+T" },
     CommandEntry { id: "edit.find", label: "Edit: Find in File", shortcut: "Ctrl+F" },
     CommandEntry { id: "edit.replace", label: "Edit: Find and Replace", shortcut: "Ctrl+H" },
     CommandEntry { id: "go.file", label: "Go to File (Quick Open)", shortcut: "Ctrl+P" },
@@ -123,8 +182,12 @@ pub struct TuiApp {
     pub should_quit: bool,
     pub dirty_ui: bool,
     pub theme: Theme,
+    theme_before_preview: Option<Theme>,
+    pub layout: TuiLayoutConfig,
+    layout_before_preview: Option<(TuiLayoutConfig, bool, bool)>,
     pub focus: FocusPane,
     pub layout_rects: LayoutRects,
+    pub mouse_drag: Option<MouseDrag>,
 
     // Tabs & editors
     pub tabs: Vec<TuiEditor>,
@@ -147,12 +210,22 @@ pub struct TuiApp {
     pub search_results: Vec<SearchMatch>,
     pub search_selected: usize,
 
-    // Git
+    // Git (non-blocking background refresh + multi-repo support)
+    pub git_repos: Vec<GitRepo>,
+    pub active_git_repo: usize,
     pub git_repo: Option<GitRepo>,
     pub git_status: GitStatus,
+    pub git_loading: bool,
     pub git_selected: usize,
+    pub git_scroll: usize,
     pub git_commit_msg: String,
     pub diff_view: Option<DiffView>,
+    git_gen: u64,
+    git_refresh_in_flight: bool,
+    git_status_tx: Sender<GitStatusResult>,
+    git_status_rx: Receiver<GitStatusResult>,
+    git_discover_tx: Sender<GitDiscoverResult>,
+    git_discover_rx: Receiver<GitDiscoverResult>,
 
     // In-file Find / Replace
     pub find_open: bool,
@@ -181,43 +254,39 @@ pub struct TuiApp {
     // Status bar notice / hover popup
     pub notice: Option<String>,
     pub hover_popup: Option<String>,
+
+    // Persisted session file path (injectable for isolated tests)
+    session_path: Option<PathBuf>,
 }
 
 impl TuiApp {
     pub fn new(cli_paths: Vec<PathBuf>) -> Self {
-        let mut root_dir: Option<PathBuf> = None;
-        let mut initial_files: Vec<PathBuf> = Vec::new();
+        Self::new_with_session_path(cli_paths, tui_session_path())
+    }
 
-        for p in cli_paths {
-            if p.is_dir() {
-                if root_dir.is_none() {
-                    root_dir = Some(p.canonicalize().unwrap_or(p));
-                }
-            } else {
-                let abs = if p.is_absolute() {
-                    p
-                } else {
-                    std::env::current_dir().map(|d| d.join(&p)).unwrap_or(p)
-                };
-                if root_dir.is_none() {
-                    if let Some(parent) = abs.parent() {
-                        if parent.is_dir() {
-                            root_dir = Some(parent.canonicalize().unwrap_or_else(|_| parent.to_path_buf()));
-                        }
-                    }
-                }
-                initial_files.push(abs);
-            }
-        }
+    pub fn new_with_session_path(
+        cli_paths: Vec<PathBuf>,
+        session_path: Option<PathBuf>,
+    ) -> Self {
+        let saved_session = session_path
+            .as_deref()
+            .and_then(TuiSessionState::load_from)
+            .unwrap_or_default();
 
-        if root_dir.is_none() {
-            root_dir = std::env::current_dir().ok();
-        }
+        let (root_dir, initial_files) = resolve_startup_paths(
+            cli_paths,
+            saved_session.workspace.as_deref(),
+            std::env::current_dir().ok(),
+        );
+        let theme = resolve_startup_theme(saved_session.color_theme.as_deref());
+        let layout = saved_session.layout.clamped();
 
         let file_tree = root_dir.as_deref().and_then(|r| FileTree::open(r).ok());
         let watcher = root_dir.as_deref().and_then(|r| WorkspaceWatcher::watch(r).ok());
         let git_repo = root_dir.as_deref().and_then(GitRepo::discover);
-        let git_status = git_repo.as_ref().map(GitRepo::status).unwrap_or_default();
+        let git_repos = git_repo.clone().into_iter().collect::<Vec<_>>();
+        let (git_status_tx, git_status_rx) = mpsc::channel();
+        let (git_discover_tx, git_discover_rx) = mpsc::channel();
 
         let mut tabs: Vec<TuiEditor> = initial_files
             .into_iter()
@@ -227,19 +296,27 @@ impl TuiApp {
             tabs.push(TuiEditor::open(None));
         }
 
+        let sidebar_open = file_tree.is_some() && layout.has_any_sidebar();
+        let sidebar_width = layout.left_width;
+        let terminal_height = layout.terminal_height;
+
         let mut app = Self {
             should_quit: false,
             dirty_ui: true,
-            theme: Theme::dark_plus(),
+            theme,
+            theme_before_preview: None,
+            layout,
+            layout_before_preview: None,
             focus: FocusPane::Editor,
             layout_rects: LayoutRects::default(),
+            mouse_drag: None,
             tabs,
             active_tab: 0,
             closed_tabs: Vec::new(),
             clipboard: String::new(),
-            sidebar_open: file_tree.is_some(),
+            sidebar_open,
             sidebar_tab: SidebarTab::Explorer,
-            sidebar_width: 28,
+            sidebar_width,
             file_tree,
             watcher,
             explorer_selected: 0,
@@ -248,17 +325,27 @@ impl TuiApp {
             search_query: String::new(),
             search_results: Vec::new(),
             search_selected: 0,
+            git_repos,
+            active_git_repo: 0,
             git_repo,
-            git_status,
+            git_status: GitStatus::default(),
+            git_loading: false,
             git_selected: 0,
+            git_scroll: 0,
             git_commit_msg: String::new(),
             diff_view: None,
+            git_gen: 1,
+            git_refresh_in_flight: false,
+            git_status_tx,
+            git_status_rx,
+            git_discover_tx,
+            git_discover_rx,
             find_open: false,
             find_with_replace: false,
             find_query: String::new(),
             replace_query: String::new(),
             terminal_open: false,
-            terminal_height: 12,
+            terminal_height,
             terminal: None,
             palette_mode: PaletteMode::Commands,
             palette_query: String::new(),
@@ -271,10 +358,131 @@ impl TuiApp {
             last_lsp_synced_version: 0,
             notice: None,
             hover_popup: None,
+            session_path,
         };
 
         app.refresh_active_decorations();
+        app.start_git_discovery(root_dir);
+        app.request_git_status_refresh();
+        app.save_session();
         app
+    }
+
+    pub fn save_session(&self) {
+        let Some(path) = self.session_path.as_deref() else {
+            return;
+        };
+        let state = TuiSessionState {
+            workspace: self.workspace_dir().map(Path::to_path_buf),
+            color_theme: Some(self.theme.name.clone()),
+            layout: self.layout,
+        };
+        state.save_to(path);
+    }
+
+    pub fn apply_layout_preset(&mut self, preset: TuiLayoutPreset) {
+        self.layout.apply_preset(preset);
+        self.sync_layout_state();
+        self.save_session();
+        self.notice = Some(format!("Layout: {}", preset.short_label()));
+    }
+
+    fn sync_layout_state(&mut self) {
+        self.layout = self.layout.clamped();
+        self.sidebar_width = self.layout.left_width;
+        self.terminal_height = self.layout.terminal_height;
+        if !self.layout.has_any_sidebar() {
+            self.sidebar_open = false;
+            if self.focus == FocusPane::Sidebar {
+                self.focus = FocusPane::Editor;
+            }
+        } else {
+            self.sidebar_open = self.file_tree.is_some();
+        }
+        if self.layout.terminal_position == TerminalPosition::Hidden {
+            self.terminal_open = false;
+            if self.focus == FocusPane::Terminal {
+                self.focus = FocusPane::Editor;
+            }
+        }
+    }
+
+    fn cycle_theme(&mut self, delta: isize) {
+        let themes = Theme::all_builtin();
+        if themes.is_empty() {
+            return;
+        }
+        let cur = themes
+            .iter()
+            .position(|t| t.name == self.theme.name)
+            .unwrap_or(0);
+        let len = themes.len() as isize;
+        let next = ((cur as isize + delta).rem_euclid(len)) as usize;
+        let chosen = themes[next].clone();
+        self.notice = Some(format!("Theme: {}", chosen.name));
+        self.theme = chosen;
+        self.save_session();
+    }
+
+    pub fn open_workspace(&mut self, root: PathBuf) {
+        if self.tabs.iter().any(TuiEditor::is_dirty) {
+            self.notice =
+                Some("Save or close unsaved files before opening another folder".to_string());
+            return;
+        }
+
+        let root = root.canonicalize().unwrap_or(root);
+        if !root.is_dir() {
+            self.notice = Some(format!("Folder not found: {}", root.display()));
+            return;
+        }
+
+        let tree = match FileTree::open(&root) {
+            Ok(tree) => tree,
+            Err(err) => {
+                self.notice = Some(format!("Open folder failed: {err}"));
+                return;
+            }
+        };
+
+        self.tabs = vec![TuiEditor::open(None)];
+        self.active_tab = 0;
+        self.closed_tabs.clear();
+        self.file_tree = Some(tree);
+        self.watcher = WorkspaceWatcher::watch(&root).ok();
+        self.explorer_selected = 0;
+        self.explorer_scroll = 0;
+        self.explorer_prompt = None;
+        self.sidebar_open = true;
+        self.search_query.clear();
+        self.search_results.clear();
+        self.search_selected = 0;
+        self.git_gen = self.git_gen.wrapping_add(1);
+        self.git_refresh_in_flight = false;
+        self.git_repo = GitRepo::discover(&root);
+        self.git_repos = self.git_repo.clone().into_iter().collect();
+        self.active_git_repo = 0;
+        self.git_status = GitStatus::default();
+        self.git_loading = false;
+        self.git_selected = 0;
+        self.git_scroll = 0;
+        self.git_commit_msg.clear();
+        self.diff_view = None;
+        self.find_open = false;
+        self.find_query.clear();
+        self.replace_query.clear();
+        self.terminal = None;
+        self.terminal_open = false;
+        self.lsp_clients.clear();
+        self.last_lsp_synced_version = 0;
+        self.hover_popup = None;
+        self.focus = FocusPane::Editor;
+        self.refresh_active_decorations();
+        self.start_git_discovery(Some(root.clone()));
+        self.request_git_status_refresh();
+        self.save_session();
+        self.notice = Some(format!("Opened folder: {}", root.display()));
+        memory::reclaim_memory();
     }
 
     pub fn workspace_dir(&self) -> Option<&Path> {
@@ -293,6 +501,41 @@ impl TuiApp {
     /// Returns `true` if UI state changed and needs a redraw.
     pub fn tick(&mut self, tick_count: u64) -> bool {
         let mut changed = false;
+
+        // Drain async Git repo discovery results without blocking UI.
+        while let Ok(res) = self.git_discover_rx.try_recv() {
+            if res.gen == self.git_gen && !res.repos.is_empty() {
+                let current_root = self.git_repo.as_ref().map(|r| r.root().to_path_buf());
+                self.git_repos = res.repos;
+                self.active_git_repo = current_root
+                    .as_deref()
+                    .and_then(|cur| self.git_repos.iter().position(|r| r.root() == cur))
+                    .unwrap_or(0);
+                self.git_repo = self.git_repos.get(self.active_git_repo).cloned();
+                self.request_git_status_refresh();
+                changed = true;
+            }
+        }
+
+        // Drain async Git status results without blocking UI.
+        while let Ok(res) = self.git_status_rx.try_recv() {
+            if res.gen == self.git_gen {
+                self.git_refresh_in_flight = false;
+                if res.repo_idx == self.active_git_repo {
+                    self.git_status = res.status;
+                    self.git_loading = false;
+                    let total = self.git_status.staged.len() + self.git_status.unstaged.len();
+                    if total == 0 {
+                        self.git_selected = 0;
+                        self.git_scroll = 0;
+                    } else {
+                        self.git_selected = self.git_selected.min(total - 1);
+                        self.ensure_git_selected_visible();
+                    }
+                    changed = true;
+                }
+            }
+        }
 
         // Reap exited terminal and poll PTY output only when visible.
         if let Some(term) = &self.terminal {
@@ -409,6 +652,10 @@ impl TuiApp {
                 self.toggle_sidebar();
                 return;
             }
+            (false, false, true, KeyCode::Char('e')) => {
+                self.focus_explorer();
+                return;
+            }
             (false, false, true, KeyCode::Char('s')) => {
                 self.sidebar_open = true;
                 self.sidebar_tab = SidebarTab::Search;
@@ -416,14 +663,27 @@ impl TuiApp {
                 return;
             }
             (false, false, true, KeyCode::Char('g')) => {
-                self.sidebar_open = true;
-                self.sidebar_tab = SidebarTab::Git;
-                self.refresh_git_status();
-                self.focus = FocusPane::Sidebar;
+                self.focus_git_sidebar();
+                return;
+            }
+            (false, false, false, KeyCode::F(6)) => {
+                self.cycle_focus_pane();
                 return;
             }
             (false, false, false, KeyCode::F(4)) | (true, false, false, KeyCode::Char('`')) => {
                 self.toggle_terminal();
+                return;
+            }
+            (false, false, true, KeyCode::Char('p')) => {
+                self.open_palette(PaletteMode::LayoutPicker);
+                return;
+            }
+            (false, false, true, KeyCode::Char('l')) => {
+                self.open_palette(PaletteMode::LayoutConfig);
+                return;
+            }
+            (false, false, true, KeyCode::Char('t')) => {
+                self.open_palette(PaletteMode::ThemePicker);
                 return;
             }
             (true, false, false, KeyCode::Char('n')) => {
@@ -501,36 +761,282 @@ impl TuiApp {
     }
 
     pub fn handle_mouse(&mut self, mouse: MouseEvent) {
-        self.dirty_ui = true;
         let col = mouse.column;
         let row = mouse.row;
         let rects = self.layout_rects;
 
         match mouse.kind {
+            MouseEventKind::Moved => return,
+            MouseEventKind::Drag(btn) => {
+                let Some(drag) = self.mouse_drag else {
+                    if self.forward_terminal_mouse(
+                        TermMouseKind::Drag(map_mouse_button(btn)),
+                        col,
+                        row,
+                        mouse.modifiers,
+                    ) {
+                        self.dirty_ui = true;
+                    }
+                    return;
+                };
+                if btn != MouseButton::Left {
+                    return;
+                }
+                self.dirty_ui = true;
+                match drag {
+                    MouseDrag::ResizeLeft => {
+                        let new_w = col.saturating_sub(rects.workspace_area.x);
+                        self.layout.set_left_width(new_w);
+                        self.sidebar_width = self.layout.left_width;
+                    }
+                    MouseDrag::ResizeRight => {
+                        let ws_right = rects
+                            .workspace_area
+                            .x
+                            .saturating_add(rects.workspace_area.width);
+                        let new_w = ws_right.saturating_sub(col.saturating_add(1));
+                        self.layout.set_right_width(new_w);
+                    }
+                    MouseDrag::ResizeTerminalBottom => {
+                        let ws_bottom = rects
+                            .workspace_area
+                            .y
+                            .saturating_add(rects.workspace_area.height);
+                        let new_h = ws_bottom.saturating_sub(row.saturating_add(1));
+                        self.layout.set_terminal_height(new_h);
+                        self.terminal_height = self.layout.terminal_height;
+                    }
+                    MouseDrag::ResizeTerminalRight => {
+                        let term_right = rects.terminal.x.saturating_add(rects.terminal.width);
+                        let new_w = term_right.saturating_sub(col.saturating_add(1));
+                        self.layout.set_terminal_width(new_w);
+                    }
+                    MouseDrag::MovePanel {
+                        panel,
+                        start_col,
+                        start_row,
+                        mut moved,
+                        ..
+                    } => {
+                        let dist = col.abs_diff(start_col) + row.abs_diff(start_row);
+                        if dist >= 3 {
+                            moved = true;
+                        }
+                        self.mouse_drag = Some(MouseDrag::MovePanel {
+                            panel,
+                            start_col,
+                            start_row,
+                            cur_col: col,
+                            cur_row: row,
+                            moved,
+                        });
+                    }
+                }
+                return;
+            }
+            MouseEventKind::Up(btn) => {
+                let Some(drag) = (if btn == MouseButton::Left {
+                    self.mouse_drag.take()
+                } else {
+                    None
+                }) else {
+                    if self.forward_terminal_mouse(
+                        TermMouseKind::Up(map_mouse_button(btn)),
+                        col,
+                        row,
+                        mouse.modifiers,
+                    ) {
+                        self.dirty_ui = true;
+                    }
+                    return;
+                };
+                self.dirty_ui = true;
+                match drag {
+                    MouseDrag::ResizeLeft
+                    | MouseDrag::ResizeRight
+                    | MouseDrag::ResizeTerminalBottom
+                    | MouseDrag::ResizeTerminalRight => {
+                        self.save_session();
+                    }
+                    MouseDrag::MovePanel {
+                        panel,
+                        cur_col,
+                        moved,
+                        ..
+                    } => {
+                        if !moved {
+                            match panel {
+                                DraggablePanel::Git => {
+                                    if self.git_repos.len() > 1 {
+                                        self.cycle_git_repo(1);
+                                    } else {
+                                        self.refresh_git_status();
+                                    }
+                                }
+                                DraggablePanel::Explorer => {
+                                    self.sidebar_tab = if rects.git_sidebar.width > 0 {
+                                        match self.sidebar_tab {
+                                            SidebarTab::Explorer => SidebarTab::Search,
+                                            _ => SidebarTab::Explorer,
+                                        }
+                                    } else {
+                                        match self.sidebar_tab {
+                                            SidebarTab::Explorer => SidebarTab::Search,
+                                            SidebarTab::Search => SidebarTab::Git,
+                                            SidebarTab::Git => SidebarTab::Explorer,
+                                        }
+                                    };
+                                    if self.sidebar_tab == SidebarTab::Git {
+                                        self.refresh_git_status();
+                                    }
+                                }
+                                DraggablePanel::Terminal => {
+                                    self.focus = FocusPane::Terminal;
+                                }
+                            }
+                        } else {
+                            let ws = rects.workspace_area;
+                            match panel {
+                                DraggablePanel::Explorer => {
+                                    let target = if cur_col < ws.x + ws.width / 2 {
+                                        PanelPosition::Left
+                                    } else {
+                                        PanelPosition::Right
+                                    };
+                                    self.layout.set_explorer_position(target);
+                                    self.sync_layout_state();
+                                    self.save_session();
+                                    self.notice = Some(format!(
+                                        "Moved Explorer to {}",
+                                        target.label()
+                                    ));
+                                }
+                                DraggablePanel::Git => {
+                                    let target = if cur_col < ws.x + ws.width / 2 {
+                                        PanelPosition::Left
+                                    } else {
+                                        PanelPosition::Right
+                                    };
+                                    self.layout.set_git_position(target);
+                                    self.sync_layout_state();
+                                    self.save_session();
+                                    self.notice =
+                                        Some(format!("Moved Git to {}", target.label()));
+                                }
+                                DraggablePanel::Terminal => {
+                                    let target = if cur_col >= ws.x + (ws.width * 2) / 3 {
+                                        TerminalPosition::Right
+                                    } else {
+                                        TerminalPosition::Bottom
+                                    };
+                                    self.layout.set_terminal_position(target);
+                                    self.sync_layout_state();
+                                    self.save_session();
+                                    self.notice =
+                                        Some(format!("Moved Terminal to {}", target.label()));
+                                }
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        self.dirty_ui = true;
+
+        match mouse.kind {
+            MouseEventKind::Down(btn @ (MouseButton::Middle | MouseButton::Right)) => {
+                if self.focus == FocusPane::Palette || self.focus == FocusPane::ConfirmClose {
+                    return;
+                }
+                if self.terminal_open && contains(rects.terminal, col, row) {
+                    self.focus = FocusPane::Terminal;
+                    self.forward_terminal_mouse(
+                        TermMouseKind::Down(map_mouse_button(btn)),
+                        col,
+                        row,
+                        mouse.modifiers,
+                    );
+                }
+            }
             MouseEventKind::Down(MouseButton::Left) => {
                 if self.focus == FocusPane::Palette || self.focus == FocusPane::ConfirmClose {
                     return;
                 }
+                // Check resize dividers first.
+                if contains(rects.left_resize, col, row) {
+                    self.mouse_drag = Some(MouseDrag::ResizeLeft);
+                    return;
+                }
+                if contains(rects.right_resize, col, row) {
+                    self.mouse_drag = Some(MouseDrag::ResizeRight);
+                    return;
+                }
+                if contains(rects.terminal_resize, col, row) {
+                    self.mouse_drag = Some(match self.layout.terminal_position {
+                        TerminalPosition::Right => MouseDrag::ResizeTerminalRight,
+                        _ => MouseDrag::ResizeTerminalBottom,
+                    });
+                    return;
+                }
+
                 if contains(rects.tab_bar, col, row) {
                     self.handle_tab_bar_click(col);
+                } else if self.sidebar_open && contains(rects.git_sidebar, col, row) {
+                    self.focus = FocusPane::Sidebar;
+                    self.sidebar_tab = SidebarTab::Git;
+                    let rel_row = row.saturating_sub(rects.git_sidebar.y);
+                    if rel_row == 0 {
+                        self.mouse_drag = Some(MouseDrag::MovePanel {
+                            panel: DraggablePanel::Git,
+                            start_col: col,
+                            start_row: row,
+                            cur_col: col,
+                            cur_row: row,
+                            moved: false,
+                        });
+                    } else {
+                        self.handle_git_row_click(rel_row.saturating_sub(1) as usize);
+                    }
                 } else if self.sidebar_open && contains(rects.sidebar, col, row) {
                     self.focus = FocusPane::Sidebar;
                     let rel_row = row.saturating_sub(rects.sidebar.y);
                     if rel_row == 0 {
-                        // Cycle sidebar tab on header click.
-                        self.sidebar_tab = match self.sidebar_tab {
-                            SidebarTab::Explorer => SidebarTab::Search,
-                            SidebarTab::Search => SidebarTab::Git,
-                            SidebarTab::Git => SidebarTab::Explorer,
-                        };
-                        if self.sidebar_tab == SidebarTab::Git {
-                            self.refresh_git_status();
-                        }
+                        self.mouse_drag = Some(MouseDrag::MovePanel {
+                            panel: DraggablePanel::Explorer,
+                            start_col: col,
+                            start_row: row,
+                            cur_col: col,
+                            cur_row: row,
+                            moved: false,
+                        });
                     } else {
+                        if rects.git_sidebar.width > 0 && self.sidebar_tab == SidebarTab::Git {
+                            self.sidebar_tab = SidebarTab::Explorer;
+                        }
                         self.handle_sidebar_row_click(rel_row.saturating_sub(1) as usize);
                     }
                 } else if self.terminal_open && contains(rects.terminal, col, row) {
                     self.focus = FocusPane::Terminal;
+                    if row == rects.terminal.y {
+                        self.mouse_drag = Some(MouseDrag::MovePanel {
+                            panel: DraggablePanel::Terminal,
+                            start_col: col,
+                            start_row: row,
+                            cur_col: col,
+                            cur_row: row,
+                            moved: false,
+                        });
+                    } else {
+                        self.forward_terminal_mouse(
+                            TermMouseKind::Down(MouseButtonCode::Left),
+                            col,
+                            row,
+                            mouse.modifiers,
+                        );
+                    }
                 } else if contains(rects.editor, col, row) {
                     self.focus = FocusPane::Editor;
                     if self.diff_view.is_none() {
@@ -549,11 +1055,24 @@ impl TuiApp {
                 }
             }
             MouseEventKind::ScrollUp => {
-                if self.sidebar_open && contains(rects.sidebar, col, row) {
-                    self.explorer_scroll = self.explorer_scroll.saturating_sub(3);
+                if self.sidebar_open && contains(rects.git_sidebar, col, row) {
+                    self.git_scroll = self.git_scroll.saturating_sub(3);
+                } else if self.sidebar_open && contains(rects.sidebar, col, row) {
+                    if self.sidebar_tab == SidebarTab::Git {
+                        self.git_scroll = self.git_scroll.saturating_sub(3);
+                    } else {
+                        self.explorer_scroll = self.explorer_scroll.saturating_sub(3);
+                    }
                 } else if self.terminal_open && contains(rects.terminal, col, row) {
-                    if let Some(term) = &mut self.terminal {
-                        term.scroll_by(3);
+                    if !self.forward_terminal_mouse(
+                        TermMouseKind::Down(MouseButtonCode::WheelUp),
+                        col,
+                        row,
+                        mouse.modifiers,
+                    ) {
+                        if let Some(term) = &mut self.terminal {
+                            term.scroll_by(3);
+                        }
                     }
                 } else if let Some(diff) = &mut self.diff_view {
                     diff.scroll = diff.scroll.saturating_sub(3);
@@ -562,14 +1081,39 @@ impl TuiApp {
                 }
             }
             MouseEventKind::ScrollDown => {
-                if self.sidebar_open && contains(rects.sidebar, col, row) {
-                    self.explorer_scroll = self.explorer_scroll.saturating_add(3);
+                if self.sidebar_open && contains(rects.git_sidebar, col, row) {
+                    let max_scroll = self
+                        .git_status
+                        .staged
+                        .len()
+                        .saturating_add(self.git_status.unstaged.len())
+                        .saturating_sub(1);
+                    self.git_scroll = (self.git_scroll + 3).min(max_scroll);
+                } else if self.sidebar_open && contains(rects.sidebar, col, row) {
+                    if self.sidebar_tab == SidebarTab::Git {
+                        let max_scroll = self
+                            .git_status
+                            .staged
+                            .len()
+                            .saturating_add(self.git_status.unstaged.len())
+                            .saturating_sub(1);
+                        self.git_scroll = (self.git_scroll + 3).min(max_scroll);
+                    } else {
+                        self.explorer_scroll = self.explorer_scroll.saturating_add(3);
+                    }
                 } else if self.terminal_open && contains(rects.terminal, col, row) {
-                    if let Some(term) = &mut self.terminal {
-                        term.scroll_by(-3);
+                    if !self.forward_terminal_mouse(
+                        TermMouseKind::Down(MouseButtonCode::WheelDown),
+                        col,
+                        row,
+                        mouse.modifiers,
+                    ) {
+                        if let Some(term) = &mut self.terminal {
+                            term.scroll_by(-3);
+                        }
                     }
                 } else if let Some(diff) = &mut self.diff_view {
-                    let max_scroll = diff.lines.len().saturating_sub(1);
+                    let max_scroll = diff.rows.len().saturating_sub(1);
                     diff.scroll = (diff.scroll + 3).min(max_scroll);
                 } else if let Some(ed) = self.active_editor_mut() {
                     let max_scroll = ed.buffer.line_count().saturating_sub(1);
@@ -588,6 +1132,36 @@ impl TuiApp {
         let digits = lines.max(1).ilog10() as u16 + 1;
         // 1 diag + digits + 1 space + 1 git bar + 1 space
         digits.max(3) + 4
+    }
+
+    fn forward_terminal_mouse(
+        &mut self,
+        kind: TermMouseKind,
+        col: u16,
+        row: u16,
+        modifiers: KeyModifiers,
+    ) -> bool {
+        let rects = self.layout_rects;
+        if !self.terminal_open
+            || !contains(rects.terminal, col, row)
+            || row <= rects.terminal.y
+        {
+            return false;
+        }
+        let term_row = row - (rects.terminal.y + 1);
+        let term_col = col - rects.terminal.x;
+        let mods = TermMouseModifiers {
+            shift: modifiers.contains(KeyModifiers::SHIFT),
+            alt: modifiers.contains(KeyModifiers::ALT),
+            ctrl: modifiers.contains(KeyModifiers::CONTROL),
+        };
+        if let Some(term) = &mut self.terminal {
+            if let Some(seq) = term.encode_mouse(kind, term_row, term_col, mods) {
+                let _ = term.write_input(&seq);
+                return true;
+            }
+        }
+        false
     }
 
     fn handle_tab_bar_click(&mut self, col: u16) {
@@ -642,9 +1216,84 @@ impl TuiApp {
                 }
             }
             SidebarTab::Git => {
-                self.git_selected = rel_idx;
-                self.open_selected_git_diff();
+                self.handle_git_row_click(rel_idx);
             }
+        }
+    }
+
+    fn handle_git_row_click(&mut self, rel_idx: usize) {
+        // Row 0 is branch/repo header, row 1 is commit message input, files start at row 2.
+        match rel_idx {
+            0 => {
+                if self.git_repos.len() > 1 {
+                    self.cycle_git_repo(1);
+                } else {
+                    self.refresh_git_status();
+                }
+            }
+            1 => {
+                self.focus = FocusPane::GitCommitInput;
+            }
+            row => {
+                let idx = self.git_scroll + (row - 2);
+                let total = self.git_status.staged.len() + self.git_status.unstaged.len();
+                if idx < total {
+                    self.git_selected = idx;
+                    self.ensure_git_selected_visible();
+                    self.open_selected_git_diff();
+                }
+            }
+        }
+    }
+
+    pub fn handle_paste(&mut self, text: &str) {
+        self.dirty_ui = true;
+        match self.focus {
+            FocusPane::Editor => {
+                if let Some(ed) = self.active_editor_mut() {
+                    ed.insert_text(text);
+                }
+                self.ensure_active_cursor_visible();
+            }
+            FocusPane::Terminal => {
+                if let Some(term) = &mut self.terminal {
+                    let _ = term.write_input(text.as_bytes());
+                }
+            }
+            FocusPane::Palette => {
+                if self.palette_mode != PaletteMode::LayoutConfig {
+                    self.palette_query
+                        .push_str(&text.replace(['\r', '\n'], ""));
+                    self.palette_selected = 0;
+                    self.preview_selected_palette_item();
+                }
+            }
+            FocusPane::SearchInput => {
+                self.search_query
+                    .push_str(&text.replace(['\r', '\n'], ""));
+                self.run_global_search();
+            }
+            FocusPane::GitCommitInput => {
+                self.git_commit_msg
+                    .push_str(&text.replace(['\r', '\n'], " "));
+            }
+            FocusPane::FindInput => {
+                self.find_query.push_str(&text.replace(['\r', '\n'], ""));
+                let q = self.find_query.clone();
+                if let Some(ed) = self.active_editor_mut() {
+                    ed.update_find(&q);
+                }
+            }
+            FocusPane::ReplaceInput => {
+                self.replace_query
+                    .push_str(&text.replace(['\r', '\n'], ""));
+            }
+            FocusPane::ExplorerPrompt => {
+                if let Some(prompt) = &mut self.explorer_prompt {
+                    prompt.value.push_str(&text.replace(['\r', '\n'], ""));
+                }
+            }
+            _ => {}
         }
     }
 
@@ -653,7 +1302,7 @@ impl TuiApp {
     fn handle_editor_key(&mut self, key: KeyEvent) {
         if self.diff_view.is_some() {
             match key.code {
-                KeyCode::Esc => self.close_diff(),
+                KeyCode::Esc | KeyCode::Char('q') => self.close_diff(),
                 KeyCode::Up | KeyCode::Char('k') => {
                     if let Some(d) = &mut self.diff_view {
                         d.scroll = d.scroll.saturating_sub(1);
@@ -661,7 +1310,7 @@ impl TuiApp {
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
                     if let Some(d) = &mut self.diff_view {
-                        d.scroll = (d.scroll + 1).min(d.lines.len().saturating_sub(1));
+                        d.scroll = (d.scroll + 1).min(d.rows.len().saturating_sub(1));
                     }
                 }
                 KeyCode::PageUp => {
@@ -671,7 +1320,7 @@ impl TuiApp {
                 }
                 KeyCode::PageDown => {
                     if let Some(d) = &mut self.diff_view {
-                        d.scroll = (d.scroll + 20).min(d.lines.len().saturating_sub(1));
+                        d.scroll = (d.scroll + 20).min(d.rows.len().saturating_sub(1));
                     }
                 }
                 _ => {}
@@ -1143,13 +1792,24 @@ impl TuiApp {
     fn handle_git_sidebar_key(&mut self, key: KeyEvent) {
         let total = self.git_status.staged.len() + self.git_status.unstaged.len();
         match key.code {
+            KeyCode::Esc => {
+                self.focus = FocusPane::Editor;
+            }
             KeyCode::Up | KeyCode::Char('k') => {
                 self.git_selected = self.git_selected.saturating_sub(1);
+                self.ensure_git_selected_visible();
             }
             KeyCode::Down | KeyCode::Char('j') => {
                 if total > 0 {
                     self.git_selected = (self.git_selected + 1).min(total - 1);
+                    self.ensure_git_selected_visible();
                 }
+            }
+            KeyCode::Char('[') => {
+                self.cycle_git_repo(-1);
+            }
+            KeyCode::Char(']') => {
+                self.cycle_git_repo(1);
             }
             KeyCode::Enter => {
                 self.open_selected_git_diff();
@@ -1222,14 +1882,17 @@ impl TuiApp {
             .map(|(staged, e)| (*staged, (*e).clone()));
         if let (Some((staged, entry)), Some(repo)) = (item, &self.git_repo) {
             let text = repo.diff_file(&entry, staged);
-            let lines: Vec<String> = text.lines().map(ToOwned::to_owned).collect();
+            let rows = side_by_side_diff(&text);
+            let file_name = entry.file_name().to_string();
             self.diff_view = Some(DiffView {
                 title: format!(
                     "{} ({})",
-                    entry.path,
-                    if staged { "staged" } else { "working tree" }
+                    file_name,
+                    if staged { "Index" } else { "Working Tree" }
                 ),
-                lines,
+                file_name,
+                staged,
+                rows,
                 scroll: 0,
             });
             self.focus = FocusPane::Editor;
@@ -1242,13 +1905,143 @@ impl TuiApp {
     }
 
     pub fn refresh_git_status(&mut self) {
+        self.request_git_status_refresh();
+    }
+
+    fn start_git_discovery(&mut self, root_dir: Option<PathBuf>) {
+        let Some(root) = root_dir else {
+            return;
+        };
+        let tx = self.git_discover_tx.clone();
+        let gen = self.git_gen;
+        let _ = thread::Builder::new()
+            .name("tui-git-discover".to_string())
+            .spawn(move || {
+                let repos = GitRepo::discover_all(&root);
+                let _ = tx.send(GitDiscoverResult { gen, repos });
+            });
+    }
+
+    pub fn request_git_status_refresh(&mut self) {
+        let Some(repo) = self.git_repo.clone() else {
+            self.git_loading = false;
+            return;
+        };
+        if self.git_refresh_in_flight {
+            return;
+        }
+        self.git_refresh_in_flight = true;
+        if self.git_status.branch.is_empty()
+            && self.git_status.staged.is_empty()
+            && self.git_status.unstaged.is_empty()
+        {
+            self.git_loading = true;
+        }
+        let tx = self.git_status_tx.clone();
+        let gen = self.git_gen;
+        let repo_idx = self.active_git_repo;
+        let _ = thread::Builder::new()
+            .name("tui-git-status".to_string())
+            .spawn(move || {
+                let status = repo.status();
+                let _ = tx.send(GitStatusResult {
+                    gen,
+                    repo_idx,
+                    status,
+                });
+            });
+    }
+
+    pub fn cycle_git_repo(&mut self, delta: isize) {
+        if self.git_repos.len() <= 1 {
+            return;
+        }
+        let len = self.git_repos.len() as isize;
+        let next = ((self.active_git_repo as isize + delta).rem_euclid(len)) as usize;
+        self.active_git_repo = next;
+        self.git_repo = self.git_repos.get(next).cloned();
+        self.git_status = GitStatus::default();
+        self.git_selected = 0;
+        self.git_scroll = 0;
+        self.git_refresh_in_flight = false;
+        self.request_git_status_refresh();
         if let Some(repo) = &self.git_repo {
-            self.git_status = repo.status();
-            let total = self.git_status.staged.len() + self.git_status.unstaged.len();
-            if total == 0 {
-                self.git_selected = 0;
-            } else {
-                self.git_selected = self.git_selected.min(total - 1);
+            let name = repo
+                .root()
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("repo");
+            self.notice = Some(format!("Git repo: {name}"));
+        }
+    }
+
+    fn ensure_git_selected_visible(&mut self) {
+        let git_h = if self.layout_rects.git_sidebar.height > 0 {
+            self.layout_rects.git_sidebar.height
+        } else {
+            self.layout_rects.sidebar.height
+        };
+        // Header (1) + branch (1) + commit msg (1) + bottom hint (1) = 4 reserved rows.
+        let vis_h = git_h.saturating_sub(4).max(1) as usize;
+        if self.git_selected < self.git_scroll {
+            self.git_scroll = self.git_selected;
+        } else if self.git_selected >= self.git_scroll + vis_h {
+            self.git_scroll = self.git_selected + 1 - vis_h;
+        }
+    }
+
+    fn focus_explorer(&mut self) {
+        if self.layout.explorer == PanelPosition::Hidden {
+            self.layout.set_explorer_position(PanelPosition::Left);
+            self.save_session();
+        }
+        self.sidebar_open = true;
+        self.sidebar_tab = SidebarTab::Explorer;
+        self.focus = FocusPane::Sidebar;
+    }
+
+    fn focus_git_sidebar(&mut self) {
+        if !self.layout.has_any_sidebar() {
+            self.layout.set_git_position(PanelPosition::Right);
+            self.save_session();
+        }
+        self.sidebar_open = true;
+        self.sidebar_tab = SidebarTab::Git;
+        self.focus = FocusPane::Sidebar;
+        self.refresh_git_status();
+    }
+
+    fn cycle_focus_pane(&mut self) {
+        let has_explorer =
+            self.sidebar_open && self.layout.explorer != PanelPosition::Hidden;
+        let has_git = self.sidebar_open
+            && (self.layout.git != PanelPosition::Hidden || has_explorer);
+
+        match self.focus {
+            FocusPane::Editor => {
+                if has_explorer {
+                    self.sidebar_tab = SidebarTab::Explorer;
+                    self.focus = FocusPane::Sidebar;
+                } else if has_git {
+                    self.sidebar_tab = SidebarTab::Git;
+                    self.focus = FocusPane::Sidebar;
+                    self.refresh_git_status();
+                } else if self.terminal_open {
+                    self.focus = FocusPane::Terminal;
+                }
+            }
+            FocusPane::Sidebar => {
+                if self.sidebar_tab != SidebarTab::Git && has_git {
+                    self.sidebar_tab = SidebarTab::Git;
+                    self.refresh_git_status();
+                } else if self.terminal_open {
+                    self.focus = FocusPane::Terminal;
+                } else {
+                    self.focus = FocusPane::Editor;
+                }
+            }
+            _ => {
+                self.focus = FocusPane::Editor;
             }
         }
     }
@@ -1347,6 +2140,10 @@ impl TuiApp {
                 self.focus = FocusPane::Editor;
             }
         } else {
+            if self.layout.terminal_position == TerminalPosition::Hidden {
+                self.layout.set_terminal_position(TerminalPosition::Bottom);
+                self.save_session();
+            }
             if self.terminal.is_none() {
                 let cwd = self.workspace_dir().map(Path::to_path_buf);
                 match TerminalSession::spawn(cwd.as_deref(), self.terminal_height.max(4), 80) {
@@ -1456,12 +2253,39 @@ impl TuiApp {
                 }
                 self.palette_problems = all;
             }
+            PaletteMode::ThemePicker => {
+                self.theme_before_preview = Some(self.theme.clone());
+                if let Some(idx) = Theme::all_builtin()
+                    .iter()
+                    .position(|t| t.name == self.theme.name)
+                {
+                    self.palette_selected = idx;
+                }
+            }
+            PaletteMode::LayoutPicker => {
+                self.layout_before_preview =
+                    Some((self.layout, self.sidebar_open, self.terminal_open));
+                self.palette_selected = TuiLayoutPreset::SELECTABLE
+                    .iter()
+                    .position(|p| *p == self.layout.preset)
+                    .unwrap_or(TuiLayoutPreset::SELECTABLE.len());
+            }
             _ => {}
         }
         self.focus = FocusPane::Palette;
     }
 
     fn close_palette(&mut self) {
+        if let Some(prev) = self.theme_before_preview.take() {
+            self.theme = prev;
+        }
+        if let Some((prev_layout, prev_sb, prev_term)) = self.layout_before_preview.take() {
+            self.layout = prev_layout;
+            self.sidebar_open = prev_sb;
+            self.terminal_open = prev_term;
+            self.sidebar_width = prev_layout.left_width;
+            self.terminal_height = prev_layout.terminal_height;
+        }
         self.palette_query.clear();
         self.palette_files.clear();
         self.palette_files.shrink_to_fit();
@@ -1471,6 +2295,108 @@ impl TuiApp {
         self.palette_problems.shrink_to_fit();
         self.focus = FocusPane::Editor;
         memory::reclaim_memory();
+    }
+
+    fn preview_selected_palette_item(&mut self) {
+        match self.palette_mode {
+            PaletteMode::ThemePicker => {
+                let q = self.palette_query.to_lowercase();
+                if let Some(theme) = Theme::all_builtin()
+                    .into_iter()
+                    .filter(|t| q.is_empty() || t.name.to_lowercase().contains(&q))
+                    .nth(self.palette_selected)
+                {
+                    self.theme = theme;
+                }
+            }
+            PaletteMode::LayoutPicker => {
+                let q = self.palette_query.to_lowercase();
+                let preset = TuiLayoutPreset::SELECTABLE
+                    .iter()
+                    .copied()
+                    .filter(|p| q.is_empty() || p.label().to_lowercase().contains(&q))
+                    .nth(self.palette_selected);
+                if let Some(p) = preset {
+                    self.layout.apply_preset(p);
+                    self.sync_layout_state();
+                } else if let Some((prev_layout, prev_sb, prev_term)) = self.layout_before_preview {
+                    self.layout = prev_layout;
+                    self.sidebar_open = prev_sb;
+                    self.terminal_open = prev_term;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn adjust_layout_option(&mut self, row: usize, dir: i16) {
+        match row {
+            0 => {
+                let next = if dir >= 0 {
+                    self.layout.preset.next_selectable()
+                } else {
+                    self.layout.preset.prev_selectable()
+                };
+                self.apply_layout_preset(next);
+            }
+            1 => {
+                let next = if dir >= 0 {
+                    self.layout.explorer.next()
+                } else {
+                    self.layout.explorer.prev()
+                };
+                self.layout.set_explorer_position(next);
+                self.sync_layout_state();
+                self.save_session();
+            }
+            2 => {
+                let next = if dir >= 0 {
+                    self.layout.git.next()
+                } else {
+                    self.layout.git.prev()
+                };
+                self.layout.set_git_position(next);
+                self.sync_layout_state();
+                self.save_session();
+            }
+            3 => {
+                self.layout.adjust_left_width(dir * 2);
+                self.sync_layout_state();
+                self.save_session();
+            }
+            4 => {
+                self.layout.adjust_right_width(dir * 2);
+                self.sync_layout_state();
+                self.save_session();
+            }
+            5 => {
+                let next = if dir >= 0 {
+                    self.layout.terminal_position.next()
+                } else {
+                    self.layout.terminal_position.prev()
+                };
+                self.layout.set_terminal_position(next);
+                self.sync_layout_state();
+                self.save_session();
+            }
+            6 => {
+                self.layout.adjust_terminal_size(dir * 2);
+                self.sync_layout_state();
+                self.save_session();
+            }
+            7 => {
+                self.layout.toggle_tab_bar();
+                self.save_session();
+            }
+            8 => {
+                self.layout.toggle_status_bar();
+                self.save_session();
+            }
+            9 => {
+                self.cycle_theme(if dir >= 0 { 1 } else { -1 });
+            }
+            _ => {}
+        }
     }
 
     pub fn filtered_palette_items(&self) -> Vec<(String, String)> {
@@ -1501,6 +2427,10 @@ impl TuiApp {
                 format!("Save file as: {}", self.palette_query),
                 "Enter".to_string(),
             )],
+            PaletteMode::OpenFolder => vec![(
+                format!("Open folder: {}", self.palette_query),
+                "Enter".to_string(),
+            )],
             PaletteMode::GoToSymbol => self
                 .palette_symbols
                 .iter()
@@ -1520,25 +2450,152 @@ impl TuiApp {
                     (d.message.clone(), format!("{name}:{}", d.line + 1))
                 })
                 .collect(),
-            PaletteMode::ThemePicker => Theme::all_builtin()
-                .into_iter()
-                .filter(|t| q.is_empty() || t.name.to_lowercase().contains(&q))
-                .map(|t| (t.name, String::new()))
-                .collect(),
+            PaletteMode::ThemePicker => {
+                let active_name = self
+                    .theme_before_preview
+                    .as_ref()
+                    .map(|t| t.name.as_str())
+                    .unwrap_or(self.theme.name.as_str());
+                Theme::all_builtin()
+                    .into_iter()
+                    .filter(|t| q.is_empty() || t.name.to_lowercase().contains(&q))
+                    .map(|t| {
+                        let tag = if t.name == active_name {
+                            "(active)".to_string()
+                        } else {
+                            String::new()
+                        };
+                        (t.name, tag)
+                    })
+                    .collect()
+            }
+            PaletteMode::LayoutPicker => {
+                let active_preset = self
+                    .layout_before_preview
+                    .map(|(l, _, _)| l.preset)
+                    .unwrap_or(self.layout.preset);
+                let mut items: Vec<(String, String)> = TuiLayoutPreset::SELECTABLE
+                    .iter()
+                    .copied()
+                    .filter(|p| q.is_empty() || p.label().to_lowercase().contains(&q))
+                    .map(|p| {
+                        let tag = if p == active_preset {
+                            "(active)".to_string()
+                        } else {
+                            String::new()
+                        };
+                        (p.label().to_string(), tag)
+                    })
+                    .collect();
+                if q.is_empty() || "customize layout...".contains(&q) {
+                    items.push(("Customize Layout...".to_string(), "Alt+L".to_string()));
+                }
+                items
+            }
+            PaletteMode::LayoutConfig => {
+                let term_size = match self.layout.terminal_position {
+                    TerminalPosition::Right => format!("< {} cols >", self.layout.terminal_width),
+                    TerminalPosition::Bottom | TerminalPosition::Hidden => {
+                        format!("< {} rows >", self.layout.terminal_height)
+                    }
+                };
+                vec![
+                    (
+                        "Layout Preset".to_string(),
+                        format!("< {} >", self.layout.preset.short_label()),
+                    ),
+                    (
+                        "Explorer Position".to_string(),
+                        format!("< {} >", self.layout.explorer.label()),
+                    ),
+                    (
+                        "Git Position".to_string(),
+                        format!("< {} >", self.layout.git.label()),
+                    ),
+                    (
+                        "Left Sidebar Width".to_string(),
+                        format!("< {} cols >", self.layout.left_width),
+                    ),
+                    (
+                        "Right Sidebar Width".to_string(),
+                        format!("< {} cols >", self.layout.right_width),
+                    ),
+                    (
+                        "Terminal Position".to_string(),
+                        format!("< {} >", self.layout.terminal_position.label()),
+                    ),
+                    ("Terminal Size".to_string(), term_size),
+                    (
+                        "Tab Bar".to_string(),
+                        format!(
+                            "< {} >",
+                            if self.layout.show_tab_bar {
+                                "Shown"
+                            } else {
+                                "Hidden"
+                            }
+                        ),
+                    ),
+                    (
+                        "Status Bar".to_string(),
+                        format!(
+                            "< {} >",
+                            if self.layout.show_status_bar {
+                                "Shown"
+                            } else {
+                                "Hidden"
+                            }
+                        ),
+                    ),
+                    (
+                        "Color Theme".to_string(),
+                        format!("< {} >", self.theme.name),
+                    ),
+                ]
+            }
         }
     }
 
     fn handle_palette_key(&mut self, key: KeyEvent) {
         let count = self.filtered_palette_items().len();
+        if self.palette_mode == PaletteMode::LayoutConfig {
+            match key.code {
+                KeyCode::Esc => self.close_palette(),
+                KeyCode::Up => {
+                    self.palette_selected = self.palette_selected.saturating_sub(1);
+                }
+                KeyCode::Down => {
+                    if count > 0 {
+                        self.palette_selected = (self.palette_selected + 1).min(count - 1);
+                    }
+                }
+                KeyCode::Left => self.adjust_layout_option(self.palette_selected, -1),
+                KeyCode::Right | KeyCode::Char(' ') => {
+                    self.adjust_layout_option(self.palette_selected, 1);
+                }
+                KeyCode::Enter => {
+                    if self.palette_selected == 9 {
+                        self.open_palette(PaletteMode::ThemePicker);
+                    } else {
+                        self.adjust_layout_option(self.palette_selected, 1);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
         match key.code {
             KeyCode::Esc => self.close_palette(),
             KeyCode::Up => {
                 self.palette_selected = self.palette_selected.saturating_sub(1);
+                self.preview_selected_palette_item();
             }
             KeyCode::Down => {
                 if count > 0 {
                     self.palette_selected = (self.palette_selected + 1).min(count - 1);
                 }
+                self.preview_selected_palette_item();
             }
             KeyCode::Enter => self.confirm_palette(),
             KeyCode::Backspace => {
@@ -1553,6 +2610,7 @@ impl TuiApp {
                             .collect();
                     }
                 }
+                self.preview_selected_palette_item();
             }
             KeyCode::Char(c) => {
                 self.palette_query.push(c);
@@ -1566,6 +2624,7 @@ impl TuiApp {
                             .collect();
                     }
                 }
+                self.preview_selected_palette_item();
             }
             _ => {}
         }
@@ -1670,10 +2729,39 @@ impl TuiApp {
                     .into_iter()
                     .filter(|t| q.is_empty() || t.name.to_lowercase().contains(&q))
                     .nth(sel);
+                self.theme_before_preview = None;
                 self.close_palette();
                 if let Some(theme) = chosen {
                     self.notice = Some(format!("Theme: {}", theme.name));
                     self.theme = theme;
+                    self.save_session();
+                }
+            }
+            PaletteMode::LayoutPicker => {
+                let q = query.to_lowercase();
+                let matching: Vec<TuiLayoutPreset> = TuiLayoutPreset::SELECTABLE
+                    .iter()
+                    .copied()
+                    .filter(|p| q.is_empty() || p.label().to_lowercase().contains(&q))
+                    .collect();
+                if let Some(&preset) = matching.get(sel) {
+                    self.layout_before_preview = None;
+                    self.close_palette();
+                    self.apply_layout_preset(preset);
+                } else {
+                    self.close_palette();
+                    self.open_palette(PaletteMode::LayoutConfig);
+                }
+            }
+            PaletteMode::LayoutConfig => {
+                self.close_palette();
+            }
+            PaletteMode::OpenFolder => {
+                let raw = query.trim().to_string();
+                self.close_palette();
+                if !raw.is_empty() {
+                    let target = expand_user_path(&raw, self.workspace_dir());
+                    self.open_workspace(target);
                 }
             }
         }
@@ -1690,19 +2778,19 @@ impl TuiApp {
                     self.open_or_focus_file(path);
                 }
             }
+            "workspace.openFolder" => self.open_palette(PaletteMode::OpenFolder),
             "view.explorer" => self.toggle_sidebar(),
+            "view.focusExplorer" => self.focus_explorer(),
             "view.search" => {
                 self.sidebar_open = true;
                 self.sidebar_tab = SidebarTab::Search;
                 self.focus = FocusPane::SearchInput;
             }
-            "view.git" => {
-                self.sidebar_open = true;
-                self.sidebar_tab = SidebarTab::Git;
-                self.refresh_git_status();
-                self.focus = FocusPane::Sidebar;
-            }
+            "view.git" => self.focus_git_sidebar(),
+            "view.cyclePane" => self.cycle_focus_pane(),
             "view.terminal" => self.toggle_terminal(),
+            "view.layoutPreset" => self.open_palette(PaletteMode::LayoutPicker),
+            "view.layout" => self.open_palette(PaletteMode::LayoutConfig),
             "view.theme" => self.open_palette(PaletteMode::ThemePicker),
             "edit.find" => self.open_find(false),
             "edit.replace" => self.open_find(true),
@@ -1739,6 +2827,10 @@ impl TuiApp {
             self.sidebar_open = false;
             self.focus = FocusPane::Editor;
         } else {
+            if !self.layout.has_any_sidebar() {
+                self.layout.set_explorer_position(PanelPosition::Left);
+                self.save_session();
+            }
             self.sidebar_open = true;
             self.focus = FocusPane::Sidebar;
         }
@@ -1831,6 +2923,7 @@ impl TuiApp {
             self.confirm_action = Some(ConfirmAction::Quit);
             self.focus = FocusPane::ConfirmClose;
         } else {
+            self.save_session();
             self.should_quit = true;
         }
     }
@@ -1857,6 +2950,7 @@ impl TuiApp {
                                 let _ = ed.save();
                             }
                         }
+                        self.save_session();
                         self.should_quit = true;
                     }
                 }
@@ -1866,7 +2960,10 @@ impl TuiApp {
                 self.focus = FocusPane::Editor;
                 match action {
                     ConfirmAction::CloseTab(idx) => self.force_close_tab(idx),
-                    ConfirmAction::Quit => self.should_quit = true,
+                    ConfirmAction::Quit => {
+                        self.save_session();
+                        self.should_quit = true;
+                    }
                 }
             }
             KeyCode::Esc | KeyCode::Char('c') | KeyCode::Char('C') => {
@@ -2068,6 +3165,14 @@ impl TuiApp {
             warnings += w;
         }
         (errors, warnings)
+    }
+}
+
+fn map_mouse_button(btn: MouseButton) -> MouseButtonCode {
+    match btn {
+        MouseButton::Left => MouseButtonCode::Left,
+        MouseButton::Middle => MouseButtonCode::Middle,
+        MouseButton::Right => MouseButtonCode::Right,
     }
 }
 

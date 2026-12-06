@@ -78,6 +78,13 @@ fn main() {
 
         bind_keys(cx);
 
+        cx.on_window_closed(|cx, _window_id| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+
         let initial_size = initial_window_size(
             cx.primary_display()
                 .map(|display| display.visible_bounds().size),

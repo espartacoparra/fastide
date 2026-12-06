@@ -761,12 +761,13 @@ impl Workbench {
     pub(super) fn render_diff_editor(&self, cx: &Context<Self>) -> Div {
         let t = &self.theme;
         let Some(view) = &self.git_diff else {
-            return div().size_full();
+            return div().flex_1().min_h_0().w_full();
         };
 
         let mut body = div()
             .id("diff-scroll")
             .flex_1()
+            .min_h_0()
             .w_full()
             .flex()
             .flex_col()
@@ -917,9 +918,12 @@ impl Workbench {
         }
 
         div()
-            .size_full()
+            .flex_1()
+            .min_h_0()
+            .w_full()
             .flex()
             .flex_col()
+            .overflow_hidden()
             .bg(hsla(t.editor_bg))
             .child(
                 div()
