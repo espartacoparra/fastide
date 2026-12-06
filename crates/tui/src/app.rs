@@ -1,7 +1,9 @@
 //! Core TUI application state and keyboard/mouse event dispatcher.
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
@@ -121,6 +123,8 @@ pub enum MouseDrag {
     ResizeRight,
     ResizeTerminalBottom,
     ResizeTerminalRight,
+    SelectEditor,
+    ScrollEditor,
     MovePanel {
         panel: DraggablePanel,
         start_col: u16,
@@ -234,6 +238,46 @@ pub const COMMANDS: &[CommandEntry] = &[
         id: "edit.replace",
         label: "Edit: Find and Replace",
         shortcut: "Ctrl+H",
+    },
+    CommandEntry {
+        id: "edit.copy",
+        label: "Edit: Copy",
+        shortcut: "Ctrl+C",
+    },
+    CommandEntry {
+        id: "edit.cut",
+        label: "Edit: Cut",
+        shortcut: "Ctrl+X",
+    },
+    CommandEntry {
+        id: "edit.paste",
+        label: "Edit: Paste",
+        shortcut: "Ctrl+V",
+    },
+    CommandEntry {
+        id: "edit.selectAll",
+        label: "Edit: Select All",
+        shortcut: "Ctrl+A",
+    },
+    CommandEntry {
+        id: "edit.undo",
+        label: "Edit: Undo",
+        shortcut: "Ctrl+Z",
+    },
+    CommandEntry {
+        id: "edit.redo",
+        label: "Edit: Redo",
+        shortcut: "Ctrl+Y",
+    },
+    CommandEntry {
+        id: "editor.jumpSegmentUp",
+        label: "Editor: Jump to Previous Code Segment",
+        shortcut: "Ctrl+Up",
+    },
+    CommandEntry {
+        id: "editor.jumpSegmentDown",
+        label: "Editor: Jump to Next Code Segment",
+        shortcut: "Ctrl+Down",
     },
     CommandEntry {
         id: "go.file",
@@ -943,6 +987,37 @@ impl TuiApp {
                         let new_w = term_right.saturating_sub(col.saturating_add(1));
                         self.layout.set_terminal_width(new_w);
                     }
+                    MouseDrag::SelectEditor => {
+                        if self.diff_view.is_none() && rects.editor.height > 0 {
+                            let gutter_w = self.editor_gutter_width();
+                            let clamped_row = row.clamp(
+                                rects.editor.y,
+                                rects.editor.y + rects.editor.height.saturating_sub(1),
+                            );
+                            let rel_y = clamped_row.saturating_sub(rects.editor.y) as usize;
+                            let rel_x = col.saturating_sub(rects.editor.x).saturating_sub(gutter_w)
+                                as usize;
+                            if let Some(ed) = self.active_editor_mut() {
+                                let line = ed.scroll_y + rel_y;
+                                let target_col = ed.scroll_x + rel_x;
+                                ed.click_at(line, target_col, true);
+                            }
+                        }
+                    }
+                    MouseDrag::ScrollEditor => {
+                        if rects.editor.height > 0 {
+                            let rel_y = row.saturating_sub(rects.editor.y) as usize;
+                            let vp_rows = rects.editor.height as usize;
+                            if let Some(ed) = self.active_editor_mut() {
+                                let total = ed.buffer.line_count();
+                                let max_scroll = total.saturating_sub(vp_rows);
+                                if max_scroll > 0 && vp_rows > 1 {
+                                    ed.scroll_y =
+                                        (rel_y.min(vp_rows - 1) * max_scroll) / (vp_rows - 1);
+                                }
+                            }
+                        }
+                    }
                     MouseDrag::MovePanel {
                         panel,
                         start_col,
@@ -987,8 +1062,12 @@ impl TuiApp {
                     MouseDrag::ResizeLeft
                     | MouseDrag::ResizeRight
                     | MouseDrag::ResizeTerminalBottom
-                    | MouseDrag::ResizeTerminalRight => {
-                        self.save_session();
+                    | MouseDrag::ResizeTerminalRight
+                    | MouseDrag::SelectEditor
+                    | MouseDrag::ScrollEditor => {
+                        if !matches!(drag, MouseDrag::SelectEditor | MouseDrag::ScrollEditor) {
+                            self.save_session();
+                        }
                     }
                     MouseDrag::MovePanel {
                         panel,
@@ -1203,14 +1282,35 @@ impl TuiApp {
                     self.focus = FocusPane::Editor;
                     if self.diff_view.is_none() {
                         let gutter_w = self.editor_gutter_width();
-                        let rel_y = row.saturating_sub(rects.editor.y) as usize;
-                        let rel_x =
-                            col.saturating_sub(rects.editor.x).saturating_sub(gutter_w) as usize;
-                        let extend = mouse.modifiers.contains(KeyModifiers::SHIFT);
-                        if let Some(ed) = self.active_editor_mut() {
-                            let line = ed.scroll_y + rel_y;
-                            let target_col = ed.scroll_x + rel_x;
-                            ed.click_at(line, target_col, extend);
+                        let vp_rows = rects.editor.height as usize;
+                        let total_lines = self
+                            .active_editor()
+                            .map(|e| e.buffer.line_count())
+                            .unwrap_or(0);
+                        let has_scrollbar = total_lines > vp_rows
+                            && rects.editor.width > gutter_w.saturating_add(2);
+                        let scrollbar_col = rects.editor.x + rects.editor.width.saturating_sub(1);
+                        if has_scrollbar && col == scrollbar_col {
+                            let rel_y = row.saturating_sub(rects.editor.y) as usize;
+                            if let Some(ed) = self.active_editor_mut() {
+                                let max_scroll = total_lines.saturating_sub(vp_rows);
+                                if max_scroll > 0 && vp_rows > 1 {
+                                    ed.scroll_y =
+                                        (rel_y.min(vp_rows - 1) * max_scroll) / (vp_rows - 1);
+                                }
+                            }
+                            self.mouse_drag = Some(MouseDrag::ScrollEditor);
+                        } else {
+                            let rel_y = row.saturating_sub(rects.editor.y) as usize;
+                            let rel_x = col.saturating_sub(rects.editor.x).saturating_sub(gutter_w)
+                                as usize;
+                            let extend = mouse.modifiers.contains(KeyModifiers::SHIFT);
+                            if let Some(ed) = self.active_editor_mut() {
+                                let line = ed.scroll_y + rel_y;
+                                let target_col = ed.scroll_x + rel_x;
+                                ed.click_at(line, target_col, extend);
+                            }
+                            self.mouse_drag = Some(MouseDrag::SelectEditor);
                         }
                     }
                 }
@@ -1512,36 +1612,23 @@ impl TuiApp {
                     return;
                 }
                 KeyCode::Char('c') => {
-                    if let Some(ed) = self.active_editor() {
-                        let sel = ed.selected_text();
-                        if !sel.is_empty() {
-                            self.clipboard = sel;
-                            self.notice = Some("Copied selection".to_string());
-                        }
-                    }
+                    self.copy_active_selection();
                     return;
                 }
                 KeyCode::Char('x') => {
-                    let sel = self
-                        .active_editor()
-                        .map(TuiEditor::selected_text)
-                        .unwrap_or_default();
-                    if !sel.is_empty() {
-                        self.clipboard = sel;
-                        if let Some(ed) = self.active_editor_mut() {
-                            ed.backspace();
-                        }
-                        self.notice = Some("Cut selection".to_string());
-                    }
+                    self.cut_active_selection();
                     return;
                 }
                 KeyCode::Char('v') => {
-                    if !self.clipboard.is_empty() {
-                        let text = self.clipboard.clone();
-                        if let Some(ed) = self.active_editor_mut() {
-                            ed.insert_text(&text);
-                        }
-                    }
+                    self.paste_into_active_editor();
+                    return;
+                }
+                KeyCode::Up => {
+                    self.jump_code_segment(false, shift);
+                    return;
+                }
+                KeyCode::Down => {
+                    self.jump_code_segment(true, shift);
                     return;
                 }
                 KeyCode::Left => {
@@ -1872,6 +1959,40 @@ impl TuiApp {
     // ────────────────────────── Global Search ──────────────────────────
 
     fn handle_search_input_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl {
+            match key.code {
+                KeyCode::Char('c') | KeyCode::Char('a') => {
+                    if !self.search_query.is_empty() {
+                        let q = self.search_query.clone();
+                        self.copy_to_clipboard(&q);
+                    }
+                    return;
+                }
+                KeyCode::Char('x') => {
+                    if !self.search_query.is_empty() {
+                        let q = std::mem::take(&mut self.search_query);
+                        self.copy_to_clipboard(&q);
+                        self.run_global_search();
+                    }
+                    return;
+                }
+                KeyCode::Char('v') => {
+                    let pasted = sanitize_single_line(&self.paste_from_clipboard());
+                    if !pasted.is_empty() {
+                        self.search_query.push_str(&pasted);
+                        self.run_global_search();
+                    }
+                    return;
+                }
+                KeyCode::Char('u') => {
+                    self.search_query.clear();
+                    self.run_global_search();
+                    return;
+                }
+                _ => {}
+            }
+        }
         match key.code {
             KeyCode::Esc => self.focus = FocusPane::Editor,
             KeyCode::Enter | KeyCode::Down => {
@@ -1884,7 +2005,7 @@ impl TuiApp {
                 self.search_query.pop();
                 self.run_global_search();
             }
-            KeyCode::Char(c) => {
+            KeyCode::Char(c) if !ctrl => {
                 self.search_query.push(c);
                 self.run_global_search();
             }
@@ -2007,6 +2128,37 @@ impl TuiApp {
     }
 
     fn handle_git_commit_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl {
+            match key.code {
+                KeyCode::Char('c') | KeyCode::Char('a') => {
+                    if !self.git_commit_msg.is_empty() {
+                        let msg = self.git_commit_msg.clone();
+                        self.copy_to_clipboard(&msg);
+                    }
+                    return;
+                }
+                KeyCode::Char('x') => {
+                    if !self.git_commit_msg.is_empty() {
+                        let msg = std::mem::take(&mut self.git_commit_msg);
+                        self.copy_to_clipboard(&msg);
+                    }
+                    return;
+                }
+                KeyCode::Char('v') => {
+                    let pasted = sanitize_single_line(&self.paste_from_clipboard());
+                    if !pasted.is_empty() {
+                        self.git_commit_msg.push_str(&pasted);
+                    }
+                    return;
+                }
+                KeyCode::Char('u') => {
+                    self.git_commit_msg.clear();
+                    return;
+                }
+                _ => {}
+            }
+        }
         match key.code {
             KeyCode::Esc => {
                 self.focus = FocusPane::Sidebar;
@@ -2033,7 +2185,7 @@ impl TuiApp {
             KeyCode::Backspace => {
                 self.git_commit_msg.pop();
             }
-            KeyCode::Char(c) => {
+            KeyCode::Char(c) if !ctrl => {
                 self.git_commit_msg.push(c);
             }
             _ => {}
@@ -2240,6 +2392,65 @@ impl TuiApp {
     fn handle_find_key(&mut self, key: KeyEvent) {
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl {
+            match key.code {
+                KeyCode::Char('c') | KeyCode::Char('a') => {
+                    let text = if self.focus == FocusPane::FindInput {
+                        self.find_query.clone()
+                    } else {
+                        self.replace_query.clone()
+                    };
+                    if !text.is_empty() {
+                        self.copy_to_clipboard(&text);
+                    }
+                    return;
+                }
+                KeyCode::Char('x') => {
+                    let cut = if self.focus == FocusPane::FindInput {
+                        std::mem::take(&mut self.find_query)
+                    } else {
+                        std::mem::take(&mut self.replace_query)
+                    };
+                    if !cut.is_empty() {
+                        self.copy_to_clipboard(&cut);
+                        if self.focus == FocusPane::FindInput {
+                            if let Some(ed) = self.active_editor_mut() {
+                                ed.update_find("");
+                            }
+                        }
+                    }
+                    return;
+                }
+                KeyCode::Char('v') => {
+                    let pasted = sanitize_single_line(&self.paste_from_clipboard());
+                    if !pasted.is_empty() {
+                        if self.focus == FocusPane::FindInput {
+                            self.find_query.push_str(&pasted);
+                            let q = self.find_query.clone();
+                            if let Some(ed) = self.active_editor_mut() {
+                                ed.update_find(&q);
+                            }
+                            self.ensure_active_cursor_visible();
+                        } else {
+                            self.replace_query.push_str(&pasted);
+                        }
+                    }
+                    return;
+                }
+                KeyCode::Char('u') => {
+                    if self.focus == FocusPane::FindInput {
+                        self.find_query.clear();
+                        if let Some(ed) = self.active_editor_mut() {
+                            ed.update_find("");
+                        }
+                    } else {
+                        self.replace_query.clear();
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
         match key.code {
             KeyCode::Esc => self.close_find(),
             KeyCode::Tab if self.find_with_replace => {
@@ -2348,6 +2559,15 @@ impl TuiApp {
         // Alt+Up jumps focus back to Editor without killing the terminal.
         if key.modifiers.contains(KeyModifiers::ALT) && key.code == KeyCode::Up {
             self.focus = FocusPane::Editor;
+            return true;
+        }
+        if ctrl && shift && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V')) {
+            let text = self.paste_from_clipboard();
+            if !text.is_empty() {
+                if let Some(term) = &mut self.terminal {
+                    let _ = term.write_input(text.as_bytes());
+                }
+            }
             return true;
         }
 
@@ -3225,6 +3445,26 @@ impl TuiApp {
             "view.theme" => self.open_palette(PaletteMode::ThemePicker),
             "edit.find" => self.open_find(false),
             "edit.replace" => self.open_find(true),
+            "edit.copy" => self.copy_active_selection(),
+            "edit.cut" => self.cut_active_selection(),
+            "edit.paste" => self.paste_into_active_editor(),
+            "edit.selectAll" => {
+                if let Some(ed) = self.active_editor_mut() {
+                    ed.select_all();
+                }
+            }
+            "edit.undo" => {
+                if let Some(ed) = self.active_editor_mut() {
+                    ed.undo();
+                }
+            }
+            "edit.redo" => {
+                if let Some(ed) = self.active_editor_mut() {
+                    ed.redo();
+                }
+            }
+            "editor.jumpSegmentUp" => self.jump_code_segment(false, false),
+            "editor.jumpSegmentDown" => self.jump_code_segment(true, false),
             "go.file" => self.open_palette(PaletteMode::QuickOpen),
             "go.line" => self.open_palette(PaletteMode::GoToLine),
             "go.symbol" => self.open_palette(PaletteMode::GoToSymbol),
@@ -3664,6 +3904,159 @@ impl TuiApp {
         }
         (errors, warnings)
     }
+
+    fn copy_active_selection(&mut self) {
+        let Some(ed) = self.active_editor() else {
+            return;
+        };
+        let sel = ed.selected_text();
+        if !sel.is_empty() {
+            self.copy_to_clipboard(&sel);
+            self.notice = Some("Copied selection".to_string());
+        }
+    }
+
+    fn cut_active_selection(&mut self) {
+        let sel = self
+            .active_editor()
+            .map(TuiEditor::selected_text)
+            .unwrap_or_default();
+        if !sel.is_empty() {
+            self.copy_to_clipboard(&sel);
+            if let Some(ed) = self.active_editor_mut() {
+                ed.backspace();
+            }
+            self.recompute_active_live_git_markers();
+            self.notice = Some("Cut selection".to_string());
+        }
+    }
+
+    fn paste_into_active_editor(&mut self) {
+        let text = self.paste_from_clipboard();
+        if !text.is_empty() {
+            if let Some(ed) = self.active_editor_mut() {
+                ed.insert_text(&text);
+            }
+            self.ensure_active_cursor_visible();
+            self.recompute_active_live_git_markers();
+        }
+    }
+
+    fn copy_to_clipboard(&mut self, text: &str) {
+        self.clipboard = text.to_string();
+        let _ = write_system_clipboard(text);
+    }
+
+    fn paste_from_clipboard(&self) -> String {
+        read_system_clipboard().unwrap_or_else(|| self.clipboard.clone())
+    }
+
+    fn jump_code_segment(&mut self, forward: bool, extend: bool) {
+        let Some(ed) = self.active_editor_mut() else {
+            return;
+        };
+        let total = ed.buffer.line_count();
+        if total == 0 {
+            return;
+        }
+        let (cur_line, _) = ed.cursor_line_col();
+        let is_blank = |line: usize| -> bool {
+            ed.buffer
+                .line_text(line)
+                .map(|s| s.trim().is_empty())
+                .unwrap_or(true)
+        };
+        let target_line = if forward {
+            let mut l = cur_line.saturating_add(1);
+            while l < total && is_blank(l) {
+                l += 1;
+            }
+            while l < total && !is_blank(l) {
+                l += 1;
+            }
+            l.min(total - 1)
+        } else {
+            let mut l = cur_line;
+            while l > 0 && is_blank(l - 1) {
+                l -= 1;
+            }
+            while l > 0 && !is_blank(l - 1) {
+                l -= 1;
+            }
+            l
+        };
+        let target_col = if target_line == total - 1 && forward {
+            ed.buffer
+                .line_text(target_line)
+                .map(|s| s.trim_end_matches(&['\r', '\n'][..]).chars().count())
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        ed.click_at(target_line, target_col, extend);
+        self.ensure_active_cursor_visible();
+    }
+}
+
+fn sanitize_single_line(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| c != '\r' && c != '\n' && !c.is_control())
+        .collect()
+}
+
+fn write_system_clipboard(text: &str) -> bool {
+    let mut candidates: Vec<(&str, &[&str])> = Vec::new();
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        candidates.push(("wl-copy", &[]));
+    }
+    candidates.push(("xclip", &["-selection", "clipboard"]));
+    candidates.push(("xsel", &["--clipboard", "--input"]));
+
+    for (prog, args) in candidates {
+        if let Ok(mut child) = Command::new(prog)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            if prog != "wl-copy" {
+                let _ = child.wait();
+            }
+            return true;
+        }
+    }
+    false
+}
+
+fn read_system_clipboard() -> Option<String> {
+    let mut candidates: Vec<(&str, &[&str])> = Vec::new();
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        candidates.push(("wl-paste", &["--no-newline"]));
+    }
+    candidates.push(("xclip", &["-o", "-selection", "clipboard"]));
+    candidates.push(("xsel", &["--clipboard", "--output"]));
+
+    for (prog, args) in candidates {
+        if let Ok(out) = Command::new(prog)
+            .args(args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            if out.status.success() {
+                if let Ok(s) = String::from_utf8(out.stdout) {
+                    if !s.is_empty() {
+                        return Some(s);
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn map_mouse_button(btn: MouseButton) -> MouseButtonCode {

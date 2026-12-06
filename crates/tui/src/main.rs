@@ -741,4 +741,73 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn mouse_drag_selection_scrollbar_and_segment_jump_work() {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+        let mut app = TuiApp::new_with_session_path(Vec::new(), None);
+        app.sidebar_open = false;
+        app.terminal_open = false;
+        app.focus = app::FocusPane::Editor;
+
+        let mut content = String::new();
+        for i in 0..20 {
+            if i == 5 || i == 12 {
+                content.push('\n');
+            } else {
+                content.push_str(&format!("line_{i:02}_abcdef\n"));
+            }
+        }
+        app.active_editor_mut().unwrap().insert_text(&content);
+        app.active_editor_mut().unwrap().goto_line_col(0, 0);
+
+        // Render once so layout_rects.editor is populated and scrollbar is drawn.
+        let backend = TestBackend::new(60, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+        let buf_str: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            buf_str.contains('█') && buf_str.contains('│'),
+            "expected editor vertical scrollbar thumb and track"
+        );
+
+        // Mouse drag selection across line 0.
+        let ed_rect = app.layout_rects.editor;
+        let gutter_w = app.editor_gutter_width();
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: ed_rect.x + gutter_w,
+            row: ed_rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: ed_rect.x + gutter_w + 7,
+            row: ed_rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: ed_rect.x + gutter_w + 7,
+            row: ed_rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.active_editor().unwrap().selected_text(), "line_00");
+
+        // Ctrl+Down jumps to the next blank-line segment boundary (line 5), then line 12.
+        app.active_editor_mut().unwrap().goto_line_col(0, 0);
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL));
+        assert_eq!(app.active_editor().unwrap().cursor_line_col().0, 5);
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL));
+        assert_eq!(app.active_editor().unwrap().cursor_line_col().0, 12);
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL));
+        assert_eq!(app.active_editor().unwrap().cursor_line_col().0, 6);
+    }
 }

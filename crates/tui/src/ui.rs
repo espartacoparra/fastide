@@ -777,8 +777,12 @@ fn draw_editor(frame: &mut Frame, app: &TuiApp, area: Rect) {
     let total_lines = ed.buffer.line_count();
     let gutter_w = app.editor_gutter_width();
     let digits = gutter_w.saturating_sub(4) as usize;
-    let code_w = area.width.saturating_sub(gutter_w) as usize;
     let vp_rows = area.height as usize;
+    let has_scrollbar = total_lines > vp_rows && area.width > gutter_w.saturating_add(2);
+    let code_w = area
+        .width
+        .saturating_sub(gutter_w)
+        .saturating_sub(u16::from(has_scrollbar)) as usize;
 
     let sel_range = ed.selections.primary().range();
     let has_sel = !sel_range.is_empty();
@@ -896,6 +900,26 @@ fn draw_editor(frame: &mut Frame, app: &TuiApp, area: Rect) {
     }
 
     frame.render_widget(Paragraph::new(lines).style(Style::default().bg(bg)), area);
+
+    // Vertical scrollbar on the rightmost column when file exceeds viewport height
+    if has_scrollbar && vp_rows > 0 {
+        let sb_x = area.x + area.width - 1;
+        let max_scroll = total_lines.saturating_sub(vp_rows).max(1);
+        let thumb_h = ((vp_rows * vp_rows) / total_lines.max(1)).clamp(1, vp_rows);
+        let thumb_range = vp_rows.saturating_sub(thumb_h);
+        let thumb_top = (ed.scroll_y.min(max_scroll) * thumb_range) / max_scroll;
+        let track_style = Style::default().fg(rgb(t.panel_border)).bg(bg);
+        let thumb_style = Style::default().fg(rgb(t.tab_active_top_border)).bg(bg);
+        let buf = frame.buffer_mut();
+        for row_idx in 0..vp_rows {
+            let y = area.y + row_idx as u16;
+            if let Some(cell) = buf.cell_mut(Position::new(sb_x, y)) {
+                let is_thumb = row_idx >= thumb_top && row_idx < thumb_top + thumb_h;
+                cell.set_symbol(if is_thumb { "█" } else { "│" });
+                cell.set_style(if is_thumb { thumb_style } else { track_style });
+            }
+        }
+    }
 
     // Place terminal cursor when editor has focus
     if app.focus == FocusPane::Editor

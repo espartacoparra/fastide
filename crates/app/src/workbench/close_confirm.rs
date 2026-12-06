@@ -166,6 +166,9 @@ impl Workbench {
     ) -> bool {
         if self.allow_window_close {
             self.prepare_for_window_close(cx);
+            if cx.windows().len() <= 1 {
+                cx.quit();
+            }
             return true;
         }
         let dirty: Vec<(String, bool)> = self
@@ -179,6 +182,9 @@ impl Workbench {
             .collect();
         if dirty.is_empty() {
             self.prepare_for_window_close(cx);
+            if cx.windows().len() <= 1 {
+                cx.quit();
+            }
             return true;
         }
         let can_save_all = dirty.iter().all(|(_, has_path)| *has_path);
@@ -268,6 +274,9 @@ impl Workbench {
                     self.allow_window_close = true;
                     self.prepare_for_window_close(cx);
                     window.remove_window();
+                    if cx.windows().len() <= 1 {
+                        cx.quit();
+                    }
                 }
             },
             CloseConfirmChoice::Save => {
@@ -301,6 +310,9 @@ impl Workbench {
                         self.allow_window_close = true;
                         self.prepare_for_window_close(cx);
                         window.remove_window();
+                        if cx.windows().len() <= 1 {
+                            cx.quit();
+                        }
                     }
                 }
             }
@@ -486,6 +498,14 @@ impl Workbench {
                     .child(file_list)
                     .child(buttons_row),
             )
+    }
+}
+
+impl Drop for Workbench {
+    fn drop(&mut self) {
+        self.terminals.clear();
+        self.lsp_clients.clear();
+        self.watchers.clear();
     }
 }
 

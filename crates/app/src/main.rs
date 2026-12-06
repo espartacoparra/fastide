@@ -85,6 +85,8 @@ fn main() {
         })
         .detach();
 
+        cx.on_app_quit(|_cx| async {}).detach();
+
         let initial_size = initial_window_size(
             cx.primary_display()
                 .map(|display| display.visible_bounds().size),
@@ -103,6 +105,10 @@ fn main() {
 
         cx.activate(true);
     });
+
+    // Ensure detached GUI process exits immediately after the platform run loop ends
+    // without waiting on lingering background/X11/watcher threads.
+    std::process::exit(0);
 }
 
 fn initial_window_size(display_size: Option<gpui::Size<gpui::Pixels>>) -> gpui::Size<gpui::Pixels> {

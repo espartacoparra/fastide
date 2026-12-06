@@ -28,6 +28,8 @@ use crate::icons;
 use crate::theme::hsla;
 
 mod close_confirm;
+mod text_input;
+use text_input::{TextInputOutcome, TextInputState};
 mod git_panel;
 mod layout;
 mod session;
@@ -435,10 +437,10 @@ pub struct Workbench {
     find_case_sensitive: bool,
     find_whole_word: bool,
     find_regex: bool,
-    find_query: String,
-    replace_query: String,
-    global_search_query: String,
-    global_replace_query: String,
+    find_query: TextInputState,
+    replace_query: TextInputState,
+    global_search_query: TextInputState,
+    global_replace_query: TextInputState,
     global_search_regex: bool,
     global_search_results: Vec<SearchMatch>,
     // Layout & focus
@@ -750,10 +752,10 @@ impl Workbench {
             find_case_sensitive: false,
             find_whole_word: false,
             find_regex: false,
-            find_query: String::new(),
-            replace_query: String::new(),
-            global_search_query: String::new(),
-            global_replace_query: String::new(),
+            find_query: TextInputState::new(),
+            replace_query: TextInputState::new(),
+            global_search_query: TextInputState::new(),
+            global_replace_query: TextInputState::new(),
             global_search_regex: false,
             global_search_results: Vec::new(),
             input_focus: InputFocus::Editor,
@@ -1204,8 +1206,11 @@ impl Workbench {
             self.global_search_results.clear();
             return;
         };
-        match tree.search_text_with_options(&self.global_search_query, self.global_search_regex, 60)
-        {
+        match tree.search_text_with_options(
+            self.global_search_query.as_str(),
+            self.global_search_regex,
+            60,
+        ) {
             Ok(results) => {
                 self.global_search_results = results;
             }
@@ -1221,8 +1226,8 @@ impl Workbench {
             return;
         };
         match tree.replace_text(
-            &self.global_search_query,
-            &self.global_replace_query,
+            self.global_search_query.as_str(),
+            self.global_replace_query.as_str(),
             self.global_search_regex,
         ) {
             Ok((files, count)) => {
@@ -1867,16 +1872,12 @@ impl Workbench {
         self.terminal_error = None;
 
         self.global_search_query.clear();
-        self.global_search_query.shrink_to_fit();
         self.global_replace_query.clear();
-        self.global_replace_query.shrink_to_fit();
         self.global_search_results.clear();
         self.global_search_results.shrink_to_fit();
         self.find_open = false;
         self.find_query.clear();
-        self.find_query.shrink_to_fit();
         self.replace_query.clear();
-        self.replace_query.shrink_to_fit();
 
         self.lsp_clients.clear();
         self.lsp_clients.shrink_to_fit();
@@ -2837,9 +2838,14 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let key = event.keystroke.key.as_str();
-        match key {
-            "escape" => {
+        let is_find = self.input_focus == InputFocus::FindQuery;
+        let outcome = if is_find {
+            self.find_query.handle_key(event, cx)
+        } else {
+            self.replace_query.handle_key(event, cx)
+        };
+        match outcome {
+            TextInputOutcome::Escape => {
                 self.find_open = false;
                 if let Some(editor) = self.tabs.get(self.active_tab).cloned() {
                     editor.update(cx, |e, cx| e.clear_find(cx));
@@ -2847,63 +2853,41 @@ impl Workbench {
                 self.focus_active_editor(window, cx);
                 cx.notify();
             }
-            "tab" if self.find_with_replace => {
-                self.input_focus = if self.input_focus == InputFocus::FindQuery {
+            TextInputOutcome::Tab if self.find_with_replace => {
+                self.input_focus = if is_find {
                     InputFocus::ReplaceQuery
                 } else {
                     InputFocus::FindQuery
                 };
                 cx.notify();
             }
-            "enter" => {
-                if self.input_focus == InputFocus::ReplaceQuery {
-                    let q = self.find_query.clone();
-                    let r = self.replace_query.clone();
+            TextInputOutcome::Enter | TextInputOutcome::EnterBackward => {
+                if !is_find {
+                    let q = self.find_query.as_str().to_string();
+                    let r = self.replace_query.as_str().to_string();
                     self.with_active_editor(window, cx, |e, w, cx| {
                         e.replace_current(&q, &r, w, cx)
                     });
                 } else {
-                    let backward = event.keystroke.modifiers.shift;
+                    let backward = outcome == TextInputOutcome::EnterBackward;
                     self.with_active_editor(window, cx, |e, w, cx| e.find_step(backward, w, cx));
                 }
             }
-            "backspace" => {
-                if self.input_focus == InputFocus::FindQuery {
-                    self.find_query.pop();
-                    let q = self.find_query.clone();
+            TextInputOutcome::Changed => {
+                if is_find {
+                    let q = self.find_query.as_str().to_string();
                     if let Some(editor) = self.tabs.get(self.active_tab).cloned() {
                         editor.update(cx, |e, cx| {
                             e.update_find(&q, cx);
                         });
                     }
-                } else {
-                    self.replace_query.pop();
                 }
                 cx.notify();
             }
-            _ => {
-                if !event.keystroke.modifiers.control
-                    && !event.keystroke.modifiers.alt
-                    && !event.keystroke.modifiers.platform
-                {
-                    if let Some(ch) = &event.keystroke.key_char {
-                        if !ch.chars().all(char::is_control) {
-                            if self.input_focus == InputFocus::FindQuery {
-                                self.find_query.push_str(ch);
-                                let q = self.find_query.clone();
-                                if let Some(editor) = self.tabs.get(self.active_tab).cloned() {
-                                    editor.update(cx, |e, cx| {
-                                        e.update_find(&q, cx);
-                                    });
-                                }
-                            } else {
-                                self.replace_query.push_str(ch);
-                            }
-                            cx.notify();
-                        }
-                    }
-                }
+            TextInputOutcome::Handled => {
+                cx.notify();
             }
+            TextInputOutcome::Tab | TextInputOutcome::Ignored => {}
         }
     }
 
@@ -3403,50 +3387,65 @@ impl Workbench {
 
         // Global Search input focus
         if self.input_focus == InputFocus::GlobalSearch {
-            let mut q = std::mem::take(&mut self.global_search_query);
-            let res = Self::handle_simple_text_input(&mut q, event);
-            self.global_search_query = q;
-            match res {
-                Some("escape") => {
+            let outcome = self.global_search_query.handle_key(event, cx);
+            match outcome {
+                TextInputOutcome::Escape => {
                     self.focus_active_editor(window, cx);
                     cx.notify();
                     cx.stop_propagation();
                     return;
                 }
-                Some("enter" | "changed") => {
+                TextInputOutcome::Tab => {
+                    self.input_focus = InputFocus::GlobalReplace;
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                TextInputOutcome::Enter
+                | TextInputOutcome::EnterBackward
+                | TextInputOutcome::Changed => {
                     self.run_global_search();
                     cx.notify();
                     cx.stop_propagation();
                     return;
                 }
-                _ => {}
+                TextInputOutcome::Handled => {
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                TextInputOutcome::Ignored => {}
             }
         }
 
         // Global Replace input focus
         if self.input_focus == InputFocus::GlobalReplace {
-            let mut q = std::mem::take(&mut self.global_replace_query);
-            let res = Self::handle_simple_text_input(&mut q, event);
-            self.global_replace_query = q;
-            match res {
-                Some("escape") => {
+            let outcome = self.global_replace_query.handle_key(event, cx);
+            match outcome {
+                TextInputOutcome::Escape => {
                     self.focus_active_editor(window, cx);
                     cx.notify();
                     cx.stop_propagation();
                     return;
                 }
-                Some("enter") => {
+                TextInputOutcome::Tab => {
+                    self.input_focus = InputFocus::GlobalSearch;
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                TextInputOutcome::Enter | TextInputOutcome::EnterBackward => {
                     self.run_global_replace(cx);
                     cx.notify();
                     cx.stop_propagation();
                     return;
                 }
-                Some("changed") => {
+                TextInputOutcome::Changed | TextInputOutcome::Handled => {
                     cx.notify();
                     cx.stop_propagation();
                     return;
                 }
-                _ => {}
+                TextInputOutcome::Ignored => {}
             }
         }
 
@@ -3473,6 +3472,16 @@ impl Workbench {
             || !self.resolver.pending().is_empty();
 
         if !should_resolve {
+            return;
+        }
+
+        if (mods.control && key_lc == "q") || (mods.alt && key_lc == "f4") {
+            if self.request_close_window(window, cx) {
+                window.remove_window();
+            } else {
+                cx.notify();
+            }
+            cx.stop_propagation();
             return;
         }
 
@@ -4011,20 +4020,22 @@ impl Workbench {
             LeftPanel::Search => {
                 let focused = self.input_focus == InputFocus::GlobalSearch;
                 let rep_focused = self.input_focus == InputFocus::GlobalReplace;
-                let input_display = if self.global_search_query.is_empty() {
-                    "Search in workspace...".to_string()
-                } else if focused {
-                    format!("{}|", self.global_search_query)
-                } else {
-                    self.global_search_query.clone()
-                };
-                let rep_display = if self.global_replace_query.is_empty() {
-                    "Replace in workspace...".to_string()
-                } else if rep_focused {
-                    format!("{}|", self.global_replace_query)
-                } else {
-                    self.global_replace_query.clone()
-                };
+                let input_display = self.global_search_query.render_inline(
+                    focused,
+                    "Search in workspace...",
+                    hsla(t.editor_fg),
+                    hsla(t.muted_fg),
+                    hsla(t.selection_bg),
+                    hsla(t.tab_active_top_border),
+                );
+                let rep_display = self.global_replace_query.render_inline(
+                    rep_focused,
+                    "Replace in workspace...",
+                    hsla(t.editor_fg),
+                    hsla(t.muted_fg),
+                    hsla(t.selection_bg),
+                    hsla(t.tab_active_top_border),
+                );
 
                 content = content
                     .child(
@@ -4495,13 +4506,14 @@ impl Workbench {
                             cx.notify();
                         }),
                     )
-                    .child(if self.find_query.is_empty() {
-                        "Find...".to_string()
-                    } else if find_focused {
-                        format!("{}|", self.find_query)
-                    } else {
-                        self.find_query.clone()
-                    }),
+                    .child(self.find_query.render_inline(
+                        find_focused,
+                        "Find...",
+                        hsla(t.editor_fg),
+                        hsla(t.muted_fg),
+                        hsla(t.selection_bg),
+                        hsla(t.tab_active_top_border),
+                    )),
             )
             .child(
                 div()
@@ -4528,7 +4540,7 @@ impl Workbench {
                             let cs = this.find_case_sensitive;
                             let ww = this.find_whole_word;
                             let re = this.find_regex;
-                            let q = this.find_query.clone();
+                            let q = this.find_query.as_str().to_string();
                             this.with_active_editor(w, cx, |e, _w, cx| {
                                 e.set_find_options(cs, ww, re, &q, cx);
                             });
@@ -4562,7 +4574,7 @@ impl Workbench {
                             let cs = this.find_case_sensitive;
                             let ww = this.find_whole_word;
                             let re = this.find_regex;
-                            let q = this.find_query.clone();
+                            let q = this.find_query.as_str().to_string();
                             this.with_active_editor(w, cx, |e, _w, cx| {
                                 e.set_find_options(cs, ww, re, &q, cx);
                             });
@@ -4596,7 +4608,7 @@ impl Workbench {
                             let cs = this.find_case_sensitive;
                             let ww = this.find_whole_word;
                             let re = this.find_regex;
-                            let q = this.find_query.clone();
+                            let q = this.find_query.as_str().to_string();
                             this.with_active_editor(w, cx, |e, _w, cx| {
                                 e.set_find_options(cs, ww, re, &q, cx);
                             });
@@ -4635,13 +4647,14 @@ impl Workbench {
                                 cx.notify();
                             }),
                         )
-                        .child(if self.replace_query.is_empty() {
-                            "Replace...".to_string()
-                        } else if rep_focused {
-                            format!("{}|", self.replace_query)
-                        } else {
-                            self.replace_query.clone()
-                        }),
+                        .child(self.replace_query.render_inline(
+                            rep_focused,
+                            "Replace...",
+                            hsla(t.editor_fg),
+                            hsla(t.muted_fg),
+                            hsla(t.selection_bg),
+                            hsla(t.tab_active_top_border),
+                        )),
                 )
                 .child(
                     div()
@@ -4654,8 +4667,8 @@ impl Workbench {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _e, w, cx| {
-                                let q = this.find_query.clone();
-                                let r = this.replace_query.clone();
+                                let q = this.find_query.as_str().to_string();
+                                let r = this.replace_query.as_str().to_string();
                                 this.with_active_editor(w, cx, |e, w, cx| {
                                     e.replace_all(&q, &r, w, cx)
                                 });
