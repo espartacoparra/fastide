@@ -118,7 +118,15 @@ fc-cache -f
 
 ## WSL2 / WSLg (Arch WSL, Ubuntu/Debian WSL, Fedora WSL)
 
-Run the all-in-one WSL installer from the repository root inside your WSL distro:
+### Prerequisites on fresh Ubuntu / Debian WSL
+A fresh Ubuntu/Debian WSL image does not include a C compiler/linker (`cc`), which Cargo needs to compile Rust crates (both GUI and TUI):
+
+```bash
+sudo apt update && sudo apt install -y build-essential
+```
+
+### GUI (all-in-one WSL installer)
+Run the WSL installer from the repository root inside your WSL distro:
 
 ```bash
 chmod +x install-wsl.sh install.sh install-tui.sh
@@ -127,7 +135,7 @@ chmod +x install-wsl.sh install.sh install-tui.sh
 
 What `./install-wsl.sh` does automatically:
 1. Detects your WSL distribution via `/etc/os-release` (**Arch**, **Ubuntu/Debian**, or **Fedora**).
-2. Installs all required GPUI build/runtime libraries, **GPU-accelerated Vulkan for WSL2** (`vulkan-dzn` on Arch / `mesa-vulkan-drivers` on Ubuntu/Fedora), `vulkan-tools`, and system fonts (`DejaVu` / `Noto`), then refreshes `fc-cache`.
+2. Installs build tools (`build-essential` / `base-devel` / `gcc`), all required GPUI build/runtime libraries, **GPU-accelerated Vulkan for WSL2** (`vulkan-dzn` on Arch / `mesa-vulkan-drivers` on Ubuntu/Fedora), `vulkan-tools`, and system fonts (`DejaVu` / `Noto`), then refreshes `fc-cache`.
 3. Builds and installs `fastide` via `./install.sh`.
 4. Wraps `~/.local/bin/fastide` so it automatically sets `WAYLAND_DISPLAY=""` on WSLg — forcing XWayland so Windows renders a native titlebar (drag, resize, minimize, maximize, close).
 

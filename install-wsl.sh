@@ -96,6 +96,7 @@ install_wsl_deps() {
         arch)
             echo "==> Installing Arch Linux WSL/GPUI dependencies via pacman..."
             $sudo_cmd pacman -S --needed --noconfirm \
+                base-devel \
                 pkgconf \
                 fontconfig \
                 libxkbcommon \
@@ -113,6 +114,7 @@ install_wsl_deps() {
             echo "==> Installing Ubuntu/Debian WSL/GPUI dependencies via apt..."
             $sudo_cmd apt-get update
             $sudo_cmd apt-get install -y \
+                build-essential \
                 pkg-config \
                 libfontconfig1-dev \
                 libxkbcommon-dev \
@@ -130,6 +132,7 @@ install_wsl_deps() {
         fedora)
             echo "==> Installing Fedora WSL/GPUI dependencies via dnf..."
             $sudo_cmd dnf install -y \
+                gcc \
                 pkgconf-pkg-config \
                 fontconfig-devel \
                 libxkbcommon-devel \
