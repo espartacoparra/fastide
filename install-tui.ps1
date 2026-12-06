@@ -15,14 +15,13 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Profile = if ($DebugBuild) { "debug" } else { "release" }
 
-if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
-    Write-Error "Rust/Cargo is not installed. Install it from https://rustup.rs and re-run this script."
-    exit 1
-}
-
 Push-Location $RepoRoot
 try {
     if (-not $SkipBuild) {
+        if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+            Write-Error "Rust/Cargo is not installed. Install it from https://rustup.rs and re-run this script."
+            exit 1
+        }
         Write-Host "==> Building fastide-tui ($Profile)..." -ForegroundColor Cyan
         if ($DebugBuild) {
             & cargo build -p fastide-tui

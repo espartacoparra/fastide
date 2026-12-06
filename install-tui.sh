@@ -38,15 +38,14 @@ for arg in "$@"; do
     esac
 done
 
-if ! command -v cargo >/dev/null 2>&1; then
-    echo "Error: Rust/Cargo is not installed." >&2
-    echo "Install it from https://rustup.rs and re-run this script." >&2
-    exit 1
-fi
-
 cd "$SCRIPT_DIR"
 
 if [ "$SKIP_BUILD" -eq 0 ]; then
+    if ! command -v cargo >/dev/null 2>&1; then
+        echo "Error: Rust/Cargo is not installed." >&2
+        echo "Install it from https://rustup.rs and re-run this script." >&2
+        exit 1
+    fi
     echo "==> Building fastide-tui ($PROFILE)..."
     if [ "$PROFILE" = "release" ]; then
         cargo build --release -p fastide-tui
