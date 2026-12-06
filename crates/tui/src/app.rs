@@ -3507,6 +3507,7 @@ impl TuiApp {
         };
         let owning_repo = path.as_deref().and_then(|p| {
             GitRepo::find_owning_in(&self.git_repos, p)
+                .and_then(|i| self.git_repos.get(i))
                 .or(self.git_repo.as_ref())
                 .cloned()
                 .or_else(|| p.parent().and_then(GitRepo::discover))
