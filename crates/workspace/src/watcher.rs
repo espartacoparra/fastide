@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 const MAX_TRACKED_PATHS: usize = 512;
+#[cfg(not(windows))]
 const MAX_WATCHED_DIRS: usize = 4_096;
 
 fn is_ignored_component(name: &std::ffi::OsStr) -> bool {
@@ -100,39 +101,54 @@ impl WorkspaceWatcher {
         })
         .map_err(|e| format!("watcher init failed: {e}"))?;
 
-        // Watch root and non-ignored subdirectories selectively instead of
-        // `RecursiveMode::Recursive`, which would traverse `node_modules`,
-        // `target`, and `.git` and block or exhaust OS watch limits.
-        watcher
-            .watch(root, RecursiveMode::NonRecursive)
-            .map_err(|e| format!("watcher subscribe failed: {e}"))?;
+        // On Windows, `ReadDirectoryChangesW` natively supports recursive
+        // watching with a single kernel handle (and the callback already
+        // filters ignored folders). Registering hundreds/thousands of
+        // `NonRecursive` watches on Windows opens one handle + 64KB buffer per
+        // directory, locking folders and stalling I/O.
+        #[cfg(windows)]
+        {
+            watcher
+                .watch(root, RecursiveMode::Recursive)
+                .map_err(|e| format!("watcher subscribe failed: {e}"))?;
+        }
 
-        let mut stack = vec![root.to_path_buf()];
-        let mut watched = 1usize;
-        while let Some(dir) = stack.pop() {
-            if watched >= MAX_WATCHED_DIRS {
-                break;
-            }
-            let Ok(rd) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            for entry in rd.flatten() {
+        // On Unix (inotify/kqueue), watch root and non-ignored subdirectories
+        // selectively instead of `RecursiveMode::Recursive`, which would
+        // traverse `node_modules`, `target`, and `.git` and exhaust OS watches.
+        #[cfg(not(windows))]
+        {
+            watcher
+                .watch(root, RecursiveMode::NonRecursive)
+                .map_err(|e| format!("watcher subscribe failed: {e}"))?;
+
+            let mut stack = vec![root.to_path_buf()];
+            let mut watched = 1usize;
+            while let Some(dir) = stack.pop() {
                 if watched >= MAX_WATCHED_DIRS {
                     break;
                 }
-                let Ok(ft) = entry.file_type() else {
+                let Ok(rd) = std::fs::read_dir(&dir) else {
                     continue;
                 };
-                if !ft.is_dir() {
-                    continue;
-                }
-                if is_ignored_component(&entry.file_name()) {
-                    continue;
-                }
-                let sub = entry.path();
-                if watcher.watch(&sub, RecursiveMode::NonRecursive).is_ok() {
-                    watched += 1;
-                    stack.push(sub);
+                for entry in rd.flatten() {
+                    if watched >= MAX_WATCHED_DIRS {
+                        break;
+                    }
+                    let Ok(ft) = entry.file_type() else {
+                        continue;
+                    };
+                    if !ft.is_dir() {
+                        continue;
+                    }
+                    if is_ignored_component(&entry.file_name()) {
+                        continue;
+                    }
+                    let sub = entry.path();
+                    if watcher.watch(&sub, RecursiveMode::NonRecursive).is_ok() {
+                        watched += 1;
+                        stack.push(sub);
+                    }
                 }
             }
         }

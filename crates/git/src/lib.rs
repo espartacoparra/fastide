@@ -6,6 +6,18 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+/// Builds a `git` command that never flashes a console window on Windows.
+fn git_command() -> Command {
+    let mut cmd = Command::new("git");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 /// Maximum directory depth to scan below the workspace root when discovering
 /// nested Git repositories (subprojects / submodules).
 const MAX_DISCOVER_DEPTH: usize = 5;
@@ -119,7 +131,7 @@ pub struct GitRepo {
 impl GitRepo {
     /// Discovers the enclosing Git repository root for `dir`, if any.
     pub fn discover(dir: &Path) -> Option<Self> {
-        let out = Command::new("git")
+        let out = git_command()
             .args(["rev-parse", "--show-toplevel"])
             .current_dir(dir)
             .output()
@@ -237,7 +249,7 @@ impl GitRepo {
 
     /// Runs `git init` in `dir` and returns the new repository.
     pub fn init(dir: &Path) -> Result<Self, String> {
-        let out = Command::new("git")
+        let out = git_command()
             .args(["init", "-q"])
             .current_dir(dir)
             .output()
@@ -591,7 +603,7 @@ impl GitRepo {
     }
 
     fn run(&self, args: &[&str]) -> Option<Output> {
-        Command::new("git")
+        git_command()
             .args(args)
             .current_dir(&self.root)
             .env("GIT_OPTIONAL_LOCKS", "0")

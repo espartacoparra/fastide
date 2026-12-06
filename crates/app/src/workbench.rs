@@ -424,6 +424,7 @@ pub struct Workbench {
     ignored_git_repos: HashSet<PathBuf>,
     // Phase 7: LSP clients by language ID
     lsp_clients: HashMap<String, LspClient>,
+    lsp_attempted: HashSet<String>,
     completion_items: Vec<CompletionItem>,
     symbol_items: Vec<DocumentSymbol>,
     problem_items: Vec<(PathBuf, Diagnostic)>,
@@ -600,16 +601,36 @@ impl Workbench {
             window.focus(&focus_handle, cx);
         }
 
-        // Background ticker: polls PTY dirty flag at ~250Hz (4ms) for crisp
-        // terminal echo latency, and fs watcher / LSP every ~320ms.
+        // Background ticker: polls PTY dirty flag at ~125Hz (8ms) while a
+        // terminal is visible, and backs off to 20Hz (50ms) when idle so we
+        // don't flood the OS event loop (especially Win32's message queue).
         cx.spawn(async move |this, cx| {
-            let mut tick_count: u64 = 0;
+            let mut sleep_ms: u64 = 50;
+            let mut git_markers_ms: u64 = 0;
+            let mut slow_poll_ms: u64 = 0;
+            let mut reclaim_ms: u64 = 0;
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(4))
+                    .timer(Duration::from_millis(sleep_ms))
                     .await;
-                tick_count = tick_count.wrapping_add(1);
-                let keep_going = this.update_in(cx, |wb, window, cx| {
+                git_markers_ms = git_markers_ms.saturating_add(sleep_ms);
+                slow_poll_ms = slow_poll_ms.saturating_add(sleep_ms);
+                reclaim_ms = reclaim_ms.saturating_add(sleep_ms);
+
+                let run_git_markers = git_markers_ms >= 80;
+                if run_git_markers {
+                    git_markers_ms = 0;
+                }
+                let run_slow_poll = slow_poll_ms >= 320;
+                if run_slow_poll {
+                    slow_poll_ms = 0;
+                }
+                let run_reclaim = reclaim_ms >= 60_000;
+                if run_reclaim {
+                    reclaim_ms = 0;
+                }
+
+                let next_sleep = this.update_in(cx, |wb, window, cx| {
                     wb.reap_exited_terminals(window, cx);
                     let mut changed = wb.sync_terminal_sizes_from_layout();
                     if wb.terminal_open {
@@ -619,10 +640,10 @@ impl Workbench {
                             }
                         }
                     }
-                    if tick_count.is_multiple_of(15_000) {
+                    if run_reclaim {
                         crate::memory::reclaim_memory();
                     }
-                    if tick_count.is_multiple_of(20) {
+                    if run_git_markers {
                         if let Some(editor) = wb.tabs.get(wb.active_tab).cloned() {
                             if editor.update(cx, |e, cx| e.sync_live_git_markers(cx)) {
                                 changed = true;
@@ -634,7 +655,7 @@ impl Workbench {
                             }
                         }
                     }
-                    if tick_count.is_multiple_of(80) {
+                    if run_slow_poll {
                         // Debounced live LSP did_change sync while typing for real-time diagnostics.
                         if let Some(editor) = wb.tabs.get(wb.active_tab).cloned() {
                             let ver = editor.read(cx).edit_version();
@@ -694,9 +715,15 @@ impl Workbench {
                     if changed {
                         cx.notify();
                     }
+                    if wb.terminal_open && !wb.terminals.is_empty() {
+                        8
+                    } else {
+                        50
+                    }
                 });
-                if keep_going.is_err() {
-                    break;
+                match next_sleep {
+                    Ok(ms) => sleep_ms = ms,
+                    Err(_) => break,
                 }
             }
         })
@@ -740,6 +767,7 @@ impl Workbench {
             git_repo_context_menu: None,
             ignored_git_repos: saved_session.ignored_git_repos.iter().cloned().collect(),
             lsp_clients: HashMap::new(),
+            lsp_attempted: HashSet::new(),
             completion_items: Vec::new(),
             symbol_items: Vec::new(),
             problem_items: Vec::new(),
@@ -1324,15 +1352,29 @@ impl Workbench {
         path: &Path,
         cx: &mut Context<Self>,
     ) {
-        let repo = &self.git_repos[repo_idx].repo;
-        let baseline = repo.gutter_baseline(path);
-        let fallback =
-            if baseline.is_none() || editor.read(cx).buffer_len() > git::MAX_LIVE_DIFF_BYTES {
-                Some(repo.gutter_markers(path))
-            } else {
-                None
-            };
-        editor.update(cx, |e, cx| e.set_git_baseline(baseline, fallback, cx));
+        let Some(state) = self.git_repos.get(repo_idx) else {
+            return;
+        };
+        let repo = state.repo.clone();
+        let path = path.to_path_buf();
+        let needs_fallback_for_size = editor.read(cx).buffer_len() > git::MAX_LIVE_DIFF_BYTES;
+        let weak_editor = editor.downgrade();
+        cx.spawn(async move |_this, cx| {
+            let (baseline, fallback) = cx
+                .background_executor()
+                .spawn(async move {
+                    let baseline = repo.gutter_baseline(&path);
+                    let fallback = if baseline.is_none() || needs_fallback_for_size {
+                        Some(repo.gutter_markers(&path))
+                    } else {
+                        None
+                    };
+                    (baseline, fallback)
+                })
+                .await;
+            let _ = weak_editor.update(cx, |e, cx| e.set_git_baseline(baseline, fallback, cx));
+        })
+        .detach();
     }
 
     fn refresh_active_editor_git_markers(
@@ -1368,7 +1410,7 @@ impl Workbench {
         self.sync_active_diagnostics(cx);
     }
 
-    fn ensure_lsp_for_editor(&mut self, editor: &Entity<EditorView>, cx: &Context<Self>) {
+    fn ensure_lsp_for_editor(&mut self, editor: &Entity<EditorView>, cx: &mut Context<Self>) {
         let view = editor.read(cx);
         let Some(path) = view.file_path().cloned() else {
             return;
@@ -1378,22 +1420,54 @@ impl Workbench {
         if server_key.is_empty() {
             return;
         }
-        if !self.lsp_clients.contains_key(server_key) {
-            let Some(root) = self.workspace_dir() else {
-                return;
-            };
-            for (bin, args) in server_candidates_for_language(lang_id, Some(root)) {
-                if let Ok(client) = LspClient::start(&bin, args, root) {
-                    self.lsp_clients.insert(server_key.to_string(), client);
-                    break;
-                }
-            }
-        }
         if let Some(client) = self.lsp_clients.get(server_key) {
             if view.buffer_len() <= MAX_LSP_SYNC_BYTES {
                 client.did_open(&path, lang_id, &view.buffer_text());
             }
+            return;
         }
+        if !self.lsp_attempted.insert(server_key.to_string()) {
+            return;
+        }
+        let Some(root) = self.workspace_dir().map(Path::to_path_buf) else {
+            return;
+        };
+        let candidates = server_candidates_for_language(lang_id, Some(&root));
+        if candidates.is_empty() {
+            return;
+        }
+        let gen = self.workspace_gen;
+        let key_owned = server_key.to_string();
+        let weak_editor = editor.downgrade();
+        cx.spawn(async move |this, cx| {
+            let started = cx
+                .background_executor()
+                .spawn(async move {
+                    for (bin, args) in candidates {
+                        if let Ok(client) = LspClient::start(&bin, args, &root) {
+                            return Some(client);
+                        }
+                    }
+                    None
+                })
+                .await;
+            let Some(client) = started else {
+                return;
+            };
+            let _ = this.update(cx, |wb, cx| {
+                if wb.workspace_gen != gen {
+                    return;
+                }
+                if let Some(ed) = weak_editor.upgrade() {
+                    let v = ed.read(cx);
+                    if v.buffer_len() <= MAX_LSP_SYNC_BYTES {
+                        client.did_open(&path, lang_id, &v.buffer_text());
+                    }
+                }
+                wb.lsp_clients.insert(key_owned, client);
+            });
+        })
+        .detach();
     }
 
     fn sync_active_diagnostics(&self, cx: &mut Context<Self>) {
@@ -1497,6 +1571,7 @@ impl Workbench {
             .any(|e| server_key_for_language(e.read(cx).language().lsp_id()) == server_key);
         if !any_using_server {
             self.lsp_clients.remove(server_key);
+            self.lsp_attempted.remove(server_key);
         }
     }
 
@@ -1610,6 +1685,7 @@ impl Workbench {
         self.editor_subs.clear();
         self.split_editor = None;
         self.lsp_clients.clear();
+        self.lsp_attempted.clear();
         self.active_tab = 0;
         self.focus_active_editor(window, cx);
         self.sync_title(window, cx);
@@ -1880,6 +1956,7 @@ impl Workbench {
         self.replace_query.clear();
 
         self.lsp_clients.clear();
+        self.lsp_attempted.clear();
         self.lsp_clients.shrink_to_fit();
         self.completion_items.clear();
         self.completion_items.shrink_to_fit();

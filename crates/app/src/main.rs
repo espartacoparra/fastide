@@ -1,3 +1,5 @@
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
 mod editor;
 mod editor_element;
 mod icons;
@@ -8,6 +10,7 @@ mod workbench;
 use std::borrow::Cow;
 use std::ffi::OsString;
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 
 use gpui::{prelude::*, px, size, App, Application, Bounds, WindowBounds, WindowOptions};
@@ -30,6 +33,7 @@ fn parse_cli_args(args: impl IntoIterator<Item = OsString>) -> (bool, Vec<PathBu
     (foreground, paths)
 }
 
+#[cfg(unix)]
 fn spawn_detached(args: &[OsString]) -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
@@ -41,17 +45,8 @@ fn spawn_detached(args: &[OsString]) -> bool {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        cmd.creation_flags(DETACHED_PROCESS);
-    }
+    use std::os::unix::process::CommandExt;
+    cmd.process_group(0);
 
     cmd.spawn().is_ok()
 }
@@ -62,12 +57,17 @@ fn main() {
     let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let (foreground, cli_paths) = parse_cli_args(raw_args.iter().cloned());
 
-    // Behave like VS Code's `code .`: return the terminal prompt immediately
-    // unless `--foreground` / `-f` / `--wait` is passed or we are already the
-    // detached child process.
+    // On Unix, behave like VS Code's `code .`: return the terminal prompt
+    // immediately unless `--foreground` / `-f` / `--wait` is passed or we are
+    // already the detached child process.
+    // On Windows, `windows_subsystem = "windows"` already detaches from the
+    // launching shell without opening a console window or double-spawning.
+    #[cfg(unix)]
     if !foreground && std::env::var_os("FASTIDE_DETACHED").is_none() && spawn_detached(&raw_args) {
         return;
     }
+    #[cfg(not(unix))]
+    let _ = foreground;
 
     Application::with_platform(gpui_platform::current_platform(false)).run(move |cx: &mut App| {
         // VS Code's codicon icon font, embedded in the binary so icons match the

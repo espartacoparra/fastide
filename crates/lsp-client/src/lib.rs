@@ -192,11 +192,35 @@ pub fn default_server_for_language(
 
 pub fn path_to_uri(path: &Path) -> String {
     let abs = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    format!("file://{}", abs.display())
+    #[cfg(windows)]
+    {
+        let raw = abs.to_string_lossy();
+        let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        let normalized = stripped.replace('\\', "/");
+        if normalized.starts_with('/') {
+            format!("file://{normalized}")
+        } else {
+            format!("file:///{normalized}")
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        format!("file://{}", abs.display())
+    }
 }
 
 pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
-    uri.strip_prefix("file://").map(PathBuf::from)
+    let rest = uri.strip_prefix("file://")?;
+    #[cfg(windows)]
+    {
+        // `file:///C:/foo/bar` -> `C:/foo/bar`
+        let trimmed = rest.strip_prefix('/').unwrap_or(rest);
+        Some(PathBuf::from(trimmed.replace('/', "\\")))
+    }
+    #[cfg(not(windows))]
+    {
+        Some(PathBuf::from(rest))
+    }
 }
 
 /// Encodes a JSON-RPC payload with LSP `Content-Length` framing.
@@ -261,12 +285,19 @@ impl Drop for LspClient {
 impl LspClient {
     /// Spawns and initializes an LSP server for `root_dir`.
     pub fn start(program: &str, args: &[&str], root_dir: &Path) -> Result<Self, String> {
-        let mut child = Command::new(program)
-            .args(args)
+        let mut cmd = Command::new(program);
+        cmd.args(args)
             .current_dir(root_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = cmd
             .spawn()
             .map_err(|e| format!("failed to spawn LSP '{program}': {e}"))?;
 

@@ -10,17 +10,44 @@ use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize}
 
 /// Detects the user's preferred interactive shell.
 pub fn detect_shell() -> String {
-    if let Ok(shell) = std::env::var("SHELL") {
-        if !shell.trim().is_empty() && Path::new(&shell).exists() {
-            return shell;
+    #[cfg(windows)]
+    {
+        if let Ok(pwsh) = std::env::var("PWSH") {
+            if !pwsh.trim().is_empty() && Path::new(&pwsh).exists() {
+                return pwsh;
+            }
         }
-    }
-    for candidate in ["/bin/bash", "/usr/bin/bash", "/bin/zsh", "/bin/sh"] {
-        if Path::new(candidate).exists() {
-            return candidate.to_string();
+        if let Some(paths) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&paths) {
+                for name in ["pwsh.exe", "powershell.exe"] {
+                    let candidate = dir.join(name);
+                    if candidate.is_file() {
+                        return candidate.to_string_lossy().into_owned();
+                    }
+                }
+            }
         }
+        if let Ok(comspec) = std::env::var("COMSPEC") {
+            if !comspec.trim().is_empty() && Path::new(&comspec).exists() {
+                return comspec;
+            }
+        }
+        "cmd.exe".to_string()
     }
-    "sh".to_string()
+    #[cfg(not(windows))]
+    {
+        if let Ok(shell) = std::env::var("SHELL") {
+            if !shell.trim().is_empty() && Path::new(&shell).exists() {
+                return shell;
+            }
+        }
+        for candidate in ["/bin/bash", "/usr/bin/bash", "/bin/zsh", "/bin/sh"] {
+            if Path::new(candidate).exists() {
+                return candidate.to_string();
+            }
+        }
+        "sh".to_string()
+    }
 }
 
 /// A run of identically styled terminal cells.
