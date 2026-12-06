@@ -126,11 +126,7 @@ impl Workbench {
         );
     }
 
-    pub(super) fn request_close_all_tabs(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn request_close_all_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let dirty: Vec<(String, bool)> = self
             .tabs
             .iter()

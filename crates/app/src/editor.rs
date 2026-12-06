@@ -3,7 +3,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use git::{GutterBaseline, GutterMark, MAX_LIVE_DIFF_BYTES, gutter_markers_from_baseline};
+use git::{gutter_markers_from_baseline, GutterBaseline, GutterMark, MAX_LIVE_DIFF_BYTES};
 use gpui::{
     actions, div, px, Bounds, ClipboardItem, Context, EntityInputHandler, FocusHandle, Focusable,
     Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, InteractiveElement, IntoElement,
@@ -952,11 +952,12 @@ impl EditorView {
     pub fn toggle_block_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let range = self.selections.primary().range();
         let selected = self.buffer.slice(range.clone()).unwrap_or_default();
-        let replacement = if selected.starts_with("/*") && selected.ends_with("*/") && selected.len() >= 4 {
-            selected[2..selected.len() - 2].to_string()
-        } else {
-            format!("/*{selected}*/")
-        };
+        let replacement =
+            if selected.starts_with("/*") && selected.ends_with("*/") && selected.len() >= 4 {
+                selected[2..selected.len() - 2].to_string()
+            } else {
+                format!("/*{selected}*/")
+            };
         self.marked_range = None;
         self.buffer.break_undo_group();
         if self.buffer.replace(range.clone(), &replacement).is_ok() {
@@ -988,7 +989,9 @@ impl EditorView {
             let rest = &text[indent_len..];
             if add {
                 let insert_at = line_start + indent_len;
-                let _ = self.buffer.replace(insert_at..insert_at, &format!("{prefix} "));
+                let _ = self
+                    .buffer
+                    .replace(insert_at..insert_at, &format!("{prefix} "));
             } else if let Some(after) = rest.strip_prefix(prefix) {
                 let remove_len = prefix.len() + usize::from(after.starts_with(' '));
                 let del_start = line_start + indent_len;
@@ -1107,8 +1110,15 @@ impl EditorView {
             })
             .collect();
         lines.sort_by(|a, b| {
-            let ord = a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b));
-            if descending { ord.reverse() } else { ord }
+            let ord = a
+                .to_lowercase()
+                .cmp(&b.to_lowercase())
+                .then_with(|| a.cmp(b));
+            if descending {
+                ord.reverse()
+            } else {
+                ord
+            }
         });
         let (Some(block_start), Some(last_start), Some(last_raw)) = (
             self.buffer.line_start_offset(start_line),
@@ -1122,7 +1132,8 @@ impl EditorView {
         self.marked_range = None;
         self.buffer.break_undo_group();
         if self.buffer.replace(block_start..block_end, &joined).is_ok() {
-            self.selections.set_selection(block_start, block_start + joined.len());
+            self.selections
+                .set_selection(block_start, block_start + joined.len());
             self.sync_window_title(window);
             window.notify_text_input_changed(&self.focus_handle);
             cx.notify();
@@ -1379,8 +1390,11 @@ impl EditorView {
                     {
                         if out.status.success() {
                             let raw = String::from_utf8_lossy(&out.stdout);
-                            if let Some(first) =
-                                raw.split(',').next().map(str::trim).filter(|s| !s.is_empty())
+                            if let Some(first) = raw
+                                .split(',')
+                                .next()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
                             {
                                 return SharedString::from(first.to_string());
                             }
@@ -1508,16 +1522,16 @@ impl EditorView {
                 if let (Some(prev), Some(next)) =
                     (self.buffer.char_at(head - 1), self.buffer.char_at(head))
                 {
-                    if closing_pair(prev) == Some(next) {
-                        if self.buffer.replace(head - 1..head + 1, "").is_ok() {
-                            self.selections.set_cursor(head - 1);
-                            self.status_message = None;
-                            self.ensure_cursor_visible();
-                            self.sync_window_title(window);
-                            window.notify_text_input_changed(&self.focus_handle);
-                            cx.notify();
-                            return;
-                        }
+                    if closing_pair(prev) == Some(next)
+                        && self.buffer.replace(head - 1..head + 1, "").is_ok()
+                    {
+                        self.selections.set_cursor(head - 1);
+                        self.status_message = None;
+                        self.ensure_cursor_visible();
+                        self.sync_window_title(window);
+                        window.notify_text_input_changed(&self.focus_handle);
+                        cx.notify();
+                        return;
                     }
                 }
             }
@@ -1551,7 +1565,8 @@ impl EditorView {
         self.marked_range = None;
         self.buffer.break_undo_group();
         if self.selections.primary().is_empty() {
-            self.selections.move_all(&self.buffer, Motion::WordLeft, true);
+            self.selections
+                .move_all(&self.buffer, Motion::WordLeft, true);
         }
         if self.selections.insert(&mut self.buffer, "").is_ok() {
             self.status_message = None;
@@ -1571,7 +1586,8 @@ impl EditorView {
         self.marked_range = None;
         self.buffer.break_undo_group();
         if self.selections.primary().is_empty() {
-            self.selections.move_all(&self.buffer, Motion::WordRight, true);
+            self.selections
+                .move_all(&self.buffer, Motion::WordRight, true);
         }
         if self.selections.insert(&mut self.buffer, "").is_ok() {
             self.status_message = None;
@@ -1631,8 +1647,7 @@ impl EditorView {
                     || before.ends_with('[')
                     || before.ends_with(':')
                     || before.ends_with("=>")
-                    || (self.language.is_markup_or_jsx()
-                        && unclosed_opening_tag(before).is_some())
+                    || (self.language.is_markup_or_jsx() && unclosed_opening_tag(before).is_some())
                 {
                     "    "
                 } else {
@@ -1736,8 +1751,7 @@ impl EditorView {
 
     fn on_save(&mut self, _: &Save, window: &mut Window, cx: &mut Context<Self>) {
         let Some(path) = self.file_path.clone() else {
-            self.status_message =
-                Some("No file path — use Save As (Ctrl+Shift+S)".to_string());
+            self.status_message = Some("No file path — use Save As (Ctrl+Shift+S)".to_string());
             cx.notify();
             return;
         };
@@ -1775,8 +1789,10 @@ impl EditorView {
                             let wrapped = format!("{ch}{selected}{close}");
                             self.buffer.break_undo_group();
                             if self.buffer.replace(range.clone(), &wrapped).is_ok() {
-                                self.selections
-                                    .set_selection(range.start + 1, range.start + 1 + selected.len());
+                                self.selections.set_selection(
+                                    range.start + 1,
+                                    range.start + 1 + selected.len(),
+                                );
                                 self.status_message = None;
                                 self.ensure_cursor_visible();
                                 self.sync_window_title(window);
@@ -1806,7 +1822,8 @@ impl EditorView {
                     let after_ok = match next_char {
                         None => true,
                         Some(nc) => {
-                            nc.is_whitespace() || matches!(nc, ')' | ']' | '}' | ',' | ';' | ':' | '>')
+                            nc.is_whitespace()
+                                || matches!(nc, ')' | ']' | '}' | ',' | ';' | ':' | '>')
                         }
                     };
                     let prev_is_ident = head > 0
@@ -2121,18 +2138,17 @@ impl Render for EditorView {
                     let popup_w = 280.0_f32;
                     let popup_h = (self.inline_completions.len() as f32 * 24.0 + 4.0).min(200.0);
                     let max_x = (f32::from(layout.bounds.size.width) - popup_w - 8.0).max(4.0);
-                    let local_x = (f32::from(caret.origin.x - layout.bounds.origin.x))
-                        .clamp(4.0, max_x);
+                    let local_x =
+                        (f32::from(caret.origin.x - layout.bounds.origin.x)).clamp(4.0, max_x);
                     let below_y =
                         f32::from(caret.origin.y - layout.bounds.origin.y + caret.size.height)
                             + 2.0;
-                    let local_y =
-                        if below_y + popup_h > f32::from(layout.bounds.size.height) {
-                            (f32::from(caret.origin.y - layout.bounds.origin.y) - popup_h - 2.0)
-                                .max(4.0)
-                        } else {
-                            below_y
-                        };
+                    let local_y = if below_y + popup_h > f32::from(layout.bounds.size.height) {
+                        (f32::from(caret.origin.y - layout.bounds.origin.y) - popup_h - 2.0)
+                            .max(4.0)
+                    } else {
+                        below_y
+                    };
 
                     let mut popup = div()
                         .absolute()
@@ -2190,19 +2206,19 @@ impl Render for EditorView {
             if let Some(layout) = &self.last_layout {
                 let head = self.selections.primary().head;
                 if let Some(caret) = layout.caret_bounds_for_offset(head) {
-                    let lines: Vec<String> = hover.lines().take(12).map(ToString::to_string).collect();
+                    let lines: Vec<String> =
+                        hover.lines().take(12).map(ToString::to_string).collect();
                     let popup_w = 460.0_f32;
                     let popup_h = (lines.len() as f32 * 18.0 + 18.0).min(240.0);
                     let max_x = (f32::from(layout.bounds.size.width) - popup_w - 8.0).max(4.0);
-                    let local_x = (f32::from(caret.origin.x - layout.bounds.origin.x))
-                        .clamp(4.0, max_x);
+                    let local_x =
+                        (f32::from(caret.origin.x - layout.bounds.origin.x)).clamp(4.0, max_x);
                     let above_y =
                         f32::from(caret.origin.y - layout.bounds.origin.y) - popup_h - 4.0;
                     let local_y = if above_y >= 4.0 {
                         above_y
                     } else {
-                        f32::from(caret.origin.y - layout.bounds.origin.y + caret.size.height)
-                            + 4.0
+                        f32::from(caret.origin.y - layout.bounds.origin.y + caret.size.height) + 4.0
                     };
 
                     let mut card = div()
@@ -2254,12 +2270,10 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::on_enter))
             .on_action(cx.listener(Self::on_tab))
             .on_action(cx.listener(Self::on_outdent))
-            .on_action(
-                cx.listener(|this, _: &MoveLeft, w, cx| {
-                    this.inline_completions.clear();
-                    this.move_cursor(Motion::Left, false, w, cx)
-                }),
-            )
+            .on_action(cx.listener(|this, _: &MoveLeft, w, cx| {
+                this.inline_completions.clear();
+                this.move_cursor(Motion::Left, false, w, cx)
+            }))
             .on_action(cx.listener(|this, _: &MoveRight, w, cx| {
                 this.inline_completions.clear();
                 this.move_cursor(Motion::Right, false, w, cx)
@@ -2427,7 +2441,11 @@ fn unclosed_opening_tag(before_cursor: &str) -> Option<String> {
     }
     let open_idx = trimmed.rfind('<')?;
     let inside = &trimmed[open_idx + 1..trimmed.len() - 1];
-    if inside.is_empty() || inside.starts_with('/') || inside.starts_with('!') || inside.starts_with('?') {
+    if inside.is_empty()
+        || inside.starts_with('/')
+        || inside.starts_with('!')
+        || inside.starts_with('?')
+    {
         return None;
     }
     let tag: String = inside

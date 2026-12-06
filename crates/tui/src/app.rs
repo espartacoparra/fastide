@@ -7,9 +7,7 @@ use std::thread;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use git::{side_by_side_diff, DiffRow, GitEntry, GitRepo, GitStatus};
-use lsp_client::{
-    server_candidates_for_language, server_key_for_language, Diagnostic, LspClient,
-};
+use lsp_client::{server_candidates_for_language, server_key_for_language, Diagnostic, LspClient};
 use ratatui::layout::Rect;
 use syntax::{extract_symbols, DocumentSymbol};
 use terminal::{
@@ -150,32 +148,136 @@ pub struct CommandEntry {
 }
 
 pub const COMMANDS: &[CommandEntry] = &[
-    CommandEntry { id: "file.new", label: "File: New Untitled File", shortcut: "Ctrl+N" },
-    CommandEntry { id: "file.save", label: "File: Save", shortcut: "Ctrl+S" },
-    CommandEntry { id: "file.saveAs", label: "File: Save As...", shortcut: "" },
-    CommandEntry { id: "file.close", label: "File: Close Tab", shortcut: "Ctrl+W" },
-    CommandEntry { id: "file.reopen", label: "File: Reopen Closed Tab", shortcut: "" },
-    CommandEntry { id: "workspace.openFolder", label: "File: Open Folder...", shortcut: "" },
-    CommandEntry { id: "view.explorer", label: "View: Toggle Sidebar / Explorer", shortcut: "Ctrl+B" },
-    CommandEntry { id: "view.focusExplorer", label: "View: Focus Explorer", shortcut: "Alt+E" },
-    CommandEntry { id: "view.search", label: "View: Global Search", shortcut: "Alt+S" },
-    CommandEntry { id: "view.git", label: "View: Source Control (Git)", shortcut: "Alt+G" },
-    CommandEntry { id: "view.cyclePane", label: "View: Focus Next Pane", shortcut: "F6" },
-    CommandEntry { id: "view.terminal", label: "View: Toggle Integrated Terminal", shortcut: "F4" },
-    CommandEntry { id: "view.layoutPreset", label: "View: Select Layout Preset...", shortcut: "Alt+P" },
-    CommandEntry { id: "view.layout", label: "View: Customize Layout...", shortcut: "Alt+L" },
-    CommandEntry { id: "view.theme", label: "Preferences: Color Theme", shortcut: "Alt+T" },
-    CommandEntry { id: "edit.find", label: "Edit: Find in File", shortcut: "Ctrl+F" },
-    CommandEntry { id: "edit.replace", label: "Edit: Find and Replace", shortcut: "Ctrl+H" },
-    CommandEntry { id: "go.file", label: "Go to File (Quick Open)", shortcut: "Ctrl+P" },
-    CommandEntry { id: "go.line", label: "Go to Line...", shortcut: "Ctrl+G" },
-    CommandEntry { id: "go.symbol", label: "Go to Symbol in Editor", shortcut: "Alt+O" },
-    CommandEntry { id: "go.problems", label: "View: Problems (Diagnostics)", shortcut: "" },
-    CommandEntry { id: "lsp.definition", label: "LSP: Go to Definition", shortcut: "F12" },
-    CommandEntry { id: "lsp.hover", label: "LSP: Show Hover Info", shortcut: "F2" },
-    CommandEntry { id: "git.refresh", label: "Git: Refresh Status", shortcut: "" },
-    CommandEntry { id: "git.stageAll", label: "Git: Stage All Changes", shortcut: "" },
-    CommandEntry { id: "app.quit", label: "Quit FastIDE TUI", shortcut: "Ctrl+Q" },
+    CommandEntry {
+        id: "file.new",
+        label: "File: New Untitled File",
+        shortcut: "Ctrl+N",
+    },
+    CommandEntry {
+        id: "file.save",
+        label: "File: Save",
+        shortcut: "Ctrl+S",
+    },
+    CommandEntry {
+        id: "file.saveAs",
+        label: "File: Save As...",
+        shortcut: "",
+    },
+    CommandEntry {
+        id: "file.close",
+        label: "File: Close Tab",
+        shortcut: "Ctrl+W",
+    },
+    CommandEntry {
+        id: "file.reopen",
+        label: "File: Reopen Closed Tab",
+        shortcut: "",
+    },
+    CommandEntry {
+        id: "workspace.openFolder",
+        label: "File: Open Folder...",
+        shortcut: "",
+    },
+    CommandEntry {
+        id: "view.explorer",
+        label: "View: Toggle Sidebar / Explorer",
+        shortcut: "Ctrl+B",
+    },
+    CommandEntry {
+        id: "view.focusExplorer",
+        label: "View: Focus Explorer",
+        shortcut: "Alt+E",
+    },
+    CommandEntry {
+        id: "view.search",
+        label: "View: Global Search",
+        shortcut: "Alt+S",
+    },
+    CommandEntry {
+        id: "view.git",
+        label: "View: Source Control (Git)",
+        shortcut: "Alt+G",
+    },
+    CommandEntry {
+        id: "view.cyclePane",
+        label: "View: Focus Next Pane",
+        shortcut: "F6",
+    },
+    CommandEntry {
+        id: "view.terminal",
+        label: "View: Toggle Integrated Terminal",
+        shortcut: "F4",
+    },
+    CommandEntry {
+        id: "view.layoutPreset",
+        label: "View: Select Layout Preset...",
+        shortcut: "Alt+P",
+    },
+    CommandEntry {
+        id: "view.layout",
+        label: "View: Customize Layout...",
+        shortcut: "Alt+L",
+    },
+    CommandEntry {
+        id: "view.theme",
+        label: "Preferences: Color Theme",
+        shortcut: "Alt+T",
+    },
+    CommandEntry {
+        id: "edit.find",
+        label: "Edit: Find in File",
+        shortcut: "Ctrl+F",
+    },
+    CommandEntry {
+        id: "edit.replace",
+        label: "Edit: Find and Replace",
+        shortcut: "Ctrl+H",
+    },
+    CommandEntry {
+        id: "go.file",
+        label: "Go to File (Quick Open)",
+        shortcut: "Ctrl+P",
+    },
+    CommandEntry {
+        id: "go.line",
+        label: "Go to Line...",
+        shortcut: "Ctrl+G",
+    },
+    CommandEntry {
+        id: "go.symbol",
+        label: "Go to Symbol in Editor",
+        shortcut: "Alt+O",
+    },
+    CommandEntry {
+        id: "go.problems",
+        label: "View: Problems (Diagnostics)",
+        shortcut: "",
+    },
+    CommandEntry {
+        id: "lsp.definition",
+        label: "LSP: Go to Definition",
+        shortcut: "F12",
+    },
+    CommandEntry {
+        id: "lsp.hover",
+        label: "LSP: Show Hover Info",
+        shortcut: "F2",
+    },
+    CommandEntry {
+        id: "git.refresh",
+        label: "Git: Refresh Status",
+        shortcut: "",
+    },
+    CommandEntry {
+        id: "git.stageAll",
+        label: "Git: Stage All Changes",
+        shortcut: "",
+    },
+    CommandEntry {
+        id: "app.quit",
+        label: "Quit FastIDE TUI",
+        shortcut: "Ctrl+Q",
+    },
 ];
 
 pub struct TuiApp {
@@ -264,10 +366,7 @@ impl TuiApp {
         Self::new_with_session_path(cli_paths, tui_session_path())
     }
 
-    pub fn new_with_session_path(
-        cli_paths: Vec<PathBuf>,
-        session_path: Option<PathBuf>,
-    ) -> Self {
+    pub fn new_with_session_path(cli_paths: Vec<PathBuf>, session_path: Option<PathBuf>) -> Self {
         let saved_session = session_path
             .as_deref()
             .and_then(TuiSessionState::load_from)
@@ -282,7 +381,9 @@ impl TuiApp {
         let layout = saved_session.layout.clamped();
 
         let file_tree = root_dir.as_deref().and_then(|r| FileTree::open(r).ok());
-        let watcher = root_dir.as_deref().and_then(|r| WorkspaceWatcher::watch(r).ok());
+        let watcher = root_dir
+            .as_deref()
+            .and_then(|r| WorkspaceWatcher::watch(r).ok());
         let git_repo = root_dir.as_deref().and_then(GitRepo::discover);
         let git_repos = git_repo.clone().into_iter().collect::<Vec<_>>();
         let (git_status_tx, git_status_rx) = mpsc::channel();
@@ -601,7 +702,8 @@ impl TuiApp {
         self.hover_popup = None;
 
         // Modal overlays intercept first.
-        match self.focus {
+        let focus = self.focus;
+        match focus {
             FocusPane::ConfirmClose => {
                 self.handle_confirm_key(key);
                 return;
@@ -614,10 +716,8 @@ impl TuiApp {
                 self.handle_explorer_prompt_key(key);
                 return;
             }
-            FocusPane::Terminal => {
-                if self.handle_terminal_key(key) {
-                    return;
-                }
+            FocusPane::Terminal if self.handle_terminal_key(key) => {
+                return;
             }
             _ => {}
         }
@@ -906,10 +1006,8 @@ impl TuiApp {
                                     self.layout.set_explorer_position(target);
                                     self.sync_layout_state();
                                     self.save_session();
-                                    self.notice = Some(format!(
-                                        "Moved Explorer to {}",
-                                        target.label()
-                                    ));
+                                    self.notice =
+                                        Some(format!("Moved Explorer to {}", target.label()));
                                 }
                                 DraggablePanel::Git => {
                                     let target = if cur_col < ws.x + ws.width / 2 {
@@ -920,8 +1018,7 @@ impl TuiApp {
                                     self.layout.set_git_position(target);
                                     self.sync_layout_state();
                                     self.save_session();
-                                    self.notice =
-                                        Some(format!("Moved Git to {}", target.label()));
+                                    self.notice = Some(format!("Moved Git to {}", target.label()));
                                 }
                                 DraggablePanel::Terminal => {
                                     let target = if cur_col >= ws.x + (ws.width * 2) / 3 {
@@ -1042,9 +1139,8 @@ impl TuiApp {
                     if self.diff_view.is_none() {
                         let gutter_w = self.editor_gutter_width();
                         let rel_y = row.saturating_sub(rects.editor.y) as usize;
-                        let rel_x = col
-                            .saturating_sub(rects.editor.x)
-                            .saturating_sub(gutter_w) as usize;
+                        let rel_x =
+                            col.saturating_sub(rects.editor.x).saturating_sub(gutter_w) as usize;
                         let extend = mouse.modifiers.contains(KeyModifiers::SHIFT);
                         if let Some(ed) = self.active_editor_mut() {
                             let line = ed.scroll_y + rel_y;
@@ -1142,10 +1238,7 @@ impl TuiApp {
         modifiers: KeyModifiers,
     ) -> bool {
         let rects = self.layout_rects;
-        if !self.terminal_open
-            || !contains(rects.terminal, col, row)
-            || row <= rects.terminal.y
-        {
+        if !self.terminal_open || !contains(rects.terminal, col, row) || row <= rects.terminal.y {
             return false;
         }
         let term_row = row - (rects.terminal.y + 1);
@@ -1262,15 +1355,13 @@ impl TuiApp {
             }
             FocusPane::Palette => {
                 if self.palette_mode != PaletteMode::LayoutConfig {
-                    self.palette_query
-                        .push_str(&text.replace(['\r', '\n'], ""));
+                    self.palette_query.push_str(&text.replace(['\r', '\n'], ""));
                     self.palette_selected = 0;
                     self.preview_selected_palette_item();
                 }
             }
             FocusPane::SearchInput => {
-                self.search_query
-                    .push_str(&text.replace(['\r', '\n'], ""));
+                self.search_query.push_str(&text.replace(['\r', '\n'], ""));
                 self.run_global_search();
             }
             FocusPane::GitCommitInput => {
@@ -1285,8 +1376,7 @@ impl TuiApp {
                 }
             }
             FocusPane::ReplaceInput => {
-                self.replace_query
-                    .push_str(&text.replace(['\r', '\n'], ""));
+                self.replace_query.push_str(&text.replace(['\r', '\n'], ""));
             }
             FocusPane::ExplorerPrompt => {
                 if let Some(prompt) = &mut self.explorer_prompt {
@@ -1680,9 +1770,9 @@ impl TuiApp {
                                         "Created file".to_string()
                                     })
                                 }
-                                ExplorerPromptKind::NewFolder { parent } => {
-                                    tree.create_dir(&parent, &name).map(|_| "Created folder".to_string())
-                                }
+                                ExplorerPromptKind::NewFolder { parent } => tree
+                                    .create_dir(&parent, &name)
+                                    .map(|_| "Created folder".to_string()),
                                 ExplorerPromptKind::Rename { target } => {
                                     tree.rename(&target, &name).map(|_| "Renamed".to_string())
                                 }
@@ -1747,7 +1837,8 @@ impl TuiApp {
             }
             KeyCode::Down | KeyCode::Char('j') => {
                 if !self.search_results.is_empty() {
-                    self.search_selected = (self.search_selected + 1).min(self.search_results.len() - 1);
+                    self.search_selected =
+                        (self.search_selected + 1).min(self.search_results.len() - 1);
                 }
             }
             KeyCode::Enter => {
@@ -1779,7 +1870,8 @@ impl TuiApp {
     // ────────────────────────── Git Sidebar ──────────────────────────
 
     pub fn git_entries_flat(&self) -> Vec<(bool, &GitEntry)> {
-        let mut out = Vec::with_capacity(self.git_status.staged.len() + self.git_status.unstaged.len());
+        let mut out =
+            Vec::with_capacity(self.git_status.staged.len() + self.git_status.unstaged.len());
         for e in &self.git_status.staged {
             out.push((true, e));
         }
@@ -1856,7 +1948,8 @@ impl TuiApp {
                                 self.git_commit_msg.clear();
                                 self.diff_view = None;
                                 self.refresh_git_status();
-                                self.notice = Some(out.lines().next().unwrap_or("Committed").to_string());
+                                self.notice =
+                                    Some(out.lines().next().unwrap_or("Committed").to_string());
                                 memory::reclaim_memory();
                             }
                             Err(e) => self.notice = Some(format!("Commit failed: {e}")),
@@ -2012,10 +2105,9 @@ impl TuiApp {
     }
 
     fn cycle_focus_pane(&mut self) {
-        let has_explorer =
-            self.sidebar_open && self.layout.explorer != PanelPosition::Hidden;
-        let has_git = self.sidebar_open
-            && (self.layout.git != PanelPosition::Hidden || has_explorer);
+        let has_explorer = self.sidebar_open && self.layout.explorer != PanelPosition::Hidden;
+        let has_git =
+            self.sidebar_open && (self.layout.git != PanelPosition::Hidden || has_explorer);
 
         match self.focus {
             FocusPane::Editor => {
@@ -2435,7 +2527,12 @@ impl TuiApp {
                 .palette_symbols
                 .iter()
                 .filter(|s| q.is_empty() || s.name.to_lowercase().contains(&q))
-                .map(|s| (format!("{}  {}", s.kind, s.name), format!("Ln {}", s.line + 1)))
+                .map(|s| {
+                    (
+                        format!("{}  {}", s.kind, s.name),
+                        format!("Ln {}", s.line + 1),
+                    )
+                })
                 .collect(),
             PaletteMode::Problems => self
                 .palette_problems

@@ -161,7 +161,9 @@ impl TuiLayoutPreset {
             TuiLayoutPreset::Classic => "Classic (Explorer Left · Git Right · Terminal Bottom)",
             TuiLayoutPreset::VsCode => "VS Code (Explorer Left · Terminal Bottom)",
             TuiLayoutPreset::Focus => "Focus (Explorer Left · Minimal Chrome)",
-            TuiLayoutPreset::RightHand => "Right-Handed (Git Left · Explorer Right · Terminal Bottom)",
+            TuiLayoutPreset::RightHand => {
+                "Right-Handed (Git Left · Explorer Right · Terminal Bottom)"
+            }
             TuiLayoutPreset::Minimal => "Minimal (Editor Only)",
             TuiLayoutPreset::Custom => "Custom",
         }
@@ -420,7 +422,11 @@ mod tests {
 
     #[test]
     fn parse_and_as_str_roundtrip_all_variants() {
-        for pos in [PanelPosition::Left, PanelPosition::Right, PanelPosition::Hidden] {
+        for pos in [
+            PanelPosition::Left,
+            PanelPosition::Right,
+            PanelPosition::Hidden,
+        ] {
             assert_eq!(PanelPosition::parse(pos.as_str()), Some(pos));
         }
         for pos in [

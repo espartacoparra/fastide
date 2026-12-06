@@ -155,10 +155,8 @@ mod tests {
 
     #[test]
     fn theme_and_workspace_persist_across_reopen() {
-        let base = std::env::temp_dir().join(format!(
-            "fastide-tui-e2e-persist-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("fastide-tui-e2e-persist-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let ws_a = base.join("ws-a");
         let ws_b = base.join("ws-b");
@@ -198,16 +196,21 @@ mod tests {
         );
 
         // 3. Reopen with explicit CLI path ws_a: CLI wins and updates saved session.
-        let cli_override = TuiApp::new_with_session_path(vec![ws_a.clone()], Some(session_file.clone()));
+        let cli_override =
+            TuiApp::new_with_session_path(vec![ws_a.clone()], Some(session_file.clone()));
         assert_eq!(
-            cli_override.workspace_dir().map(std::path::Path::to_path_buf),
+            cli_override
+                .workspace_dir()
+                .map(std::path::Path::to_path_buf),
             Some(ws_a.canonicalize().unwrap())
         );
         drop(cli_override);
 
         let reopened_after_cli = TuiApp::new_with_session_path(Vec::new(), Some(session_file));
         assert_eq!(
-            reopened_after_cli.workspace_dir().map(std::path::Path::to_path_buf),
+            reopened_after_cli
+                .workspace_dir()
+                .map(std::path::Path::to_path_buf),
             Some(ws_a.canonicalize().unwrap())
         );
         assert_eq!(reopened_after_cli.theme.name, "Tokyo Night");
@@ -217,10 +220,8 @@ mod tests {
 
     #[test]
     fn layout_config_modal_persists_and_renders_all_presets() {
-        let base = std::env::temp_dir().join(format!(
-            "fastide-tui-e2e-layout-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("fastide-tui-e2e-layout-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
         let session_file = base.join("tui-session.conf");
@@ -277,7 +278,10 @@ mod tests {
         // Row 5 (Terminal Position): Bottom -> Right
         app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
-        assert_eq!(app.layout.terminal_position, layout::TerminalPosition::Right);
+        assert_eq!(
+            app.layout.terminal_position,
+            layout::TerminalPosition::Right
+        );
 
         // Row 6 (Terminal Size): 40 -> 42 cols
         app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
@@ -439,11 +443,7 @@ mod tests {
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
         let buf = terminal.backend().buffer().clone();
-        let all_text: String = buf
-            .content()
-            .iter()
-            .map(|c| c.symbol())
-            .collect();
+        let all_text: String = buf.content().iter().map(|c| c.symbol()).collect();
         assert!(all_text.contains("Original — app.rs"));
         assert!(
             all_text.contains("Modified (Working Tree) — app.rs")
@@ -466,10 +466,8 @@ mod tests {
     fn mouse_drag_resizes_and_moves_panels_and_persists_to_session() {
         use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 
-        let base = std::env::temp_dir().join(format!(
-            "fastide-tui-mouse-layout-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("fastide-tui-mouse-layout-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
         let session_file = base.join("tui-session.conf");
@@ -645,6 +643,9 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(saw_sgr, "expected forwarded SGR mouse bytes (1b 5b 3c) in PTY");
+        assert!(
+            saw_sgr,
+            "expected forwarded SGR mouse bytes (1b 5b 3c) in PTY"
+        );
     }
 }

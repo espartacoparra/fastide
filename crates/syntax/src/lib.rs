@@ -405,7 +405,9 @@ fn highlight_css(line: &str) -> Vec<HighlightSpan> {
         if bytes[i] == b'#' {
             let start = i;
             i += 1;
-            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b'_') {
+            while i < len
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b'_')
+            {
                 i += 1;
             }
             push_span(&mut spans, start..i, TokenKind::Number);
@@ -899,16 +901,14 @@ pub fn extract_symbols(text: &str, lang: Language) -> Vec<DocumentSymbol> {
                     }
                 }
             }
-            Language::Css => {
-                if line.ends_with('{') && !line.starts_with("/*") {
-                    let sel = line.trim_end_matches('{').trim();
-                    if !sel.is_empty() {
-                        out.push(DocumentSymbol {
-                            name: sel.to_string(),
-                            kind: "rule",
-                            line: line_no,
-                        });
-                    }
+            Language::Css if line.ends_with('{') && !line.starts_with("/*") => {
+                let sel = line.trim_end_matches('{').trim();
+                if !sel.is_empty() {
+                    out.push(DocumentSymbol {
+                        name: sel.to_string(),
+                        kind: "rule",
+                        line: line_no,
+                    });
                 }
             }
             _ => {}
@@ -952,7 +952,8 @@ mod tests {
 
     #[test]
     fn extracts_symbols_for_tsx_html_and_rust() {
-        let tsx = "export interface Props {}\nexport const App = () => <div/>;\nfunction helper() {}";
+        let tsx =
+            "export interface Props {}\nexport const App = () => <div/>;\nfunction helper() {}";
         let syms = extract_symbols(tsx, Language::TypeScriptReact);
         assert_eq!(syms.len(), 3);
         assert_eq!(syms[0].name, "Props");

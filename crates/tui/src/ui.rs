@@ -149,7 +149,11 @@ pub fn draw(frame: &mut Frame, app: &mut TuiApp) {
 
     // Main split: optional Find bar + Editor/Diff + optional Terminal (Bottom or Right)
     let find_h = if app.find_open && app.diff_view.is_none() {
-        if app.find_with_replace { 2 } else { 1 }
+        if app.find_with_replace {
+            2
+        } else {
+            1
+        }
     } else {
         0
     };
@@ -306,7 +310,10 @@ fn draw_tab_bar(frame: &mut Frame, app: &TuiApp, area: Rect) {
                 .bg(rgb(t.tab_inactive_bg))
         };
         spans.push(Span::styled(label, style));
-        spans.push(Span::styled("│", Style::default().fg(rgb(t.tab_border)).bg(bar_bg)));
+        spans.push(Span::styled(
+            "│",
+            Style::default().fg(rgb(t.tab_border)).bg(bar_bg),
+        ));
         used += w + 1;
     }
 
@@ -327,12 +334,7 @@ fn draw_tab_bar(frame: &mut Frame, app: &TuiApp, area: Rect) {
     frame.render_widget(para, area);
 }
 
-fn draw_sidebar_pane(
-    frame: &mut Frame,
-    app: &TuiApp,
-    area: Rect,
-    forced_tab: Option<SidebarTab>,
-) {
+fn draw_sidebar_pane(frame: &mut Frame, app: &TuiApp, area: Rect, forced_tab: Option<SidebarTab>) {
     let t = &app.theme;
     let bg = rgb(t.sidebar_bg);
     let fg = rgb(t.sidebar_fg);
@@ -401,14 +403,21 @@ fn draw_sidebar_pane(
                     let is_sel = abs_idx == app.explorer_selected;
                     let indent = "  ".repeat(row.depth.min(8));
                     let glyph = if row.is_dir {
-                        if row.expanded { "▾ " } else { "▸ " }
+                        if row.expanded {
+                            "▾ "
+                        } else {
+                            "▸ "
+                        }
                     } else {
                         "  "
                     };
                     let raw = format!(" {indent}{glyph}{}", row.name);
                     let text = pad_or_truncate(&raw, w);
                     let style = if is_sel && focused {
-                        Style::default().fg(rgb(t.tab_active_fg)).bg(sel_bg).add_modifier(Modifier::BOLD)
+                        Style::default()
+                            .fg(rgb(t.tab_active_fg))
+                            .bg(sel_bg)
+                            .add_modifier(Modifier::BOLD)
                     } else if is_sel {
                         Style::default().fg(fg).bg(rgb(t.current_line_bg))
                     } else if row.is_dir {
@@ -419,7 +428,10 @@ fn draw_sidebar_pane(
                     lines.push(Line::from(Span::styled(text, style)));
                 }
             } else {
-                lines.push(Line::from(Span::styled(" No folder open", Style::default().fg(muted).bg(bg))));
+                lines.push(Line::from(Span::styled(
+                    " No folder open",
+                    Style::default().fg(muted).bg(bg),
+                )));
             }
 
             if let Some(prompt) = &app.explorer_prompt {
@@ -435,7 +447,9 @@ fn draw_sidebar_pane(
                         .fg(rgb(t.tab_active_fg))
                         .bg(rgb(t.palette_input_bg)),
                 )));
-                let cx = body.x + (1 + label.len() + prompt.value.chars().count()).min(w.saturating_sub(1)) as u16;
+                let cx = body.x
+                    + (1 + label.len() + prompt.value.chars().count()).min(w.saturating_sub(1))
+                        as u16;
                 let cy = body.y + lines.len().saturating_sub(1) as u16;
                 frame.set_cursor_position(Position::new(cx, cy));
             }
@@ -456,7 +470,9 @@ fn draw_sidebar_pane(
             lines.push(Line::from(Span::styled(input_text, input_style)));
 
             if app.focus == FocusPane::SearchInput {
-                let cx = body.x + (input_prefix.len() + app.search_query.chars().count()).min(w.saturating_sub(1)) as u16;
+                let cx = body.x
+                    + (input_prefix.len() + app.search_query.chars().count())
+                        .min(w.saturating_sub(1)) as u16;
                 frame.set_cursor_position(Position::new(cx, body.y));
             }
 
@@ -467,7 +483,10 @@ fn draw_sidebar_pane(
                 } else {
                     " No matches"
                 };
-                lines.push(Line::from(Span::styled(hint, Style::default().fg(muted).bg(bg))));
+                lines.push(Line::from(Span::styled(
+                    hint,
+                    Style::default().fg(muted).bg(bg),
+                )));
             } else {
                 for (i, m) in app.search_results.iter().take(max_rows).enumerate() {
                     let is_sel = i == app.search_selected && app.focus == FocusPane::Sidebar;
@@ -522,7 +541,8 @@ fn draw_sidebar_pane(
                 )));
 
                 let commit_prefix = " msg: ";
-                let commit_text = pad_or_truncate(&format!("{commit_prefix}{}", app.git_commit_msg), w);
+                let commit_text =
+                    pad_or_truncate(&format!("{commit_prefix}{}", app.git_commit_msg), w);
                 let commit_style = if app.focus == FocusPane::GitCommitInput {
                     Style::default()
                         .fg(rgb(t.tab_active_fg))
@@ -532,15 +552,15 @@ fn draw_sidebar_pane(
                 };
                 lines.push(Line::from(Span::styled(commit_text, commit_style)));
                 if app.focus == FocusPane::GitCommitInput {
-                    let cx = body.x + (commit_prefix.len() + app.git_commit_msg.chars().count()).min(w.saturating_sub(1)) as u16;
+                    let cx = body.x
+                        + (commit_prefix.len() + app.git_commit_msg.chars().count())
+                            .min(w.saturating_sub(1)) as u16;
                     frame.set_cursor_position(Position::new(cx, body.y + 1));
                 }
 
                 let flat = app.git_entries_flat();
                 let show_hint = body.height >= 4;
-                let max_rows = body
-                    .height
-                    .saturating_sub(if show_hint { 3 } else { 2 }) as usize;
+                let max_rows = body.height.saturating_sub(if show_hint { 3 } else { 2 }) as usize;
 
                 if app.git_loading && flat.is_empty() {
                     lines.push(Line::from(Span::styled(
@@ -553,11 +573,8 @@ fn draw_sidebar_pane(
                         Style::default().fg(muted).bg(bg),
                     )));
                 } else {
-                    for (idx, (staged, entry)) in flat
-                        .iter()
-                        .enumerate()
-                        .skip(app.git_scroll)
-                        .take(max_rows)
+                    for (idx, (staged, entry)) in
+                        flat.iter().enumerate().skip(app.git_scroll).take(max_rows)
                     {
                         let is_sel = idx == app.git_selected && focused;
                         let tag = if *staged { "S" } else { " " };
@@ -600,12 +617,18 @@ fn draw_sidebar_pane(
                             ));
                             let pad = w.saturating_sub(used + 2 + dir_w);
                             if pad > 0 {
-                                spans.push(Span::styled(" ".repeat(pad), Style::default().bg(row_bg)));
+                                spans.push(Span::styled(
+                                    " ".repeat(pad),
+                                    Style::default().bg(row_bg),
+                                ));
                             }
                         } else {
                             let pad = w.saturating_sub(used);
                             if pad > 0 {
-                                spans.push(Span::styled(" ".repeat(pad), Style::default().bg(row_bg)));
+                                spans.push(Span::styled(
+                                    " ".repeat(pad),
+                                    Style::default().bg(row_bg),
+                                ));
                             }
                         }
                         lines.push(Line::from(spans));
@@ -646,7 +669,10 @@ fn sidebar_tab_span<'a>(label: &'a str, active: bool, t: &theme::Theme, focused:
                 .add_modifier(Modifier::BOLD),
         )
     } else {
-        Span::styled(label, Style::default().fg(rgb(t.muted_fg)).bg(rgb(t.sidebar_bg)))
+        Span::styled(
+            label,
+            Style::default().fg(rgb(t.muted_fg)).bg(rgb(t.sidebar_bg)),
+        )
     }
 }
 
@@ -672,7 +698,13 @@ fn draw_find_bar(frame: &mut Frame, app: &TuiApp, area: Rect) {
         Span::styled(find_prefix, Style::default().fg(muted).bg(bg)),
         Span::styled(
             app.find_query.clone(),
-            Style::default().fg(fg).bg(if app.focus == FocusPane::FindInput { input_bg } else { bg }),
+            Style::default()
+                .fg(fg)
+                .bg(if app.focus == FocusPane::FindInput {
+                    input_bg
+                } else {
+                    bg
+                }),
         ),
         Span::styled(count_str, Style::default().fg(muted).bg(bg)),
     ])];
@@ -683,7 +715,13 @@ fn draw_find_bar(frame: &mut Frame, app: &TuiApp, area: Rect) {
             Span::styled(rep_prefix, Style::default().fg(muted).bg(bg)),
             Span::styled(
                 app.replace_query.clone(),
-                Style::default().fg(fg).bg(if app.focus == FocusPane::ReplaceInput { input_bg } else { bg }),
+                Style::default()
+                    .fg(fg)
+                    .bg(if app.focus == FocusPane::ReplaceInput {
+                        input_bg
+                    } else {
+                        bg
+                    }),
             ),
             Span::styled(
                 "  Tab:switch  Enter:one  Ctrl+Enter:all",
@@ -695,10 +733,14 @@ fn draw_find_bar(frame: &mut Frame, app: &TuiApp, area: Rect) {
     frame.render_widget(Paragraph::new(lines).style(Style::default().bg(bg)), area);
 
     if app.focus == FocusPane::FindInput {
-        let cx = area.x + (find_prefix.len() + app.find_query.chars().count()).min(area.width.saturating_sub(1) as usize) as u16;
+        let cx = area.x
+            + (find_prefix.len() + app.find_query.chars().count())
+                .min(area.width.saturating_sub(1) as usize) as u16;
         frame.set_cursor_position(Position::new(cx, area.y));
     } else if app.focus == FocusPane::ReplaceInput && area.height >= 2 {
-        let cx = area.x + (10 + app.replace_query.chars().count()).min(area.width.saturating_sub(1) as usize) as u16;
+        let cx = area.x
+            + (10 + app.replace_query.chars().count()).min(area.width.saturating_sub(1) as usize)
+                as u16;
         frame.set_cursor_position(Position::new(cx, area.y + 1));
     }
 }
@@ -733,12 +775,10 @@ fn draw_editor(frame: &mut Frame, app: &TuiApp, area: Rect) {
     for row_idx in 0..vp_rows {
         let line_idx = ed.scroll_y + row_idx;
         if line_idx >= total_lines {
-            lines.push(Line::from(vec![
-                Span::styled(
-                    format!(" {:>digits$}   ", "~"),
-                    Style::default().fg(rgb(t.muted_fg)).bg(gutter_bg),
-                ),
-            ]));
+            lines.push(Line::from(vec![Span::styled(
+                format!(" {:>digits$}   ", "~"),
+                Style::default().fg(rgb(t.muted_fg)).bg(gutter_bg),
+            )]));
             continue;
         }
 
@@ -773,14 +813,20 @@ fn draw_editor(frame: &mut Frame, app: &TuiApp, area: Rect) {
         };
 
         let mut spans: Vec<Span> = Vec::new();
-        spans.push(Span::styled(diag_ch, Style::default().fg(diag_color).bg(gutter_bg)));
+        spans.push(Span::styled(
+            diag_ch,
+            Style::default().fg(diag_color).bg(gutter_bg),
+        ));
         spans.push(Span::styled(
             format!("{:>digits$} ", line_idx + 1),
             Style::default()
                 .fg(if is_cur { ln_active_fg } else { ln_fg })
                 .bg(gutter_bg),
         ));
-        spans.push(Span::styled(git_ch, Style::default().fg(git_color).bg(gutter_bg)));
+        spans.push(Span::styled(
+            git_ch,
+            Style::default().fg(git_color).bg(gutter_bg),
+        ));
         spans.push(Span::styled(" ", Style::default().bg(line_bg)));
 
         let line_start = ed.buffer.line_start_offset(line_idx).unwrap_or(0);
@@ -826,7 +872,10 @@ fn draw_editor(frame: &mut Frame, app: &TuiApp, area: Rect) {
         if is_cur && col_pos < ed.scroll_x + code_w {
             let pad = (ed.scroll_x + code_w) - col_pos.max(ed.scroll_x);
             if pad > 0 {
-                spans.push(Span::styled(" ".repeat(pad), Style::default().bg(cur_line_bg)));
+                spans.push(Span::styled(
+                    " ".repeat(pad),
+                    Style::default().bg(cur_line_bg),
+                ));
             }
         }
 
@@ -862,12 +911,36 @@ fn draw_diff_view(frame: &mut Frame, app: &TuiApp, area: Rect) {
         return;
     }
 
-    let del_bg = if light { rgb_u32(0xffeef0) } else { rgb_u32(0x3a1d1d) };
-    let del_fg = if light { rgb_u32(0x9e1c23) } else { rgb_u32(0xf8b4b4) };
-    let add_bg = if light { rgb_u32(0xe6ffed) } else { rgb_u32(0x1b3324) };
-    let add_fg = if light { rgb_u32(0x165b33) } else { rgb_u32(0xa7f3d0) };
-    let hunk_bg = if light { rgb_u32(0xddf4ff) } else { rgb_u32(0x1f2d3d) };
-    let hunk_fg = if light { rgb_u32(0x0969da) } else { rgb_u32(0x75beff) };
+    let del_bg = if light {
+        rgb_u32(0xffeef0)
+    } else {
+        rgb_u32(0x3a1d1d)
+    };
+    let del_fg = if light {
+        rgb_u32(0x9e1c23)
+    } else {
+        rgb_u32(0xf8b4b4)
+    };
+    let add_bg = if light {
+        rgb_u32(0xe6ffed)
+    } else {
+        rgb_u32(0x1b3324)
+    };
+    let add_fg = if light {
+        rgb_u32(0x165b33)
+    } else {
+        rgb_u32(0xa7f3d0)
+    };
+    let hunk_bg = if light {
+        rgb_u32(0xddf4ff)
+    } else {
+        rgb_u32(0x1f2d3d)
+    };
+    let hunk_fg = if light {
+        rgb_u32(0x0969da)
+    } else {
+        rgb_u32(0x75beff)
+    };
     let empty_bg = rgb(t.sidebar_bg);
 
     let total_w = area.width as usize;
@@ -1029,7 +1102,10 @@ fn draw_terminal(frame: &mut Frame, app: &TuiApp, area: Rect) {
         &format!(" TERMINAL · {title}  (Alt+Up: editor  F4: hide)"),
         rows[0].width as usize,
     );
-    frame.render_widget(Paragraph::new(Line::from(Span::styled(header, hdr_style))), rows[0]);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(header, hdr_style))),
+        rows[0],
+    );
 
     let body = rows[1];
     let Some(term) = &app.terminal else {
@@ -1084,10 +1160,21 @@ fn draw_status_bar(frame: &mut Frame, app: &TuiApp, area: Rect) {
     let base = Style::default().fg(fg).bg(bg);
 
     let drag_hint = match app.mouse_drag {
-        Some(MouseDrag::ResizeLeft) => Some(format!(" [RESIZE LEFT: {} cols] │", app.layout.left_width)),
-        Some(MouseDrag::ResizeRight) => Some(format!(" [RESIZE RIGHT: {} cols] │", app.layout.right_width)),
-        Some(MouseDrag::ResizeTerminalBottom) => Some(format!(" [RESIZE TERM: {} rows] │", app.layout.terminal_height)),
-        Some(MouseDrag::ResizeTerminalRight) => Some(format!(" [RESIZE TERM: {} cols] │", app.layout.terminal_width)),
+        Some(MouseDrag::ResizeLeft) => {
+            Some(format!(" [RESIZE LEFT: {} cols] │", app.layout.left_width))
+        }
+        Some(MouseDrag::ResizeRight) => Some(format!(
+            " [RESIZE RIGHT: {} cols] │",
+            app.layout.right_width
+        )),
+        Some(MouseDrag::ResizeTerminalBottom) => Some(format!(
+            " [RESIZE TERM: {} rows] │",
+            app.layout.terminal_height
+        )),
+        Some(MouseDrag::ResizeTerminalRight) => Some(format!(
+            " [RESIZE TERM: {} cols] │",
+            app.layout.terminal_width
+        )),
         Some(MouseDrag::MovePanel {
             panel,
             cur_col,
@@ -1098,15 +1185,27 @@ fn draw_status_bar(frame: &mut Frame, app: &TuiApp, area: Rect) {
             let (name, target) = match panel {
                 DraggablePanel::Explorer => (
                     "Explorer",
-                    if cur_col < ws.x + ws.width / 2 { "Left" } else { "Right" },
+                    if cur_col < ws.x + ws.width / 2 {
+                        "Left"
+                    } else {
+                        "Right"
+                    },
                 ),
                 DraggablePanel::Git => (
                     "Git",
-                    if cur_col < ws.x + ws.width / 2 { "Left" } else { "Right" },
+                    if cur_col < ws.x + ws.width / 2 {
+                        "Left"
+                    } else {
+                        "Right"
+                    },
                 ),
                 DraggablePanel::Terminal => (
                     "Terminal",
-                    if cur_col >= ws.x + (ws.width * 2) / 3 { "Right" } else { "Bottom" },
+                    if cur_col >= ws.x + (ws.width * 2) / 3 {
+                        "Right"
+                    } else {
+                        "Bottom"
+                    },
                 ),
             };
             Some(format!(" [DROP: Move {name} → {target}] │"))
@@ -1174,7 +1273,9 @@ fn draw_status_bar(frame: &mut Frame, app: &TuiApp, area: Rect) {
 
 fn draw_palette(frame: &mut Frame, app: &TuiApp, area: Rect) {
     let t = &app.theme;
-    let w = (area.width * 7 / 10).clamp(36, 76).min(area.width.saturating_sub(2));
+    let w = (area.width * 7 / 10)
+        .clamp(36, 76)
+        .min(area.width.saturating_sub(2));
     let h = 14u16.min(area.height.saturating_sub(2));
     let rect = centered_rect(w, h, area);
 
@@ -1235,7 +1336,9 @@ fn draw_palette(frame: &mut Frame, app: &TuiApp, area: Rect) {
 
     let items = app.filtered_palette_items();
     let list_h = rows[1].height as usize;
-    let start = app.palette_selected.saturating_sub(list_h.saturating_sub(1));
+    let start = app
+        .palette_selected
+        .saturating_sub(list_h.saturating_sub(1));
     let mut lines: Vec<Line> = Vec::new();
     let iw = rows[1].width as usize;
 
@@ -1258,7 +1361,10 @@ fn draw_palette(frame: &mut Frame, app: &TuiApp, area: Rect) {
         lines.push(Line::from(vec![
             Span::styled(format!(" {l_txt}"), Style::default().fg(fg).bg(bg)),
             Span::styled(" ".repeat(pad), Style::default().bg(bg)),
-            Span::styled(format!("{right} "), Style::default().fg(rgb(t.muted_fg)).bg(bg)),
+            Span::styled(
+                format!("{right} "),
+                Style::default().fg(rgb(t.muted_fg)).bg(bg),
+            ),
         ]));
     }
     frame.render_widget(
@@ -1299,13 +1405,10 @@ fn draw_confirm_dialog(frame: &mut Frame, app: &TuiApp, area: Rect) {
 fn draw_hover_popup(frame: &mut Frame, app: &TuiApp, text: &str, area: Rect) {
     let t = &app.theme;
     let w = 64u16.min(area.width.saturating_sub(4));
-    let h = (text.lines().count() as u16 + 2).clamp(3, 10).min(area.height.saturating_sub(4));
-    let rect = Rect::new(
-        area.x + area.width.saturating_sub(w + 2),
-        area.y + 2,
-        w,
-        h,
-    );
+    let h = (text.lines().count() as u16 + 2)
+        .clamp(3, 10)
+        .min(area.height.saturating_sub(4));
+    let rect = Rect::new(area.x + area.width.saturating_sub(w + 2), area.y + 2, w, h);
     frame.render_widget(Clear, rect);
     let block = Block::default()
         .title(" Hover ")

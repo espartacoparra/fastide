@@ -168,11 +168,7 @@ impl LayoutConfig {
 }
 
 impl Workbench {
-    pub(super) fn apply_layout_preset(
-        &mut self,
-        preset: LayoutPreset,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn apply_layout_preset(&mut self, preset: LayoutPreset, cx: &mut Context<Self>) {
         self.layout = LayoutConfig::from_preset(preset);
         self.sync_layout_visibility();
         self.save_session(cx);
@@ -224,14 +220,18 @@ impl Workbench {
         let mut presets_row = div().flex().flex_wrap().gap(px(6.0));
         for (idx, preset) in LayoutPreset::SELECTABLE.iter().copied().enumerate() {
             presets_row = presets_row.child(
-                pill(("layout-preset", idx), preset.short_label(), cfg.preset == preset)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _e, _w, cx| {
-                            cx.stop_propagation();
-                            this.apply_layout_preset(preset, cx);
-                        }),
-                    ),
+                pill(
+                    ("layout-preset", idx),
+                    preset.short_label(),
+                    cfg.preset == preset,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _e, _w, cx| {
+                        cx.stop_propagation();
+                        this.apply_layout_preset(preset, cx);
+                    }),
+                ),
             );
         }
 
@@ -471,30 +471,26 @@ impl Workbench {
                             )),
                     )
                     .child(
-                        div()
-                            .pt(px(6.0))
-                            .flex()
-                            .justify_end()
-                            .child(
-                                div()
-                                    .id("layout-modal-done")
-                                    .px(px(16.0))
-                                    .py(px(6.0))
-                                    .cursor(CursorStyle::PointingHand)
-                                    .bg(rgb(0x0e639c))
-                                    .text_size(px(12.0))
-                                    .text_color(rgb(0xffffff))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _e, w, cx| {
-                                            cx.stop_propagation();
-                                            this.layout_modal_open = false;
-                                            this.focus_active_editor(w, cx);
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child("Done"),
-                            ),
+                        div().pt(px(6.0)).flex().justify_end().child(
+                            div()
+                                .id("layout-modal-done")
+                                .px(px(16.0))
+                                .py(px(6.0))
+                                .cursor(CursorStyle::PointingHand)
+                                .bg(rgb(0x0e639c))
+                                .text_size(px(12.0))
+                                .text_color(rgb(0xffffff))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _e, w, cx| {
+                                        cx.stop_propagation();
+                                        this.layout_modal_open = false;
+                                        this.focus_active_editor(w, cx);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("Done"),
+                        ),
                     ),
             )
     }

@@ -409,10 +409,7 @@ impl Buffer {
                 .sum()
         };
 
-        let last_large = self
-            .undo
-            .last()
-            .is_some_and(|g| group_bytes(g) >= 4096);
+        let last_large = self.undo.last().is_some_and(|g| group_bytes(g) >= 4096);
         if !last_large && !self.undo.len().is_multiple_of(64) {
             return;
         }

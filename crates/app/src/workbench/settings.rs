@@ -110,8 +110,11 @@ impl Settings {
         let Ok(raw) = std::fs::read_to_string(path) else {
             return;
         };
-        let escaped = serde_json::to_string(theme_name).unwrap_or_else(|_| format!("\"{theme_name}\""));
-        let updated = if let Some(replaced) = replace_json_string_field(&raw, "workbench.colorTheme", &escaped) {
+        let escaped =
+            serde_json::to_string(theme_name).unwrap_or_else(|_| format!("\"{theme_name}\""));
+        let updated = if let Some(replaced) =
+            replace_json_string_field(&raw, "workbench.colorTheme", &escaped)
+        {
             replaced
         } else if let Ok(mut val) = serde_json::from_str::<Value>(&strip_jsonc(&raw)) {
             if let Some(obj) = val.as_object_mut() {

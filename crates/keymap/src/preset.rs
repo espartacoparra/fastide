@@ -49,9 +49,21 @@ pub(crate) fn preset_bindings(preset: Preset) -> Vec<RawBinding> {
         ("{m}+b", "workbench.action.toggleSidebarVisibility", None),
         ("{m}+alt+b", "workbench.action.toggleAuxiliaryBar", None),
         ("ctrl+:", "workbench.action.terminal.toggleTerminal", None),
-        ("ctrl+shift+:", "workbench.action.terminal.toggleTerminal", None),
-        ("ctrl+shift+;", "workbench.action.terminal.toggleTerminal", None),
-        ("ctrl+shift+.", "workbench.action.terminal.toggleTerminal", None),
+        (
+            "ctrl+shift+:",
+            "workbench.action.terminal.toggleTerminal",
+            None,
+        ),
+        (
+            "ctrl+shift+;",
+            "workbench.action.terminal.toggleTerminal",
+            None,
+        ),
+        (
+            "ctrl+shift+.",
+            "workbench.action.terminal.toggleTerminal",
+            None,
+        ),
         ("ctrl+`", "workbench.action.terminal.toggleTerminal", None),
         // Layout-friendly alternatives: backtick is a dead key on es/latam/fr layouts.
         ("ctrl+j", "workbench.action.togglePanel", None),
@@ -71,8 +83,16 @@ pub(crate) fn preset_bindings(preset: Preset) -> Vec<RawBinding> {
         ("{m}+shift+s", "workbench.action.files.saveAs", None),
         ("{m}+alt+s", "workbench.action.files.saveAll", None),
         ("alt+z", "editor.action.toggleWordWrap", None),
-        ("shift+alt+f", "editor.action.formatDocument", Some("editorTextFocus")),
-        ("shift+f12", "editor.action.goToReferences", Some("editorTextFocus")),
+        (
+            "shift+alt+f",
+            "editor.action.formatDocument",
+            Some("editorTextFocus"),
+        ),
+        (
+            "shift+f12",
+            "editor.action.goToReferences",
+            Some("editorTextFocus"),
+        ),
         ("{m}+w", "workbench.action.closeActiveEditor", None),
         ("{m}+shift+t", "workbench.action.reopenClosedEditor", None),
         ("{m}+\\", "workbench.action.splitEditor", None),
@@ -183,11 +203,7 @@ pub(crate) fn preset_bindings(preset: Preset) -> Vec<RawBinding> {
             "editor.action.selectHighlights",
             Some("editorTextFocus"),
         ),
-        (
-            "{m}+f2",
-            "editor.action.changeAll",
-            Some("editorTextFocus"),
-        ),
+        ("{m}+f2", "editor.action.changeAll", Some("editorTextFocus")),
         (
             "{m}+alt+up",
             "editor.action.insertCursorAbove",

@@ -159,12 +159,7 @@ impl GitRepo {
         repos
     }
 
-    fn scan_subrepos(
-        dir: &Path,
-        depth: usize,
-        seen: &mut HashSet<PathBuf>,
-        out: &mut Vec<Self>,
-    ) {
+    fn scan_subrepos(dir: &Path, depth: usize, seen: &mut HashSet<PathBuf>, out: &mut Vec<Self>) {
         if depth > MAX_DISCOVER_DEPTH {
             return;
         }
@@ -1277,10 +1272,8 @@ mod tests {
     fn discover_all_finds_root_and_nested_subproject_repos_and_matches_deepest_owner() {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "fastide-multi-repo-{}-{n}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("fastide-multi-repo-{}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
 
         // Root repo + two nested subprojects + ignored node_modules repo
@@ -1322,10 +1315,8 @@ mod tests {
     fn discover_all_finds_subprojects_when_workspace_root_is_not_a_repo() {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "fastide-nonrepo-parent-{}-{n}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("fastide-nonrepo-parent-{}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
 

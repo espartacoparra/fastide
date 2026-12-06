@@ -101,12 +101,8 @@ impl Element for TerminalElement {
             .map(|l| l.cell_w)
             .unwrap_or_else(|| Workbench::terminal_char_width(window));
         let cell_h = TERM_LINE_PX;
-        let cols = (f32::from(bounds.size.width) / cell_w)
-            .floor()
-            .max(20.0) as u16;
-        let rows = (f32::from(bounds.size.height) / cell_h)
-            .floor()
-            .max(1.0) as u16;
+        let cols = (f32::from(bounds.size.width) / cell_w).floor().max(20.0) as u16;
+        let rows = (f32::from(bounds.size.height) / cell_h).floor().max(1.0) as u16;
 
         self.layout.set(Some(TerminalLayout {
             origin_x: f32::from(bounds.origin.x),
@@ -128,7 +124,10 @@ impl Element for TerminalElement {
                 let x = bounds.origin.x + px(span.col as f32 * cell_w);
                 if let Some(bg) = span.bg {
                     let w = px(span.cols as f32 * cell_w);
-                    bg_quads.push((Bounds::new(point(x, y), size(w, px(cell_h))), rgb(bg).into()));
+                    bg_quads.push((
+                        Bounds::new(point(x, y), size(w, px(cell_h))),
+                        rgb(bg).into(),
+                    ));
                 }
 
                 // Skip shaping runs that are only spaces (unless underlined).
@@ -165,8 +164,7 @@ impl Element for TerminalElement {
                 let expected_w = span.cols as f32 * cell_w;
                 if span.is_ascii
                     && span.cols > 1
-                    && (f32::from(shaped.width()) - expected_w).abs()
-                        > (expected_w * 0.04).max(2.5)
+                    && (f32::from(shaped.width()) - expected_w).abs() > (expected_w * 0.04).max(2.5)
                 {
                     // Safety net: if a font/style ever deviates from fixed cell_w,
                     // lock each ASCII cell onto its exact grid column so the cursor
@@ -184,9 +182,10 @@ impl Element for TerminalElement {
                             underline,
                             strikethrough: None,
                         };
-                        let ch_shaped = window
-                            .text_system()
-                            .shape_line(ch_text, font_size, &[ch_run], None);
+                        let ch_shaped =
+                            window
+                                .text_system()
+                                .shape_line(ch_text, font_size, &[ch_run], None);
                         let cx = bounds.origin.x + px((span.col as usize + idx) as f32 * cell_w);
                         text_runs.push((point(cx, y), ch_shaped));
                     }
@@ -249,10 +248,8 @@ fn encode_terminal_key(
     app_cursor: bool,
 ) -> Option<Vec<u8>> {
     let key_lc = key.to_ascii_lowercase();
-    let xterm_mod = 1
-        + usize::from(mods.shift)
-        + 2 * usize::from(mods.alt)
-        + 4 * usize::from(mods.control);
+    let xterm_mod =
+        1 + usize::from(mods.shift) + 2 * usize::from(mods.alt) + 4 * usize::from(mods.control);
 
     let csi_letter = |letter: char, use_ss3: bool| -> Vec<u8> {
         if xterm_mod > 1 {
@@ -387,7 +384,8 @@ impl Workbench {
         let cols = ((center_w - TERM_PADDING_PX * 2.0) / char_w)
             .floor()
             .max(20.0) as u16;
-        let body_h = self.effective_terminal_height(window) - TERM_HEADER_PX - TERM_PADDING_PX * 2.0;
+        let body_h =
+            self.effective_terminal_height(window) - TERM_HEADER_PX - TERM_PADDING_PX * 2.0;
         let rows = (body_h / TERM_LINE_PX).floor().max(1.0) as u16;
         (rows, cols)
     }
@@ -544,12 +542,9 @@ impl Workbench {
         }
 
         let app_cursor = term.application_cursor();
-        if let Some(data) = encode_terminal_key(
-            key,
-            event.keystroke.key_char.as_deref(),
-            mods,
-            app_cursor,
-        ) {
+        if let Some(data) =
+            encode_terminal_key(key, event.keystroke.key_char.as_deref(), mods, app_cursor)
+        {
             let _ = term.write_input(&data);
         }
     }
@@ -615,12 +610,9 @@ impl Workbench {
             None => MouseEventKind::Move,
         };
         if let Some(term) = self.terminals.get_mut(self.active_terminal) {
-            if let Some(seq) = term.encode_mouse(
-                kind,
-                row,
-                col,
-                map_mouse_modifiers(event.modifiers),
-            ) {
+            if let Some(seq) =
+                term.encode_mouse(kind, row, col, map_mouse_modifiers(event.modifiers))
+            {
                 let _ = term.write_input(&seq);
                 cx.notify();
             }
@@ -890,17 +882,44 @@ mod tests {
     #[test]
     fn encodes_tui_function_alt_and_ctrl_keys() {
         let none = Modifiers::default();
-        assert_eq!(encode_terminal_key("f1", None, none, false), Some(b"\x1bOP".to_vec()));
-        assert_eq!(encode_terminal_key("f5", None, none, false), Some(b"\x1b[15~".to_vec()));
-        assert_eq!(encode_terminal_key("f12", None, none, false), Some(b"\x1b[24~".to_vec()));
+        assert_eq!(
+            encode_terminal_key("f1", None, none, false),
+            Some(b"\x1bOP".to_vec())
+        );
+        assert_eq!(
+            encode_terminal_key("f5", None, none, false),
+            Some(b"\x1b[15~".to_vec())
+        );
+        assert_eq!(
+            encode_terminal_key("f12", None, none, false),
+            Some(b"\x1b[24~".to_vec())
+        );
 
         let alt = Modifiers { alt: true, ..none };
-        assert_eq!(encode_terminal_key("h", None, alt, false), Some(b"\x1bh".to_vec()));
-        assert_eq!(encode_terminal_key("1", None, alt, false), Some(b"\x1b1".to_vec()));
+        assert_eq!(
+            encode_terminal_key("h", None, alt, false),
+            Some(b"\x1bh".to_vec())
+        );
+        assert_eq!(
+            encode_terminal_key("1", None, alt, false),
+            Some(b"\x1b1".to_vec())
+        );
 
-        let ctrl = Modifiers { control: true, ..none };
-        assert_eq!(encode_terminal_key("b", None, ctrl, false), Some(vec![0x02]));
-        assert_eq!(encode_terminal_key("p", None, ctrl, false), Some(vec![0x10]));
-        assert_eq!(encode_terminal_key("up", None, ctrl, false), Some(b"\x1b[1;5A".to_vec()));
+        let ctrl = Modifiers {
+            control: true,
+            ..none
+        };
+        assert_eq!(
+            encode_terminal_key("b", None, ctrl, false),
+            Some(vec![0x02])
+        );
+        assert_eq!(
+            encode_terminal_key("p", None, ctrl, false),
+            Some(vec![0x10])
+        );
+        assert_eq!(
+            encode_terminal_key("up", None, ctrl, false),
+            Some(b"\x1b[1;5A".to_vec())
+        );
     }
 }

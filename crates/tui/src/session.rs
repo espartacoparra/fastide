@@ -245,7 +245,10 @@ pub fn expand_user_path(raw: &str, base_dir: Option<&Path>) -> PathBuf {
         if trimmed == "~" {
             return home_path;
         }
-        if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
+        if let Some(rest) = trimmed
+            .strip_prefix("~/")
+            .or_else(|| trimmed.strip_prefix("~\\"))
+        {
             return home_path.join(rest);
         }
     }
@@ -297,10 +300,8 @@ mod tests {
 
     #[test]
     fn session_save_and_load_roundtrip_on_disk() {
-        let base = std::env::temp_dir().join(format!(
-            "fastide-tui-session-disk-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("fastide-tui-session-disk-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let path = base.join("nested").join("tui-session.conf");
 
@@ -319,10 +320,8 @@ mod tests {
 
     #[test]
     fn startup_restores_saved_workspace_when_no_cli_paths() {
-        let base = std::env::temp_dir().join(format!(
-            "fastide-tui-ws-restore-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("fastide-tui-ws-restore-{}", std::process::id()));
         let saved = base.join("saved-ws");
         let cwd = base.join("cwd-ws");
         std::fs::create_dir_all(&saved).unwrap();

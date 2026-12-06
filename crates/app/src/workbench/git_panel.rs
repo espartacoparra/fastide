@@ -794,7 +794,11 @@ impl Workbench {
             const MAX_RENDERED_DIFF_ROWS: usize = 1_000;
             let all_rows = side_by_side_diff(&view.text);
             let total_rows = all_rows.len();
-            for (idx, row) in all_rows.into_iter().take(MAX_RENDERED_DIFF_ROWS).enumerate() {
+            for (idx, row) in all_rows
+                .into_iter()
+                .take(MAX_RENDERED_DIFF_ROWS)
+                .enumerate()
+            {
                 if row.kind == DiffKind::Hunk {
                     body = body.child(
                         div()
@@ -895,25 +899,14 @@ impl Workbench {
                         .h(px(18.0))
                         .flex_shrink_0()
                         .child(left)
-                        .child(
-                            div()
-                                .w(px(2.0))
-                                .h_full()
-                                .flex_shrink_0()
-                                .bg(rgb(0x525252)),
-                        )
+                        .child(div().w(px(2.0)).h_full().flex_shrink_0().bg(rgb(0x525252)))
                         .child(right),
                 );
             }
             if total_rows > MAX_RENDERED_DIFF_ROWS {
-                body = body.child(
-                    div()
-                        .p(px(8.0))
-                        .text_color(hsla(t.muted_fg))
-                        .child(format!(
-                            "Diff truncated: showing first {MAX_RENDERED_DIFF_ROWS} of {total_rows} rows."
-                        )),
-                );
+                body = body.child(div().p(px(8.0)).text_color(hsla(t.muted_fg)).child(format!(
+                    "Diff truncated: showing first {MAX_RENDERED_DIFF_ROWS} of {total_rows} rows."
+                )));
             }
         }
 
@@ -993,13 +986,7 @@ impl Workbench {
                             .overflow_hidden()
                             .child(format!("Original — {}", view.entry.file_name())),
                     )
-                    .child(
-                        div()
-                            .w(px(2.0))
-                            .h_full()
-                            .flex_shrink_0()
-                            .bg(rgb(0x525252)),
-                    )
+                    .child(div().w(px(2.0)).h_full().flex_shrink_0().bg(rgb(0x525252)))
                     .child(
                         div()
                             .flex_1()
@@ -1475,11 +1462,7 @@ impl Workbench {
         let removed = self.git_repos.remove(repo_idx);
         let root = removed.repo.root().to_path_buf();
         self.ignored_git_repos.insert(root.clone());
-        if self
-            .git_diff
-            .as_ref()
-            .is_some_and(|d| d.repo_root == root)
-        {
+        if self.git_diff.as_ref().is_some_and(|d| d.repo_root == root) {
             self.git_diff = None;
             self.diff_open = false;
         }
@@ -1523,7 +1506,13 @@ impl Workbench {
                 .child(label)
         };
 
-        let sep = || div().h(px(1.0)).w_full().my(px(4.0)).bg(hsla(t.panel_border));
+        let sep = || {
+            div()
+                .h(px(1.0))
+                .w_full()
+                .my(px(4.0))
+                .bg(hsla(t.panel_border))
+        };
 
         let repo_name = self
             .git_repos
@@ -1579,15 +1568,17 @@ impl Workbench {
                             .child(repo_name),
                     )
                     .child(sep())
-                    .child(item("git-ctx-refresh", "Refresh Status", false).on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _e, _w, cx| {
-                            cx.stop_propagation();
-                            this.git_repo_context_menu = None;
-                            this.refresh_git_repo(repo_idx, cx);
-                            cx.notify();
-                        }),
-                    ))
+                    .child(
+                        item("git-ctx-refresh", "Refresh Status", false).on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _e, _w, cx| {
+                                cx.stop_propagation();
+                                this.git_repo_context_menu = None;
+                                this.refresh_git_repo(repo_idx, cx);
+                                cx.notify();
+                            }),
+                        ),
+                    )
                     .child(
                         item("git-ctx-checkout", "Checkout Branch...", false).on_mouse_down(
                             MouseButton::Left,
@@ -1658,14 +1649,16 @@ impl Workbench {
                         }),
                     ))
                     .child(sep())
-                    .child(item("git-ctx-stage-all", "Stage All Changes", false).on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _e, _w, cx| {
-                            cx.stop_propagation();
-                            this.git_repo_context_menu = None;
-                            this.git_stage_all_repo(repo_idx, cx);
-                        }),
-                    ))
+                    .child(
+                        item("git-ctx-stage-all", "Stage All Changes", false).on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _e, _w, cx| {
+                                cx.stop_propagation();
+                                this.git_repo_context_menu = None;
+                                this.git_stage_all_repo(repo_idx, cx);
+                            }),
+                        ),
+                    )
                     .child(
                         item("git-ctx-unstage-all", "Unstage All Changes", false).on_mouse_down(
                             MouseButton::Left,
@@ -1678,15 +1671,14 @@ impl Workbench {
                     )
                     .child(sep())
                     .child(
-                        item("git-ctx-stop-track", "Stop Tracking Repository", true)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _e, _w, cx| {
-                                    cx.stop_propagation();
-                                    this.git_repo_context_menu = None;
-                                    this.stop_tracking_git_repo(repo_idx, cx);
-                                }),
-                            ),
+                        item("git-ctx-stop-track", "Stop Tracking Repository", true).on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _e, _w, cx| {
+                                cx.stop_propagation();
+                                this.git_repo_context_menu = None;
+                                this.stop_tracking_git_repo(repo_idx, cx);
+                            }),
+                        ),
                     ),
             )
     }

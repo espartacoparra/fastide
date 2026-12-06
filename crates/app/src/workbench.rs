@@ -523,7 +523,10 @@ impl Workbench {
             saved_session.color_theme.as_deref(),
             custom_theme,
         );
-        let same_workspace = match (workspace_root.as_deref(), saved_session.workspace.as_deref()) {
+        let same_workspace = match (
+            workspace_root.as_deref(),
+            saved_session.workspace.as_deref(),
+        ) {
             (Some(a), Some(b)) => matches!(
                 (a.canonicalize(), b.canonicalize()),
                 (Ok(ca), Ok(cb)) if ca == cb
@@ -1027,10 +1030,8 @@ impl Workbench {
                         if wb.workspace_gen != gen {
                             return false;
                         }
-                        if let Some(idx) = wb
-                            .git_repos
-                            .iter()
-                            .position(|r| r.repo.root() == repo_root)
+                        if let Some(idx) =
+                            wb.git_repos.iter().position(|r| r.repo.root() == repo_root)
                         {
                             wb.git_repos[idx].status = status;
                             wb.git_repos[idx].loading = false;
@@ -1261,11 +1262,7 @@ impl Workbench {
                 if wb.workspace_gen != gen {
                     return;
                 }
-                if let Some(idx) = wb
-                    .git_repos
-                    .iter()
-                    .position(|r| r.repo.root() == repo_root)
-                {
+                if let Some(idx) = wb.git_repos.iter().position(|r| r.repo.root() == repo_root) {
                     wb.git_repos[idx].status = status;
                     wb.git_repos[idx].loading = false;
                     wb.reload_git_diff_for(idx);
@@ -1471,12 +1468,7 @@ impl Workbench {
         }
     }
 
-    fn notify_lsp_tab_closed(
-        &mut self,
-        path: Option<PathBuf>,
-        lang_id: &str,
-        cx: &Context<Self>,
-    ) {
+    fn notify_lsp_tab_closed(&mut self, path: Option<PathBuf>, lang_id: &str, cx: &Context<Self>) {
         let server_key = server_key_for_language(lang_id);
         if server_key.is_empty() {
             return;
@@ -1701,8 +1693,12 @@ impl Workbench {
                 .unwrap_or(0)
         } else if mode == PaletteMode::LayoutPicker {
             self.theme_before_preview = None;
-            self.layout_before_preview =
-                Some((self.layout, self.left_open, self.right_open, self.terminal_open));
+            self.layout_before_preview = Some((
+                self.layout,
+                self.left_open,
+                self.right_open,
+                self.terminal_open,
+            ));
             LayoutPreset::SELECTABLE
                 .iter()
                 .position(|p| *p == self.layout.preset)
@@ -2130,7 +2126,10 @@ impl Workbench {
                 for editor in self.tabs.clone() {
                     editor.update(cx, |e, cx| e.set_font_scale(self.editor_font_scale, cx));
                 }
-                self.notice = Some(format!("Zoom: {}%", (self.editor_font_scale * 100.0).round() as i32));
+                self.notice = Some(format!(
+                    "Zoom: {}%",
+                    (self.editor_font_scale * 100.0).round() as i32
+                ));
                 cx.notify();
             }
             "workbench.action.zoomOut" => {
@@ -2138,7 +2137,10 @@ impl Workbench {
                 for editor in self.tabs.clone() {
                     editor.update(cx, |e, cx| e.set_font_scale(self.editor_font_scale, cx));
                 }
-                self.notice = Some(format!("Zoom: {}%", (self.editor_font_scale * 100.0).round() as i32));
+                self.notice = Some(format!(
+                    "Zoom: {}%",
+                    (self.editor_font_scale * 100.0).round() as i32
+                ));
                 cx.notify();
             }
             "workbench.action.zoomReset" => {
@@ -2508,8 +2510,7 @@ impl Workbench {
                         )
                     };
                     let server_key = server_key_for_language(lang_id);
-                    if let (Some(path), Some(client)) =
-                        (path_opt, self.lsp_clients.get(server_key))
+                    if let (Some(path), Some(client)) = (path_opt, self.lsp_clients.get(server_key))
                     {
                         client.did_change(&path, &text);
                         if let Some(loc) = client.definition(&path, ln - 1, col - 1) {
@@ -2570,8 +2571,7 @@ impl Workbench {
                         )
                     };
                     let server_key = server_key_for_language(lang_id);
-                    if let (Some(path), Some(client)) =
-                        (path_opt, self.lsp_clients.get(server_key))
+                    if let (Some(path), Some(client)) = (path_opt, self.lsp_clients.get(server_key))
                     {
                         client.did_change(&path, &text);
                         let edits = client.format_document(&path, tab_size, insert_spaces);
@@ -2598,8 +2598,7 @@ impl Workbench {
                         )
                     };
                     let server_key = server_key_for_language(lang_id);
-                    if let (Some(path), Some(client)) =
-                        (path_opt, self.lsp_clients.get(server_key))
+                    if let (Some(path), Some(client)) = (path_opt, self.lsp_clients.get(server_key))
                     {
                         client.did_change(&path, &text);
                         let refs = client.references(&path, ln - 1, col - 1);
@@ -2674,8 +2673,7 @@ impl Workbench {
                     let server_key = server_key_for_language(lang_id);
                     let mut items = Vec::new();
                     let mut seen = std::collections::HashSet::new();
-                    if let (Some(path), Some(client)) =
-                        (path_opt, self.lsp_clients.get(server_key))
+                    if let (Some(path), Some(client)) = (path_opt, self.lsp_clients.get(server_key))
                     {
                         client.did_change(&path, &text);
                         for item in client.completion(&path, ln - 1, col - 1) {
@@ -3374,14 +3372,16 @@ impl Workbench {
         if self.input_focus == InputFocus::Terminal && self.terminal_open {
             let mods = event.keystroke.modifiers;
             let key_lc = event.keystroke.key.to_ascii_lowercase();
-            let is_toggle_term = (mods.control && !mods.alt && matches!(key_lc.as_str(), "`" | ":"))
+            let is_toggle_term = (mods.control
+                && !mods.alt
+                && matches!(key_lc.as_str(), "`" | ":"))
                 || (mods.control
                     && mods.shift
                     && !mods.alt
                     && matches!(key_lc.as_str(), ":" | ";" | "."))
                 || (mods.control && !mods.alt && event.keystroke.key_char.as_deref() == Some(":"));
-            let is_skip_shell = is_toggle_term
-                || (mods.control && mods.shift && !mods.alt && key_lc == "p");
+            let is_skip_shell =
+                is_toggle_term || (mods.control && mods.shift && !mods.alt && key_lc == "p");
             if !is_skip_shell {
                 self.handle_terminal_key(event, cx);
                 cx.stop_propagation();
@@ -3451,11 +3451,11 @@ impl Workbench {
         }
 
         // Git Commit message input focus
-        if self.input_focus == InputFocus::GitCommit {
-            if self.handle_commit_input_key(event, window, cx) {
-                cx.stop_propagation();
-                return;
-            }
+        if self.input_focus == InputFocus::GitCommit
+            && self.handle_commit_input_key(event, window, cx)
+        {
+            cx.stop_propagation();
+            return;
         }
 
         // Global keymap resolver (VSCode preset + user JSONC overrides + chords + `when`)
@@ -3575,12 +3575,7 @@ impl Workbench {
         cx.notify();
     }
 
-    fn on_mouse_up(
-        &mut self,
-        _event: &MouseUpEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_mouse_up(&mut self, _event: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
         if self.resizing.take().is_some() {
             self.save_session(cx);
         }
@@ -3983,11 +3978,7 @@ impl Workbench {
                                     .flex_1()
                                     .overflow_hidden()
                                     .whitespace_nowrap()
-                                    .child(if is_root {
-                                        name.to_uppercase()
-                                    } else {
-                                        name
-                                    }),
+                                    .child(if is_root { name.to_uppercase() } else { name }),
                             );
 
                         if is_root {
@@ -5572,7 +5563,9 @@ impl Render for Workbench {
                 } else {
                     view.title()
                 };
-                let cursor_diag = view.diagnostic_at_cursor().map(|d| (d.severity, d.message.clone()));
+                let cursor_diag = view
+                    .diagnostic_at_cursor()
+                    .map(|d| (d.severity, d.message.clone()));
                 center = center.child(
                     div()
                         .h(px(22.0))
@@ -5781,9 +5774,19 @@ impl Render for Workbench {
                     .flex()
                     .flex_col()
                     .overflow_hidden()
-                    .child(div().flex_1().overflow_hidden().child(self.render_left_sidebar(cx)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .overflow_hidden()
+                            .child(self.render_left_sidebar(cx)),
+                    )
                     .child(div().h(px(2.0)).w_full().bg(hsla(t.panel_border)))
-                    .child(div().flex_1().overflow_hidden().child(self.render_right_sidebar(cx)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .overflow_hidden()
+                            .child(self.render_right_sidebar(cx)),
+                    )
             } else {
                 div()
                     .w(px(self.left_width))
@@ -5960,7 +5963,12 @@ fn user_config_path(filename: &str) -> Option<PathBuf> {
         }
     }
     if let Some(home) = std::env::var_os("HOME") {
-        return Some(PathBuf::from(home).join(".config").join("fastide").join(filename));
+        return Some(
+            PathBuf::from(home)
+                .join(".config")
+                .join("fastide")
+                .join(filename),
+        );
     }
     if let Some(appdata) = std::env::var_os("APPDATA") {
         return Some(PathBuf::from(appdata).join("fastide").join(filename));
@@ -5974,13 +5982,14 @@ fn clamp_terminal_height(requested: f32, viewport_h: f32, status_bar: bool) -> f
     if viewport_h <= 0.0 {
         return requested.clamp(MIN_TERMINAL_HEIGHT, MAX_TERMINAL_HEIGHT);
     }
-    let chrome_h = MENU_BAR_HEIGHT
-        + TABS_BAR_HEIGHT
-        + if status_bar { STATUS_BAR_HEIGHT } else { 0.0 }
-        + 4.0;
+    let chrome_h =
+        MENU_BAR_HEIGHT + TABS_BAR_HEIGHT + if status_bar { STATUS_BAR_HEIGHT } else { 0.0 } + 4.0;
     let min_editor_h = 120.0;
     let max_for_viewport = (viewport_h - chrome_h - min_editor_h).max(MIN_TERMINAL_HEIGHT);
-    requested.clamp(MIN_TERMINAL_HEIGHT, MAX_TERMINAL_HEIGHT.min(max_for_viewport))
+    requested.clamp(
+        MIN_TERMINAL_HEIGHT,
+        MAX_TERMINAL_HEIGHT.min(max_for_viewport),
+    )
 }
 
 fn resolve_startup_theme(

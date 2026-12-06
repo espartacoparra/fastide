@@ -281,8 +281,7 @@ impl TuiEditor {
         if let Some(range) = self.find_matches.get(self.find_index).cloned() {
             self.buffer.break_undo_group();
             if self.buffer.replace(range.clone(), replacement).is_ok() {
-                self.selections
-                    .set_cursor(range.start + replacement.len());
+                self.selections.set_cursor(range.start + replacement.len());
                 self.edit_version = self.edit_version.wrapping_add(1);
                 let (_, total) = self.update_find(query);
                 return total;

@@ -81,10 +81,7 @@ pub fn apply_text_edits(content: &str, edits: &[TextEdit]) -> String {
         let Some(&line_start) = line_starts.get(line) else {
             return content.len();
         };
-        let line_end = line_starts
-            .get(line + 1)
-            .copied()
-            .unwrap_or(content.len());
+        let line_end = line_starts.get(line + 1).copied().unwrap_or(content.len());
         let line_str = &content[line_start..line_end];
         let mut chars = 0usize;
         for (rel, ch) in line_str.char_indices() {

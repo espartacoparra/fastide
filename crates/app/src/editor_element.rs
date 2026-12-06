@@ -170,8 +170,7 @@ impl Element for EditorElement {
             let scroll_x = view.scroll_x.max(px(0.0));
             let first_line = ((f32::from(scroll_y) / line_h_px).floor().max(0.0) as usize)
                 .min(total_lines.saturating_sub(1));
-            let visible_count =
-                ((f32::from(bounds.size.height) / line_h_px).ceil() as usize) + 2;
+            let visible_count = ((f32::from(bounds.size.height) / line_h_px).ceil() as usize) + 2;
             let raw_lines = view.buffer.lines_in_range(first_line, visible_count);
             let primary = view.selections.primary();
             let primary_line = view.buffer.line_index(primary.head);
@@ -360,7 +359,7 @@ impl Element for EditorElement {
             let chunks = if word_wrap {
                 wrap_line_ranges(&text, max_cols)
             } else {
-                vec![0..text.len()]
+                std::iter::once(0..text.len()).collect()
             };
             for (chunk_idx, chunk) in chunks.into_iter().enumerate() {
                 if cur_y > max_y {
@@ -697,7 +696,7 @@ fn build_line_runs(
 fn wrap_line_ranges(text: &str, max_cols: usize) -> Vec<Range<usize>> {
     let max_cols = max_cols.max(1);
     if text.is_empty() {
-        return vec![0..0];
+        return std::iter::once(0..0).collect();
     }
 
     let mut out = Vec::new();

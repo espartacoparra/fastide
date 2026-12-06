@@ -468,10 +468,9 @@ impl TerminalSession {
             (MouseProtocolMode::None, _) => false,
             (MouseProtocolMode::Press, MouseEventKind::Down(_)) => true,
             (MouseProtocolMode::Press, _) => false,
-            (
-                MouseProtocolMode::PressRelease,
-                MouseEventKind::Down(_) | MouseEventKind::Up(_),
-            ) => true,
+            (MouseProtocolMode::PressRelease, MouseEventKind::Down(_) | MouseEventKind::Up(_)) => {
+                true
+            }
             (MouseProtocolMode::PressRelease, _) => false,
             (
                 MouseProtocolMode::ButtonMotion,
@@ -805,10 +804,7 @@ mod tests {
                 },
             ]
         );
-        assert_eq!(
-            TerminalQuery::CursorPosition.response((2, 4)),
-            b"\x1b[3;5R"
-        );
+        assert_eq!(TerminalQuery::CursorPosition.response((2, 4)), b"\x1b[3;5R");
     }
 
     #[test]

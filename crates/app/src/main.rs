@@ -135,7 +135,10 @@ mod tests {
             OsString::from("src/main.rs"),
         ]);
         assert!(fg);
-        assert_eq!(paths, vec![PathBuf::from("."), PathBuf::from("src/main.rs")]);
+        assert_eq!(
+            paths,
+            vec![PathBuf::from("."), PathBuf::from("src/main.rs")]
+        );
 
         let (fg2, paths2) = parse_cli_args([OsString::from("README.md")]);
         assert!(!fg2);

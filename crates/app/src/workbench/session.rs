@@ -55,10 +55,19 @@ impl SessionState {
         for ignored in &self.ignored_git_repos {
             out.push_str(&format!("ignored_git_repo={}\n", ignored.display()));
         }
-        out.push_str(&format!("layout_explorer={}\n", self.layout.explorer.as_str()));
+        out.push_str(&format!(
+            "layout_explorer={}\n",
+            self.layout.explorer.as_str()
+        ));
         out.push_str(&format!("layout_git={}\n", self.layout.git.as_str()));
-        out.push_str(&format!("layout_terminal={}\n", self.layout.terminal.as_str()));
-        out.push_str(&format!("layout_activity_bar={}\n", self.layout.activity_bar));
+        out.push_str(&format!(
+            "layout_terminal={}\n",
+            self.layout.terminal.as_str()
+        ));
+        out.push_str(&format!(
+            "layout_activity_bar={}\n",
+            self.layout.activity_bar
+        ));
         out.push_str(&format!("layout_status_bar={}\n", self.layout.status_bar));
         out.push_str(&format!("active_tab={}\n", self.active_tab));
         out.push_str(&format!("left_open={}\n", self.left_open));
@@ -66,7 +75,10 @@ impl SessionState {
         out.push_str(&format!("left_width={:.1}\n", self.left_width));
         out.push_str(&format!("right_width={:.1}\n", self.right_width));
         out.push_str(&format!("terminal_height={:.1}\n", self.terminal_height));
-        out.push_str(&format!("editor_font_scale={:.2}\n", self.editor_font_scale));
+        out.push_str(&format!(
+            "editor_font_scale={:.2}\n",
+            self.editor_font_scale
+        ));
         if let Some(theme) = &self.color_theme {
             if !theme.is_empty() {
                 out.push_str(&format!("color_theme={theme}\n"));
@@ -224,10 +236,8 @@ mod tests {
 
     #[test]
     fn session_save_and_load_roundtrip_on_disk() {
-        let base = std::env::temp_dir().join(format!(
-            "fastide-app-session-disk-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("fastide-app-session-disk-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let path = base.join("nested").join("session.conf");
 
