@@ -165,6 +165,9 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> bool {
         if self.allow_window_close {
+            if !self.launch_pending_update_if_any(cx) {
+                return false;
+            }
             self.prepare_for_window_close(cx);
             if cx.windows().len() <= 1 {
                 cx.quit();
@@ -181,6 +184,9 @@ impl Workbench {
             })
             .collect();
         if dirty.is_empty() {
+            if !self.launch_pending_update_if_any(cx) {
+                return false;
+            }
             self.prepare_for_window_close(cx);
             if cx.windows().len() <= 1 {
                 cx.quit();
@@ -264,6 +270,7 @@ impl Workbench {
 
         match choice {
             CloseConfirmChoice::Cancel => {
+                self.cancel_pending_update();
                 self.focus_active_editor(window, cx);
                 cx.notify();
             }
@@ -271,6 +278,9 @@ impl Workbench {
                 CloseConfirmAction::Tab(idx) => self.force_close_tab(idx, window, cx),
                 CloseConfirmAction::AllTabs => self.force_close_all_tabs(window, cx),
                 CloseConfirmAction::Window => {
+                    if !self.launch_pending_update_if_any(cx) {
+                        return;
+                    }
                     self.allow_window_close = true;
                     self.prepare_for_window_close(cx);
                     window.remove_window();
@@ -296,6 +306,7 @@ impl Workbench {
                 };
 
                 if !all_saved {
+                    self.cancel_pending_update();
                     self.notice =
                         Some("Could not save changes — kept unsaved file open".to_string());
                     self.focus_active_editor(window, cx);
@@ -307,6 +318,9 @@ impl Workbench {
                     CloseConfirmAction::Tab(idx) => self.force_close_tab(idx, window, cx),
                     CloseConfirmAction::AllTabs => self.force_close_all_tabs(window, cx),
                     CloseConfirmAction::Window => {
+                        if !self.launch_pending_update_if_any(cx) {
+                            return;
+                        }
                         self.allow_window_close = true;
                         self.prepare_for_window_close(cx);
                         window.remove_window();

@@ -26,6 +26,7 @@ use workspace::{FileTree, SearchMatch, WorkspaceWatcher};
 use crate::editor::{EditorEvent, EditorView};
 use crate::icons;
 use crate::theme::hsla;
+use crate::updater::{self, BuildInfo, UpdateCheckOutcome, UpdateInfo, UpdateStatus};
 
 mod close_confirm;
 mod text_input;
@@ -382,6 +383,12 @@ fn menu_entries(id: MenuId) -> &'static [MenuEntry] {
                 command: "workbench.action.openGlobalKeybindingsFile",
                 accel: "",
             },
+            MenuEntry::Separator,
+            MenuEntry::Item {
+                label: "Check for Updates",
+                command: "workbench.action.checkForUpdates",
+                accel: "",
+            },
         ],
     }
 }
@@ -464,6 +471,8 @@ pub struct Workbench {
     layout_modal_open: bool,
     close_confirm: Option<CloseConfirmDialog>,
     allow_window_close: bool,
+    update_status: UpdateStatus,
+    pending_update_on_close: Option<UpdateInfo>,
     notice: Option<String>,
 }
 
@@ -609,6 +618,8 @@ impl Workbench {
             let mut git_markers_ms: u64 = 0;
             let mut slow_poll_ms: u64 = 0;
             let mut reclaim_ms: u64 = 0;
+            let mut update_check_ms: u64 = 0;
+            let mut initial_update_checked = false;
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(sleep_ms))
@@ -616,6 +627,7 @@ impl Workbench {
                 git_markers_ms = git_markers_ms.saturating_add(sleep_ms);
                 slow_poll_ms = slow_poll_ms.saturating_add(sleep_ms);
                 reclaim_ms = reclaim_ms.saturating_add(sleep_ms);
+                update_check_ms = update_check_ms.saturating_add(sleep_ms);
 
                 let run_git_markers = git_markers_ms >= 80;
                 if run_git_markers {
@@ -629,6 +641,20 @@ impl Workbench {
                 if run_reclaim {
                     reclaim_ms = 0;
                 }
+                let run_update_check = if !initial_update_checked {
+                    if update_check_ms >= 3_000 {
+                        initial_update_checked = true;
+                        update_check_ms = 0;
+                        true
+                    } else {
+                        false
+                    }
+                } else if update_check_ms >= 1_800_000 {
+                    update_check_ms = 0;
+                    true
+                } else {
+                    false
+                };
 
                 let next_sleep = this.update_in(cx, |wb, window, cx| {
                     wb.reap_exited_terminals(window, cx);
@@ -642,6 +668,9 @@ impl Workbench {
                     }
                     if run_reclaim {
                         crate::memory::reclaim_memory();
+                    }
+                    if run_update_check {
+                        wb.check_for_updates(false, cx);
                     }
                     if run_git_markers {
                         if let Some(editor) = wb.tabs.get(wb.active_tab).cloned() {
@@ -805,6 +834,8 @@ impl Workbench {
             layout_modal_open: false,
             close_confirm: None,
             allow_window_close: false,
+            update_status: UpdateStatus::Idle,
+            pending_update_on_close: None,
             notice,
         };
         for editor in wb.tabs.clone() {
@@ -2878,10 +2909,135 @@ impl Workbench {
             "removeSecondaryCursors" => {
                 self.with_active_editor(window, cx, |e, w, cx| e.collapse_cursors(w, cx))
             }
+            "workbench.action.checkForUpdates" => {
+                self.check_for_updates(true, cx);
+            }
+            "workbench.action.installUpdate" => {
+                self.trigger_update(window, cx);
+            }
             other => {
                 self.notice = Some(format!("Command: {other}"));
                 cx.notify();
             }
+        }
+    }
+
+    pub(super) fn check_for_updates(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if matches!(
+            self.update_status,
+            UpdateStatus::Checking | UpdateStatus::Updating
+        ) {
+            if manual {
+                self.notice = Some(if matches!(self.update_status, UpdateStatus::Updating) {
+                    "Update is already in progress...".to_string()
+                } else {
+                    "Already checking for updates...".to_string()
+                });
+                cx.notify();
+            }
+            return;
+        }
+
+        let prev_available = match &self.update_status {
+            UpdateStatus::Available(info) => Some(info.clone()),
+            _ => None,
+        };
+        self.update_status = UpdateStatus::Checking;
+        if manual {
+            self.notice = Some("Checking for updates...".to_string());
+            cx.notify();
+        }
+
+        let build_info = BuildInfo::current();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { updater::check_for_updates(&build_info) })
+                .await;
+
+            let _ = this.update(cx, |wb, cx| {
+                if matches!(wb.update_status, UpdateStatus::Updating) {
+                    return;
+                }
+                match result {
+                    Ok(UpdateCheckOutcome::Available(info)) => {
+                        if manual {
+                            wb.notice = Some(info.notice_message());
+                        }
+                        wb.update_status = UpdateStatus::Available(info);
+                    }
+                    Ok(UpdateCheckOutcome::UpToDate) => {
+                        wb.update_status = UpdateStatus::UpToDate;
+                        if manual {
+                            wb.notice = Some("fastIde is up to date".to_string());
+                        }
+                    }
+                    Err(err) => {
+                        if manual {
+                            wb.notice = Some(format!("Update check failed: {err}"));
+                        }
+                        if let Some(prev) = prev_available {
+                            wb.update_status = UpdateStatus::Available(prev);
+                        } else {
+                            wb.update_status = UpdateStatus::Error(err);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn trigger_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.update_status.clone() {
+            UpdateStatus::Available(info) => {
+                if cx.windows().len() > 1 {
+                    self.notice = Some("Close other fastIde windows before updating".to_string());
+                    cx.notify();
+                    return;
+                }
+                self.pending_update_on_close = Some(info);
+                self.update_status = UpdateStatus::Updating;
+                self.notice = Some("Closing fastIde to apply update...".to_string());
+                if self.request_close_window(window, cx) {
+                    window.remove_window();
+                } else {
+                    cx.notify();
+                }
+            }
+            UpdateStatus::Updating => {}
+            _ => {
+                self.check_for_updates(true, cx);
+            }
+        }
+    }
+
+    pub(super) fn launch_pending_update_if_any(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(info) = self.pending_update_on_close.take() else {
+            return true;
+        };
+        if cx.windows().len() > 1 {
+            self.update_status = UpdateStatus::Available(info);
+            self.notice = Some("Close other fastIde windows before updating".to_string());
+            cx.notify();
+            return false;
+        }
+        self.save_session(cx);
+        match updater::launch_external_updater(&info) {
+            Ok(()) => true,
+            Err(err) => {
+                self.update_status = UpdateStatus::Available(info);
+                self.notice = Some(format!("Failed to start updater: {err}"));
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    pub(super) fn cancel_pending_update(&mut self) {
+        if let Some(info) = self.pending_update_on_close.take() {
+            self.update_status = UpdateStatus::Available(info);
         }
     }
 
@@ -3738,7 +3894,7 @@ impl Workbench {
         }
 
         // Workspace name, centered in the remaining title-bar space like VS Code.
-        bar.child(
+        let mut bar = bar.child(
             div()
                 .flex_1()
                 .h_full()
@@ -3749,7 +3905,54 @@ impl Workbench {
                 .text_size(px(12.0))
                 .text_color(hsla(t.muted_fg))
                 .child(workspace),
-        )
+        );
+
+        match &self.update_status {
+            UpdateStatus::Available(info) => {
+                let label = info.button_label();
+                bar = bar.child(
+                    div()
+                        .id("menu-bar-update-btn")
+                        .mr(px(8.0))
+                        .px(px(8.0))
+                        .py(px(2.0))
+                        .rounded(px(3.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .cursor(CursorStyle::PointingHand)
+                        .bg(hsla(t.status_bar_bg))
+                        .text_color(hsla(t.status_bar_fg))
+                        .text_size(px(11.0))
+                        .hover(|s| s.bg(hsla(t.status_bar_chord_bg)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _e, window, cx| {
+                                this.active_menu = None;
+                                this.trigger_update(window, cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(icons::icon(icons::CLOUD_DOWNLOAD, 13.0))
+                        .child(label),
+                );
+            }
+            UpdateStatus::Updating => {
+                bar = bar.child(
+                    div()
+                        .mr(px(8.0))
+                        .px(px(8.0))
+                        .py(px(2.0))
+                        .rounded(px(3.0))
+                        .text_size(px(11.0))
+                        .text_color(hsla(t.muted_fg))
+                        .child("Updating..."),
+                );
+            }
+            _ => {}
+        }
+
+        bar
     }
 
     fn render_menu_dropdown(&self, id: MenuId, cx: &Context<Self>) -> impl IntoElement {

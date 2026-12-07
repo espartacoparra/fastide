@@ -355,6 +355,16 @@ pub const BUILTIN_COMMANDS: &[CommandMeta] = &[
         "File",
         "Add Folder to Workspace...",
     ),
+    CommandMeta::new(
+        "workbench.action.checkForUpdates",
+        "Help",
+        "Check for Updates",
+    ),
+    CommandMeta::new(
+        "workbench.action.installUpdate",
+        "Help",
+        "Update fastIde Now",
+    ),
     // Editor — basic & clipboard
     CommandMeta::new("undo", "Edit", "Undo"),
     CommandMeta::new("redo", "Edit", "Redo"),

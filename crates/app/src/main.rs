@@ -5,6 +5,7 @@ mod editor_element;
 mod icons;
 mod memory;
 mod theme;
+mod updater;
 mod workbench;
 
 use std::borrow::Cow;

@@ -24,6 +24,7 @@ pub const EDIT: &str = "\u{ea73}";
 pub const TRASH: &str = "\u{ea81}";
 pub const GO_TO_FILE: &str = "\u{ea94}";
 pub const WARNING: &str = "\u{ea6c}";
+pub const CLOUD_DOWNLOAD: &str = "\u{eac2}";
 
 /// Renders a codicon glyph as a `Div` so callers can keep chaining styles
 /// (color, padding, hover) on the result.
