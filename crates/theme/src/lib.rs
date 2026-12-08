@@ -12,6 +12,9 @@ pub struct Rgb(pub u32);
 impl Rgb {
     pub fn parse_hex(s: &str) -> Option<Self> {
         let hex = s.trim().strip_prefix('#')?;
+        if !hex.is_ascii() {
+            return None;
+        }
         match hex.len() {
             6 => u32::from_str_radix(hex, 16).ok().map(Self),
             8 => u32::from_str_radix(&hex[..6], 16).ok().map(Self),
@@ -1208,5 +1211,12 @@ mod tests {
             assert!(names.insert(t.name.clone()), "duplicate theme {}", t.name);
             assert_eq!(Theme::find_by_name(&t.name), Some(t));
         }
+    }
+
+    #[test]
+    fn parse_hex_rejects_non_ascii_without_panicking() {
+        assert_eq!(Rgb::parse_hex("#12345é6"), None);
+        assert_eq!(Rgb::parse_hex("#éé"), None);
+        assert_eq!(Rgb::parse_hex("#abc"), Some(Rgb(0xaabbcc)));
     }
 }

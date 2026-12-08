@@ -9,7 +9,7 @@ use gpui::{
     LayoutId, Pixels, Point, ShapedLine, SharedString, Style, TextAlign, TextRun, UnderlineStyle,
     Window,
 };
-use lsp_client::DiagnosticSeverity;
+use lsp_client::{Diagnostic, DiagnosticSeverity};
 use syntax::{highlight_line, matching_bracket, Language};
 
 use crate::editor::EditorView;
@@ -100,6 +100,9 @@ pub struct PrepaintState {
     carets: Vec<usize>,
     git_markers: HashMap<usize, GutterMark>,
     diag_lines: HashMap<usize, DiagnosticSeverity>,
+    diag_inline: HashMap<usize, (DiagnosticSeverity, ShapedLine)>,
+    blame_inline: Option<(usize, ShapedLine)>,
+    error_lens_enabled: bool,
     scroll_y: Pixels,
     is_focused: bool,
 }
@@ -158,6 +161,9 @@ impl Element for EditorElement {
             language,
             git_markers,
             diag_lines,
+            inline_diags,
+            blame_text,
+            error_lens_enabled,
             is_focused,
             raw_lines,
         ) = {
@@ -255,13 +261,30 @@ impl Element for EditorElement {
             let marked_range = view.marked_range.clone();
             let language = view.language;
             let git_markers = view.git_markers.clone();
+            let error_lens_enabled = view.error_lens_enabled;
             let mut diag_lines: HashMap<usize, DiagnosticSeverity> = HashMap::new();
             for d in &view.diagnostics {
                 let entry = diag_lines.entry(d.line).or_insert(d.severity);
-                if d.severity == DiagnosticSeverity::Error {
-                    *entry = DiagnosticSeverity::Error;
+                if severity_rank(d.severity) < severity_rank(*entry) {
+                    *entry = d.severity;
                 }
             }
+            let inline_diags = if error_lens_enabled {
+                select_inline_diagnostics(&view.diagnostics)
+            } else {
+                HashMap::new()
+            };
+            let blame_text = if !inline_diags.contains_key(&primary_line) {
+                view.blame_lines.get(&primary_line).map(|b| {
+                    let now_secs = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0);
+                    b.format_inline(now_secs)
+                })
+            } else {
+                None
+            };
             let is_focused = view.focus_handle.is_focused(window);
             (
                 font_scale,
@@ -279,6 +302,9 @@ impl Element for EditorElement {
                 language,
                 git_markers,
                 diag_lines,
+                inline_diags,
+                blame_text,
+                error_lens_enabled,
                 is_focused,
                 raw_lines,
             )
@@ -317,6 +343,25 @@ impl Element for EditorElement {
 
         let mut visible_lines = Vec::with_capacity(raw_lines.len());
         let mut gutter_lines = Vec::with_capacity(raw_lines.len());
+        let mut diag_inline: HashMap<usize, (DiagnosticSeverity, ShapedLine)> = HashMap::new();
+        let inline_font_size = px(FONT_SIZE_PX * font_scale * 0.90);
+        let blame_inline = blame_text.map(|msg| {
+            let text_str: SharedString = format!("  {msg}").into();
+            let mut color = hsla(theme.muted_fg);
+            color.a = 0.58;
+            let run = TextRun {
+                len: text_str.len(),
+                font: font.clone(),
+                color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let shaped = window
+                .text_system()
+                .shape_line(text_str, inline_font_size, &[run], None);
+            (primary_line, shaped)
+        });
         let max_y = bounds.origin.y + bounds.size.height + line_height;
         let first_line_idx = raw_lines.first().map(|(idx, _, _)| *idx).unwrap_or(0);
         let mut cur_y =
@@ -380,6 +425,24 @@ impl Element for EditorElement {
                 });
                 if chunk_idx == 0 {
                     gutter_lines.push((line_idx, shaped_num.clone(), cur_y));
+                    if let Some((sev, msg)) = inline_diags.get(&line_idx) {
+                        let text_str: SharedString = format!("  {msg}").into();
+                        let run = TextRun {
+                            len: text_str.len(),
+                            font: font.clone(),
+                            color: error_lens_fg(*sev),
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        };
+                        let shaped_inline = window.text_system().shape_line(
+                            text_str,
+                            inline_font_size,
+                            &[run],
+                            None,
+                        );
+                        diag_inline.insert(line_idx, (*sev, shaped_inline));
+                    }
                 }
                 cur_y += line_height;
             }
@@ -406,6 +469,9 @@ impl Element for EditorElement {
             carets,
             git_markers,
             diag_lines,
+            diag_inline,
+            blame_inline,
+            error_lens_enabled,
             scroll_y,
             is_focused,
         }
@@ -463,6 +529,15 @@ impl Element for EditorElement {
                         );
                         window.paint_quad(fill(row_bounds, hsla(theme.current_line_bg)));
                     }
+                    if prepaint.error_lens_enabled {
+                        if let Some(sev) = prepaint.diag_lines.get(&vline.line_index) {
+                            let row_bounds = Bounds::new(
+                                point(text_area_bounds.origin.x, vline.origin_y),
+                                size(text_area_bounds.size.width, line_height),
+                            );
+                            window.paint_quad(fill(row_bounds, error_lens_row_bg(*sev)));
+                        }
+                    }
                 }
 
                 // Current-word occurrence highlights
@@ -495,7 +570,7 @@ impl Element for EditorElement {
                 }
 
                 // Visible lines text (syntax highlighted)
-                for vline in &layout.visible_lines {
+                for (idx, vline) in layout.visible_lines.iter().enumerate() {
                     let _ = vline.shaped.paint(
                         point(layout.text_origin_x, vline.origin_y),
                         line_height,
@@ -504,6 +579,56 @@ impl Element for EditorElement {
                         window,
                         cx,
                     );
+                    let is_last_chunk = layout
+                        .visible_lines
+                        .get(idx + 1)
+                        .is_none_or(|next| next.line_index != vline.line_index);
+                    if is_last_chunk {
+                        let inline_x = layout.text_origin_x + vline.shaped.width() + px(16.0);
+                        let right_limit = text_area_bounds.origin.x + text_area_bounds.size.width;
+                        if prepaint.error_lens_enabled {
+                            if let Some((_, shaped_inline)) =
+                                prepaint.diag_inline.get(&vline.line_index)
+                            {
+                                if inline_x + px(24.0) < right_limit {
+                                    let _ = shaped_inline.paint(
+                                        point(inline_x, vline.origin_y),
+                                        line_height,
+                                        TextAlign::Left,
+                                        None,
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            } else if let Some((blame_line, shaped_blame)) = &prepaint.blame_inline
+                            {
+                                if *blame_line == vline.line_index
+                                    && inline_x + px(32.0) < right_limit
+                                {
+                                    let _ = shaped_blame.paint(
+                                        point(inline_x + px(8.0), vline.origin_y),
+                                        line_height,
+                                        TextAlign::Left,
+                                        None,
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            }
+                        } else if let Some((blame_line, shaped_blame)) = &prepaint.blame_inline {
+                            if *blame_line == vline.line_index && inline_x + px(32.0) < right_limit
+                            {
+                                let _ = shaped_blame.paint(
+                                    point(inline_x + px(8.0), vline.origin_y),
+                                    line_height,
+                                    TextAlign::Left,
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }
+                    }
                 }
 
                 // Carets
@@ -759,6 +884,61 @@ fn slice_runs(runs: &[TextRun], range: Range<usize>) -> Vec<TextRun> {
     out
 }
 
+fn severity_rank(sev: DiagnosticSeverity) -> u8 {
+    match sev {
+        DiagnosticSeverity::Error => 0,
+        DiagnosticSeverity::Warning => 1,
+        DiagnosticSeverity::Info => 2,
+        DiagnosticSeverity::Hint => 3,
+    }
+}
+
+fn error_lens_fg(sev: DiagnosticSeverity) -> gpui::Hsla {
+    match sev {
+        DiagnosticSeverity::Error => gpui::hsla(0.02, 0.85, 0.72, 0.92),
+        DiagnosticSeverity::Warning => gpui::hsla(0.12, 0.85, 0.58, 0.90),
+        DiagnosticSeverity::Info | DiagnosticSeverity::Hint => gpui::hsla(0.57, 0.80, 0.70, 0.85),
+    }
+}
+
+fn error_lens_row_bg(sev: DiagnosticSeverity) -> gpui::Hsla {
+    match sev {
+        DiagnosticSeverity::Error => gpui::hsla(0.0, 0.80, 0.50, 0.09),
+        DiagnosticSeverity::Warning => gpui::hsla(0.12, 0.85, 0.50, 0.07),
+        DiagnosticSeverity::Info | DiagnosticSeverity::Hint => gpui::hsla(0.57, 0.80, 0.55, 0.05),
+    }
+}
+
+pub(crate) fn select_inline_diagnostics(
+    diags: &[Diagnostic],
+) -> HashMap<usize, (DiagnosticSeverity, String)> {
+    let mut out: HashMap<usize, (DiagnosticSeverity, String)> = HashMap::new();
+    for d in diags {
+        let first_line = d.message.lines().next().unwrap_or("").trim();
+        if first_line.is_empty() {
+            continue;
+        }
+        let msg = if first_line.chars().count() > 120 {
+            let truncated: String = first_line.chars().take(117).collect();
+            format!("{truncated}...")
+        } else {
+            first_line.to_string()
+        };
+        match out.get_mut(&d.line) {
+            Some((existing_sev, existing_msg)) => {
+                if severity_rank(d.severity) < severity_rank(*existing_sev) {
+                    *existing_sev = d.severity;
+                    *existing_msg = msg;
+                }
+            }
+            None => {
+                out.insert(d.line, (d.severity, msg));
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -788,5 +968,41 @@ mod tests {
         let ranges = wrap_line_ranges(text, 3);
         let pieces: Vec<&str> = ranges.iter().map(|r| &text[r.clone()]).collect();
         assert_eq!(pieces, vec!["áéí", "óúñ", "üç"]);
+    }
+
+    #[test]
+    fn select_inline_diagnostics_picks_highest_severity_and_truncates() {
+        let long_msg = "x".repeat(150);
+        let diags = vec![
+            Diagnostic {
+                line: 2,
+                start_col: 0,
+                end_col: 1,
+                severity: DiagnosticSeverity::Warning,
+                message: "unused var".to_string(),
+            },
+            Diagnostic {
+                line: 2,
+                start_col: 0,
+                end_col: 1,
+                severity: DiagnosticSeverity::Error,
+                message: "type mismatch\ndetails".to_string(),
+            },
+            Diagnostic {
+                line: 5,
+                start_col: 0,
+                end_col: 1,
+                severity: DiagnosticSeverity::Info,
+                message: long_msg,
+            },
+        ];
+        let selected = select_inline_diagnostics(&diags);
+        assert_eq!(
+            selected.get(&2),
+            Some(&(DiagnosticSeverity::Error, "type mismatch".to_string()))
+        );
+        let (_, msg5) = selected.get(&5).unwrap();
+        assert_eq!(msg5.chars().count(), 120);
+        assert!(msg5.ends_with("..."));
     }
 }

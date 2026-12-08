@@ -15,7 +15,8 @@ use gpui::{
 };
 use keymap::{KeyChord, Keymap, KeymapResolver, Preset, ResolveOutcome};
 use lsp_client::{
-    server_candidates_for_language, server_key_for_language, CompletionItem, Diagnostic,
+    eslint_lsp_candidates, is_eslint_language, run_eslint_cli,
+    server_candidates_for_language_trusted, server_key_for_language, CompletionItem, Diagnostic,
     DiagnosticSeverity, LspClient,
 };
 use syntax::{extract_symbols, DocumentSymbol};
@@ -92,6 +93,7 @@ enum PaletteMode {
     LayoutPicker,
     GitBranch,
     GitCreateBranch,
+    FileHistory,
     KeymapPreset,
     #[allow(dead_code)]
     Completion,
@@ -113,6 +115,7 @@ enum ExplorerPrompt {
     NewFile { parent: PathBuf, value: String },
     NewFolder { parent: PathBuf, value: String },
     Rename { target: PathBuf, value: String },
+    ImportTheme { value: String },
 }
 
 /// Top-level menu-bar entries, mirroring VS Code's classic menu layout.
@@ -432,11 +435,14 @@ pub struct Workbench {
     // Phase 7: LSP clients by language ID
     lsp_clients: HashMap<String, LspClient>,
     lsp_attempted: HashSet<String>,
+    trusted_workspaces: HashSet<PathBuf>,
+    eslint_diags: HashMap<PathBuf, Vec<Diagnostic>>,
     completion_items: Vec<CompletionItem>,
     symbol_items: Vec<DocumentSymbol>,
     problem_items: Vec<(PathBuf, Diagnostic)>,
     reference_items: Vec<lsp_client::Location>,
     branch_items: Vec<String>,
+    history_items: Vec<git::CommitEntry>,
     last_lsp_synced_version: u64,
     editor_font_scale: f32,
     // Phase 8: In-file Find/Replace & Global Search
@@ -473,6 +479,7 @@ pub struct Workbench {
     allow_window_close: bool,
     update_status: UpdateStatus,
     pending_update_on_close: Option<UpdateInfo>,
+    custom_themes: Vec<Theme>,
     notice: Option<String>,
 }
 
@@ -530,11 +537,27 @@ impl Workbench {
                 }
             }
         }
-        let theme = resolve_startup_theme(
+        let custom_themes = load_custom_themes();
+        let mut theme = resolve_startup_theme(
             &settings,
             saved_session.color_theme.as_deref(),
             custom_theme,
         );
+        if theme.name == Theme::dark_plus().name {
+            let wanted = if settings.color_theme_configured {
+                Some(settings.color_theme.as_str())
+            } else {
+                saved_session.color_theme.as_deref()
+            };
+            if let Some(name) = wanted {
+                if let Some(found) = custom_themes
+                    .iter()
+                    .find(|t| t.name.eq_ignore_ascii_case(name))
+                {
+                    theme = found.clone();
+                }
+            }
+        }
         let same_workspace = match (
             workspace_root.as_deref(),
             saved_session.workspace.as_deref(),
@@ -700,10 +723,15 @@ impl Workbench {
                                     (v.file_path().cloned(), v.language().lsp_id(), text)
                                 };
                                 let server_key = server_key_for_language(lang_id);
-                                if let (Some(path), Some(text), Some(client)) =
-                                    (path_opt, text_opt, wb.lsp_clients.get(server_key))
-                                {
-                                    client.did_change(&path, &text);
+                                if let (Some(path), Some(text)) = (path_opt, text_opt) {
+                                    if let Some(client) = wb.lsp_clients.get(server_key) {
+                                        client.did_change(&path, &text);
+                                    }
+                                    if is_eslint_language(lang_id) {
+                                        if let Some(eslint_client) = wb.lsp_clients.get("eslint") {
+                                            eslint_client.did_change(&path, &text);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -797,11 +825,14 @@ impl Workbench {
             ignored_git_repos: saved_session.ignored_git_repos.iter().cloned().collect(),
             lsp_clients: HashMap::new(),
             lsp_attempted: HashSet::new(),
+            trusted_workspaces: load_trusted_workspaces(),
+            eslint_diags: HashMap::new(),
             completion_items: Vec::new(),
             symbol_items: Vec::new(),
             problem_items: Vec::new(),
             reference_items: Vec::new(),
             branch_items: Vec::new(),
+            history_items: Vec::new(),
             last_lsp_synced_version: 0,
             editor_font_scale: saved_session.editor_font_scale,
             find_open: false,
@@ -836,6 +867,7 @@ impl Workbench {
             allow_window_close: false,
             update_status: UpdateStatus::Idle,
             pending_update_on_close: None,
+            custom_themes,
             notice,
         };
         for editor in wb.tabs.clone() {
@@ -1132,6 +1164,14 @@ impl Workbench {
                     this.refresh_git_repo(repo_idx, cx);
                     this.update_editor_git_markers(&editor, repo_idx, &path, cx);
                 }
+                let lang_id = editor.read(cx).language().lsp_id();
+                if is_eslint_language(lang_id) {
+                    if let Some(eslint_client) = this.lsp_clients.get("eslint") {
+                        eslint_client.did_save(&path);
+                    } else {
+                        this.run_eslint_cli_for_editor(&editor, cx);
+                    }
+                }
             }
             cx.notify();
         });
@@ -1147,8 +1187,69 @@ impl Workbench {
             e.insert_spaces = s.insert_spaces;
             e.trim_trailing_whitespace_on_save = s.trim_trailing_whitespace;
             e.theme = theme;
+            e.error_lens_enabled = s.error_lens_enabled;
             cx.notify();
         });
+    }
+
+    fn import_theme_from_input(&mut self, raw: &str, cx: &mut Context<Self>) {
+        let path = expand_folder_query(raw);
+        let Some(themes_dir) = user_config_path("themes") else {
+            self.notice = Some("Could not determine config directory".to_string());
+            return;
+        };
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        let imported_names = if ext == "vsix" {
+            match vscode_compat::import_vsix_themes(&path, &themes_dir) {
+                Ok(names) => names,
+                Err(err) => {
+                    self.notice = Some(err);
+                    return;
+                }
+            }
+        } else {
+            let Ok(content) = std::fs::read_to_string(&path) else {
+                self.notice = Some(format!("Failed to read {}", path.display()));
+                return;
+            };
+            match vscode_compat::load_color_theme(&content) {
+                Ok(theme) => {
+                    if let Err(err) = std::fs::create_dir_all(&themes_dir) {
+                        self.notice = Some(format!("Failed to create themes dir: {err}"));
+                        return;
+                    }
+                    let file_name = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("custom-theme.json");
+                    let dest = themes_dir.join(file_name);
+                    if let Err(err) = std::fs::write(&dest, &content) {
+                        self.notice = Some(format!("Failed to copy theme: {err}"));
+                        return;
+                    }
+                    vec![theme.name]
+                }
+                Err(err) => {
+                    self.notice = Some(err);
+                    return;
+                }
+            }
+        };
+        self.custom_themes = load_custom_themes();
+        if let Some(first_name) = imported_names.first() {
+            if let Some(theme) = self
+                .all_themes()
+                .into_iter()
+                .find(|t| t.name.eq_ignore_ascii_case(first_name))
+            {
+                self.apply_theme(theme, cx);
+            }
+        }
+        self.notice = Some(format!("Imported theme(s): {}", imported_names.join(", ")));
     }
 
     fn apply_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
@@ -1252,9 +1353,39 @@ impl Workbench {
             .collect()
     }
 
+    fn filtered_history(&self) -> Vec<git::CommitEntry> {
+        let q = self.palette_query.trim().to_ascii_lowercase();
+        self.history_items
+            .iter()
+            .filter(|c| {
+                q.is_empty()
+                    || c.summary.to_ascii_lowercase().contains(&q)
+                    || c.author.to_ascii_lowercase().contains(&q)
+                    || c.hash.to_ascii_lowercase().contains(&q)
+            })
+            .take(12)
+            .cloned()
+            .collect()
+    }
+
+    fn all_themes(&self) -> Vec<Theme> {
+        let mut themes = Theme::all_builtin();
+        for ct in &self.custom_themes {
+            if let Some(existing) = themes
+                .iter_mut()
+                .find(|t| t.name.eq_ignore_ascii_case(&ct.name))
+            {
+                *existing = ct.clone();
+            } else {
+                themes.push(ct.clone());
+            }
+        }
+        themes
+    }
+
     fn filtered_themes(&self) -> Vec<Theme> {
         let q = self.palette_query.trim().to_ascii_lowercase();
-        Theme::all_builtin()
+        self.all_themes()
             .into_iter()
             .filter(|t| q.is_empty() || t.name.to_ascii_lowercase().contains(&q))
             .collect()
@@ -1391,7 +1522,7 @@ impl Workbench {
         let needs_fallback_for_size = editor.read(cx).buffer_len() > git::MAX_LIVE_DIFF_BYTES;
         let weak_editor = editor.downgrade();
         cx.spawn(async move |_this, cx| {
-            let (baseline, fallback) = cx
+            let (baseline, fallback, blame) = cx
                 .background_executor()
                 .spawn(async move {
                     let baseline = repo.gutter_baseline(&path);
@@ -1400,10 +1531,14 @@ impl Workbench {
                     } else {
                         None
                     };
-                    (baseline, fallback)
+                    let blame = repo.blame_file(&path);
+                    (baseline, fallback, blame)
                 })
                 .await;
-            let _ = weak_editor.update(cx, |e, cx| e.set_git_baseline(baseline, fallback, cx));
+            let _ = weak_editor.update(cx, |e, cx| {
+                e.set_git_baseline(baseline, fallback, cx);
+                e.set_blame_lines(blame, cx);
+            });
         })
         .detach();
     }
@@ -1441,6 +1576,69 @@ impl Workbench {
         self.sync_active_diagnostics(cx);
     }
 
+    fn is_workspace_trusted(&self, root: &Path) -> bool {
+        let canon = canonicalize_dir(root.to_path_buf());
+        self.trusted_workspaces.contains(&canon)
+    }
+
+    fn trust_current_workspace(&mut self) {
+        let Some(root) = self.workspace_dir().map(Path::to_path_buf) else {
+            return;
+        };
+        let canon = canonicalize_dir(root);
+        if self.trusted_workspaces.insert(canon) {
+            save_trusted_workspaces(&self.trusted_workspaces);
+        }
+    }
+
+    fn run_eslint_cli_for_editor(&self, editor: &Entity<EditorView>, cx: &mut Context<Self>) {
+        let (path_opt, lang_id, text, len) = {
+            let v = editor.read(cx);
+            (
+                v.file_path().cloned(),
+                v.language().lsp_id(),
+                v.buffer_text(),
+                v.buffer_len(),
+            )
+        };
+        let Some(path) = path_opt else {
+            return;
+        };
+        if !is_eslint_language(lang_id) || len > MAX_LSP_SYNC_BYTES {
+            return;
+        }
+        let root = self.workspace_dir().map(Path::to_path_buf);
+        let trusted = root
+            .as_deref()
+            .is_some_and(|r| self.is_workspace_trusted(r));
+        let gen = self.workspace_gen;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    run_eslint_cli(&path, &text, root.as_deref(), trusted)
+                        .map(|diags| (path, diags))
+                })
+                .await;
+            let Ok((path, diags)) = result else {
+                return;
+            };
+            let _ = this.update(cx, |wb, cx| {
+                if wb.workspace_gen != gen {
+                    return;
+                }
+                if diags.is_empty() {
+                    wb.eslint_diags.remove(&path);
+                } else {
+                    wb.eslint_diags.insert(path, diags);
+                }
+                wb.sync_active_diagnostics(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn ensure_lsp_for_editor(&mut self, editor: &Entity<EditorView>, cx: &mut Context<Self>) {
         let view = editor.read(cx);
         let Some(path) = view.file_path().cloned() else {
@@ -1451,54 +1649,104 @@ impl Workbench {
         if server_key.is_empty() {
             return;
         }
+        let root_opt = self.workspace_dir().map(Path::to_path_buf);
+        let trusted = root_opt
+            .as_deref()
+            .is_some_and(|r| self.is_workspace_trusted(r));
+
         if let Some(client) = self.lsp_clients.get(server_key) {
             if view.buffer_len() <= MAX_LSP_SYNC_BYTES {
                 client.did_open(&path, lang_id, &view.buffer_text());
             }
-            return;
-        }
-        if !self.lsp_attempted.insert(server_key.to_string()) {
-            return;
-        }
-        let Some(root) = self.workspace_dir().map(Path::to_path_buf) else {
-            return;
-        };
-        let candidates = server_candidates_for_language(lang_id, Some(&root));
-        if candidates.is_empty() {
-            return;
-        }
-        let gen = self.workspace_gen;
-        let key_owned = server_key.to_string();
-        let weak_editor = editor.downgrade();
-        cx.spawn(async move |this, cx| {
-            let started = cx
-                .background_executor()
-                .spawn(async move {
-                    for (bin, args) in candidates {
-                        if let Ok(client) = LspClient::start(&bin, args, &root) {
-                            return Some(client);
-                        }
-                    }
-                    None
-                })
-                .await;
-            let Some(client) = started else {
-                return;
-            };
-            let _ = this.update(cx, |wb, cx| {
-                if wb.workspace_gen != gen {
-                    return;
+        } else if self.lsp_attempted.insert(server_key.to_string()) {
+            if let Some(root) = root_opt.clone() {
+                let candidates =
+                    server_candidates_for_language_trusted(lang_id, Some(&root), trusted);
+                if !candidates.is_empty() {
+                    let gen = self.workspace_gen;
+                    let key_owned = server_key.to_string();
+                    let weak_editor = editor.downgrade();
+                    let path_clone = path.clone();
+                    cx.spawn(async move |this, cx| {
+                        let started = cx
+                            .background_executor()
+                            .spawn(async move {
+                                for (bin, args) in candidates {
+                                    if let Ok(client) = LspClient::start(&bin, args, &root) {
+                                        return Some(client);
+                                    }
+                                }
+                                None
+                            })
+                            .await;
+                        let Some(client) = started else {
+                            return;
+                        };
+                        let _ = this.update(cx, |wb, cx| {
+                            if wb.workspace_gen != gen {
+                                return;
+                            }
+                            if let Some(ed) = weak_editor.upgrade() {
+                                let v = ed.read(cx);
+                                if v.buffer_len() <= MAX_LSP_SYNC_BYTES {
+                                    client.did_open(&path_clone, lang_id, &v.buffer_text());
+                                }
+                            }
+                            wb.lsp_clients.insert(key_owned, client);
+                        });
+                    })
+                    .detach();
                 }
-                if let Some(ed) = weak_editor.upgrade() {
-                    let v = ed.read(cx);
-                    if v.buffer_len() <= MAX_LSP_SYNC_BYTES {
-                        client.did_open(&path, lang_id, &v.buffer_text());
-                    }
+            }
+        }
+
+        if is_eslint_language(lang_id) {
+            if let Some(eslint_client) = self.lsp_clients.get("eslint") {
+                if view.buffer_len() <= MAX_LSP_SYNC_BYTES {
+                    eslint_client.did_open(&path, lang_id, &view.buffer_text());
                 }
-                wb.lsp_clients.insert(key_owned, client);
-            });
-        })
-        .detach();
+            } else if self.lsp_attempted.insert("eslint".to_string()) {
+                if let Some(root) = root_opt {
+                    let candidates = eslint_lsp_candidates(Some(&root), trusted);
+                    let gen = self.workspace_gen;
+                    let weak_editor = editor.downgrade();
+                    let path_clone = path.clone();
+                    cx.spawn(async move |this, cx| {
+                        let started = cx
+                            .background_executor()
+                            .spawn(async move {
+                                for (bin, args) in candidates {
+                                    if let Ok(client) = LspClient::start(&bin, args, &root) {
+                                        return Some(client);
+                                    }
+                                }
+                                None
+                            })
+                            .await;
+                        let _ = this.update(cx, |wb, cx| {
+                            if wb.workspace_gen != gen {
+                                return;
+                            }
+                            if let Some(client) = started {
+                                if let Some(ed) = weak_editor.upgrade() {
+                                    let v = ed.read(cx);
+                                    if v.buffer_len() <= MAX_LSP_SYNC_BYTES {
+                                        client.did_open(&path_clone, lang_id, &v.buffer_text());
+                                    }
+                                }
+                                wb.eslint_diags.clear();
+                                wb.lsp_clients.insert("eslint".to_string(), client);
+                            } else if let Some(ed) = weak_editor.upgrade() {
+                                wb.run_eslint_cli_for_editor(&ed, cx);
+                            }
+                        });
+                    })
+                    .detach();
+                }
+            } else {
+                self.run_eslint_cli_for_editor(editor, cx);
+            }
+        }
     }
 
     fn sync_active_diagnostics(&self, cx: &mut Context<Self>) {
@@ -1509,10 +1757,27 @@ impl Workbench {
             let v = editor.read(cx);
             (v.file_path().cloned(), v.language().lsp_id())
         };
+        let Some(path) = path_opt else {
+            return;
+        };
         let server_key = server_key_for_language(lang_id);
-        if let (Some(path), Some(client)) = (path_opt, self.lsp_clients.get(server_key)) {
-            let diags = client.diagnostics_for(&path);
-            editor.update(cx, |e, cx| e.set_diagnostics(diags, cx));
+        let mut merged = Vec::new();
+        if let Some(client) = self.lsp_clients.get(server_key) {
+            merged.extend(client.diagnostics_for(&path));
+        }
+        if is_eslint_language(lang_id) {
+            if let Some(eslint_client) = self.lsp_clients.get("eslint") {
+                merged.extend(eslint_client.diagnostics_for(&path));
+            } else if let Some(cli_diags) = self.eslint_diags.get(&path) {
+                merged.extend(cli_diags.iter().cloned());
+            }
+        }
+        if !merged.is_empty()
+            || self.lsp_clients.contains_key(server_key)
+            || self.lsp_clients.contains_key("eslint")
+            || !editor.read(cx).diagnostics.is_empty()
+        {
+            editor.update(cx, |e, cx| e.set_diagnostics(merged, cx));
         }
     }
 
@@ -1799,7 +2064,7 @@ impl Workbench {
         self.palette_selected = if mode == PaletteMode::ThemePicker {
             self.theme_before_preview = Some(self.theme.clone());
             self.layout_before_preview = None;
-            Theme::all_builtin()
+            self.all_themes()
                 .iter()
                 .position(|t| t.name == self.theme.name)
                 .unwrap_or(0)
@@ -1837,6 +2102,8 @@ impl Workbench {
         self.reference_items.shrink_to_fit();
         self.branch_items.clear();
         self.branch_items.shrink_to_fit();
+        self.history_items.clear();
+        self.history_items.shrink_to_fit();
         if let Some(prev) = self.theme_before_preview.take() {
             self.apply_theme(prev, cx);
         }
@@ -2109,6 +2376,12 @@ impl Workbench {
         let Some(prompt) = self.explorer_prompt.take() else {
             return;
         };
+        if let ExplorerPrompt::ImportTheme { value } = prompt {
+            self.import_theme_from_input(&value, cx);
+            self.focus_active_editor(window, cx);
+            cx.notify();
+            return;
+        }
         let Some(tree) = &mut self.file_tree else {
             return;
         };
@@ -2138,6 +2411,7 @@ impl Workbench {
                 }
                 Err(err) => self.notice = Some(format!("Rename failed: {err}")),
             },
+            ExplorerPrompt::ImportTheme { .. } => unreachable!(),
         }
         self.clamp_explorer_scroll();
         if !changed_paths.is_empty() {
@@ -2221,6 +2495,11 @@ impl Workbench {
                 let mut problems = Vec::new();
                 for client in self.lsp_clients.values() {
                     problems.extend(client.all_diagnostics());
+                }
+                for (path, diags) in &self.eslint_diags {
+                    for d in diags {
+                        problems.push((path.clone(), d.clone()));
+                    }
                 }
                 problems.sort_by(|a, b| {
                     a.0.cmp(&b.0)
@@ -2438,6 +2717,40 @@ impl Workbench {
                     }
                     self.open_or_focus_file(path, window, cx);
                 }
+            }
+            "eslint.restart" => {
+                self.trust_current_workspace();
+                self.lsp_clients.remove("eslint");
+                self.lsp_attempted.remove("eslint");
+                self.lsp_attempted.remove("ts_js");
+                self.eslint_diags.clear();
+                if let Some(editor) = self.tabs.get(self.active_tab).cloned() {
+                    self.ensure_lsp_for_editor(&editor, cx);
+                }
+                self.notice = Some("Workspace trusted & ESLint restarted".to_string());
+                cx.notify();
+            }
+            "errorLens.toggle" => {
+                self.settings.error_lens_enabled = !self.settings.error_lens_enabled;
+                let enabled = self.settings.error_lens_enabled;
+                for editor in self.tabs.clone() {
+                    editor.update(cx, |e, cx| {
+                        e.error_lens_enabled = enabled;
+                        cx.notify();
+                    });
+                }
+                if let Some(split) = &self.split_editor {
+                    split.update(cx, |e, cx| {
+                        e.error_lens_enabled = enabled;
+                        cx.notify();
+                    });
+                }
+                self.notice = Some(if enabled {
+                    "Error Lens: On".to_string()
+                } else {
+                    "Error Lens: Off".to_string()
+                });
+                cx.notify();
             }
             "editor.action.toggleWordWrap" => {
                 self.settings.word_wrap = !self.settings.word_wrap;
@@ -2726,6 +3039,22 @@ impl Workbench {
             "workbench.action.selectTheme" => {
                 self.open_palette(PaletteMode::ThemePicker, window, cx);
             }
+            "workbench.action.importVsixTheme" => {
+                self.left_open = true;
+                self.left_panel = LeftPanel::Explorer;
+                self.explorer_prompt = Some(ExplorerPrompt::ImportTheme {
+                    value: String::new(),
+                });
+                cx.notify();
+            }
+            "workbench.action.reloadThemes" => {
+                self.custom_themes = load_custom_themes();
+                self.notice = Some(format!(
+                    "Loaded {} custom theme(s)",
+                    self.custom_themes.len()
+                ));
+                cx.notify();
+            }
             "workbench.action.selectLayout" => {
                 self.open_palette(PaletteMode::LayoutPicker, window, cx);
             }
@@ -2753,6 +3082,47 @@ impl Workbench {
                     self.notice = Some("No Git repository open".to_string());
                     cx.notify();
                 }
+            }
+            "git.fileHistory" => {
+                let path_opt = self
+                    .tabs
+                    .get(self.active_tab)
+                    .and_then(|e| e.read(cx).file_path().cloned());
+                let Some(path) = path_opt else {
+                    self.notice = Some("Open a file first to view its Git history".to_string());
+                    cx.notify();
+                    return;
+                };
+                let Some(repo_idx) = self.git_repo_index_for_path(&path) else {
+                    self.notice = Some("Active file is not inside a Git repository".to_string());
+                    cx.notify();
+                    return;
+                };
+                let repo = self.git_repos[repo_idx].repo.clone();
+                let gen = self.workspace_gen;
+                cx.spawn(async move |this, cx| {
+                    let history = cx
+                        .background_executor()
+                        .spawn(async move { repo.file_history(&path, 50) })
+                        .await;
+                    let _ = this.update(cx, |wb, cx| {
+                        if wb.workspace_gen != gen {
+                            return;
+                        }
+                        if history.is_empty() {
+                            wb.notice =
+                                Some("No Git commit history found for this file".to_string());
+                        } else {
+                            wb.history_items = history;
+                            wb.palette_open = true;
+                            wb.palette_mode = PaletteMode::FileHistory;
+                            wb.palette_query.clear();
+                            wb.palette_selected = 0;
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
             }
             "git.fetch" | "git.pull" | "git.push" | "git.stash" | "git.stashPop" => {
                 self.run_git_remote_op(cmd_id, cx);
@@ -3280,6 +3650,7 @@ impl Workbench {
             PaletteMode::LayoutPicker => LayoutPreset::SELECTABLE.len() + 1,
             PaletteMode::GitBranch => self.filtered_branches().len(),
             PaletteMode::GitCreateBranch => 0,
+            PaletteMode::FileHistory => self.filtered_history().len(),
             PaletteMode::KeymapPreset => 2,
             PaletteMode::Completion => self.filtered_completions().len(),
         }
@@ -3503,6 +3874,15 @@ impl Workbench {
                     }
                     cx.notify();
                 }
+            }
+            PaletteMode::FileHistory => {
+                if let Some(entry) = self.filtered_history().get(self.palette_selected).cloned() {
+                    self.notice = Some(format!(
+                        "{} — {} ({}, {})",
+                        entry.hash, entry.summary, entry.author, entry.relative_date
+                    ));
+                }
+                self.close_palette(window, cx);
             }
             PaletteMode::KeymapPreset => {
                 let preset = if self.palette_selected == 0 {
@@ -4165,6 +4545,9 @@ impl Workbench {
                         ExplorerPrompt::NewFile { value, .. } => ("New File:", value.as_str()),
                         ExplorerPrompt::NewFolder { value, .. } => ("New Folder:", value.as_str()),
                         ExplorerPrompt::Rename { value, .. } => ("Rename:", value.as_str()),
+                        ExplorerPrompt::ImportTheme { value } => {
+                            ("Theme (.vsix/.json):", value.as_str())
+                        }
                     };
                     content = content.child(
                         div()
@@ -5164,6 +5547,10 @@ impl Workbench {
                 "New Branch → ",
                 "Type new branch name (Enter to create & switch)...",
             ),
+            PaletteMode::FileHistory => (
+                "History → ",
+                "Filter file commits (commit, author, message)...",
+            ),
             PaletteMode::KeymapPreset => ("", "Select Keybinding Map (Enter to apply)..."),
             PaletteMode::Completion => ("", "LSP Completions (Enter to insert)..."),
         };
@@ -5703,6 +6090,51 @@ impl Workbench {
                         .child("Type a new branch name and press Enter."),
                 );
             }
+            PaletteMode::FileHistory => {
+                for (idx, entry) in self.filtered_history().into_iter().enumerate() {
+                    let selected = idx == self.palette_selected;
+                    let summary = entry.summary.clone();
+                    let meta = format!(
+                        "{} • {} • {}",
+                        entry.hash, entry.author, entry.relative_date
+                    );
+                    let notice_text = format!(
+                        "{} — {} ({}, {})",
+                        entry.hash, entry.summary, entry.author, entry.relative_date
+                    );
+                    list = list.child(
+                        div()
+                            .id(("palette-history", idx))
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .cursor(CursorStyle::PointingHand)
+                            .bg(if selected {
+                                hsla(t.palette_selected_bg)
+                            } else {
+                                hsla(t.palette_bg)
+                            })
+                            .text_size(px(12.0))
+                            .text_color(hsla(t.editor_fg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _e, w, cx| {
+                                    this.notice = Some(notice_text.clone());
+                                    this.close_palette(w, cx);
+                                }),
+                            )
+                            .child(summary)
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(hsla(t.muted_fg))
+                                    .child(meta),
+                            ),
+                    );
+                }
+            }
             PaletteMode::KeymapPreset => {
                 let presets = [
                     (Preset::Vscode, "vscode (Linux / Windows default)"),
@@ -6224,8 +6656,57 @@ fn prompt_value_mut(prompt: &mut ExplorerPrompt) -> &mut String {
     match prompt {
         ExplorerPrompt::NewFile { value, .. }
         | ExplorerPrompt::NewFolder { value, .. }
-        | ExplorerPrompt::Rename { value, .. } => value,
+        | ExplorerPrompt::Rename { value, .. }
+        | ExplorerPrompt::ImportTheme { value } => value,
     }
+}
+
+fn load_trusted_workspaces() -> HashSet<PathBuf> {
+    let Some(path) = user_config_path("trusted_workspaces.conf") else {
+        return HashSet::new();
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return HashSet::new();
+    };
+    raw.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
+fn save_trusted_workspaces(roots: &HashSet<PathBuf>) {
+    let Some(path) = user_config_path("trusted_workspaces.conf") else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut lines: Vec<String> = roots
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    lines.sort();
+    let _ = std::fs::write(path, lines.join("\n"));
+}
+
+fn load_custom_themes() -> Vec<Theme> {
+    let mut themes = Vec::new();
+    if let Some(themes_dir) = user_config_path("themes") {
+        themes.extend(vscode_compat::discover_themes_in_dir(&themes_dir));
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+    {
+        let vscode_exts = home.join(".vscode").join("extensions");
+        if vscode_exts.is_dir() {
+            themes.extend(vscode_compat::discover_vscode_extension_themes(
+                &vscode_exts,
+            ));
+        }
+    }
+    themes
 }
 
 fn expand_folder_query(query: &str) -> PathBuf {

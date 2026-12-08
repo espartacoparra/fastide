@@ -14,6 +14,7 @@ pub(super) struct Settings {
     pub format_on_save: bool,
     pub color_theme: String,
     pub color_theme_configured: bool,
+    pub error_lens_enabled: bool,
 }
 
 impl Default for Settings {
@@ -27,6 +28,7 @@ impl Default for Settings {
             format_on_save: false,
             color_theme: "Dark+".to_string(),
             color_theme_configured: false,
+            error_lens_enabled: true,
         }
     }
 }
@@ -99,6 +101,9 @@ impl Settings {
         if let Some(v) = obj.get("workbench.colorTheme").and_then(Value::as_str) {
             self.color_theme = v.to_string();
             self.color_theme_configured = true;
+        }
+        if let Some(v) = obj.get("errorLens.enabled").and_then(Value::as_bool) {
+            self.error_lens_enabled = v;
         }
 
         Ok(())
@@ -334,6 +339,10 @@ mod tests {
         assert!(!s.insert_spaces);
         assert!(!s.word_wrap);
         assert!(s.trim_trailing_whitespace);
+        assert!(s.error_lens_enabled);
+
+        s.apply_jsonc(r#"{ "errorLens.enabled": false }"#).unwrap();
+        assert!(!s.error_lens_enabled);
     }
 
     #[test]

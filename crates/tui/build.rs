@@ -69,11 +69,7 @@ fn resolve_git_dir(repo_dir: &Path) -> Option<PathBuf> {
         let content = std::fs::read_to_string(&dot_git).ok()?;
         let rel = content.trim().strip_prefix("gitdir:")?.trim();
         let p = PathBuf::from(rel);
-        return Some(if p.is_absolute() {
-            p
-        } else {
-            repo_dir.join(p)
-        });
+        return Some(if p.is_absolute() { p } else { repo_dir.join(p) });
     }
     None
 }

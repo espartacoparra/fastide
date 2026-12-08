@@ -127,11 +127,23 @@ pub fn server_key_for_language(lang_id: &str) -> &'static str {
     }
 }
 
-/// Ordered candidate LSP server commands for `lang_id`, checking workspace-local
-/// `node_modules/.bin` before global `PATH`.
+/// Ordered candidate LSP server commands for `lang_id`.
+///
+/// Only checks workspace-local `node_modules/.bin` when `trust_workspace` is
+/// `true` so opening an untrusted repository never executes arbitrary local scripts.
 pub fn server_candidates_for_language(
     lang_id: &str,
     workspace_root: Option<&Path>,
+) -> Vec<(String, &'static [&'static str])> {
+    server_candidates_for_language_trusted(lang_id, workspace_root, false)
+}
+
+/// Ordered candidate LSP server commands for `lang_id`, optionally checking
+/// workspace-local `node_modules/.bin` before global `PATH` when trusted.
+pub fn server_candidates_for_language_trusted(
+    lang_id: &str,
+    workspace_root: Option<&Path>,
+    trust_workspace: bool,
 ) -> Vec<(String, &'static [&'static str])> {
     let specs: &[(&str, &[&str], bool)] = match lang_id {
         "typescript" | "typescriptreact" | "javascript" | "javascriptreact" => &[
@@ -155,13 +167,15 @@ pub fn server_candidates_for_language(
     };
 
     let mut out = Vec::new();
-    if let Some(root) = workspace_root {
-        let local_bin = root.join("node_modules").join(".bin");
-        for &(bin, args, check_node_modules) in specs {
-            if check_node_modules {
-                let candidate = local_bin.join(bin);
-                if candidate.is_file() {
-                    out.push((candidate.to_string_lossy().into_owned(), args));
+    if trust_workspace {
+        if let Some(root) = workspace_root {
+            let local_bin = root.join("node_modules").join(".bin");
+            for &(bin, args, check_node_modules) in specs {
+                if check_node_modules {
+                    let candidate = local_bin.join(bin);
+                    if candidate.is_file() {
+                        out.push((candidate.to_string_lossy().into_owned(), args));
+                    }
                 }
             }
         }
@@ -170,6 +184,142 @@ pub fn server_candidates_for_language(
         out.push((bin.to_string(), args));
     }
     out
+}
+
+/// Returns true for JS/TS language IDs supported by ESLint.
+pub fn is_eslint_language(lang_id: &str) -> bool {
+    matches!(
+        lang_id,
+        "typescript" | "typescriptreact" | "javascript" | "javascriptreact"
+    )
+}
+
+/// Ordered candidate ESLint LSP server commands (`vscode-eslint-language-server`).
+pub fn eslint_lsp_candidates(
+    workspace_root: Option<&Path>,
+    trust_workspace: bool,
+) -> Vec<(String, &'static [&'static str])> {
+    let mut out = Vec::new();
+    if trust_workspace {
+        if let Some(root) = workspace_root {
+            let candidate = root
+                .join("node_modules")
+                .join(".bin")
+                .join("vscode-eslint-language-server");
+            if candidate.is_file() {
+                out.push((candidate.to_string_lossy().into_owned(), &["--stdio"][..]));
+            }
+        }
+    }
+    out.push(("vscode-eslint-language-server".to_string(), &["--stdio"]));
+    out
+}
+
+/// Parses `eslint --format json` stdout into 0-based [`Diagnostic`]s.
+pub fn parse_eslint_json(raw: &str) -> Vec<Diagnostic> {
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(files) = val.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for file in files {
+        let Some(messages) = file.get("messages").and_then(Value::as_array) else {
+            continue;
+        };
+        for m in messages {
+            let Some(msg) = m.get("message").and_then(Value::as_str) else {
+                continue;
+            };
+            let line_1 = m.get("line").and_then(Value::as_u64).unwrap_or(1) as usize;
+            let col_1 = m.get("column").and_then(Value::as_u64).unwrap_or(1) as usize;
+            let end_col_1 = m
+                .get("endColumn")
+                .and_then(Value::as_u64)
+                .map(|c| c as usize)
+                .unwrap_or(col_1 + 1);
+            let severity = match m.get("severity").and_then(Value::as_u64) {
+                Some(2) => DiagnosticSeverity::Error,
+                Some(1) => DiagnosticSeverity::Warning,
+                _ => DiagnosticSeverity::Info,
+            };
+            let rule_suffix = m
+                .get("ruleId")
+                .and_then(Value::as_str)
+                .filter(|r| !r.is_empty())
+                .map(|r| format!(" ({r})"))
+                .unwrap_or_default();
+            out.push(Diagnostic {
+                line: line_1.saturating_sub(1),
+                start_col: col_1.saturating_sub(1),
+                end_col: end_col_1.saturating_sub(1),
+                severity,
+                message: format!("[eslint] {msg}{rule_suffix}"),
+            });
+        }
+    }
+    out
+}
+
+/// Runs `eslint --format json --stdin --stdin-filename <file_path>` as a CLI
+/// fallback when `vscode-eslint-language-server` is not installed.
+pub fn run_eslint_cli(
+    file_path: &Path,
+    text: &str,
+    workspace_root: Option<&Path>,
+    trust_workspace: bool,
+) -> Result<Vec<Diagnostic>, String> {
+    let mut candidates = Vec::new();
+    if trust_workspace {
+        if let Some(root) = workspace_root {
+            let local = root.join("node_modules").join(".bin").join("eslint");
+            if local.is_file() {
+                candidates.push(local.to_string_lossy().into_owned());
+            }
+        }
+    }
+    candidates.push("eslint".to_string());
+
+    for bin in candidates {
+        let mut cmd = Command::new(&bin);
+        cmd.args(["--format", "json", "--stdin", "--stdin-filename"])
+            .arg(file_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(root) = workspace_root {
+            cmd.current_dir(root);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let Ok(mut child) = cmd.spawn() else {
+            continue;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        let output = child
+            .wait_with_output()
+            .map_err(|e| format!("eslint failed: {e}"))?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        // ESLint exits with 1 when lint errors are found, 0 when clean, 2 on fatal config error.
+        if output.status.code() == Some(2) && stdout.trim().is_empty() {
+            let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(if err.is_empty() {
+                "eslint configuration error".to_string()
+            } else {
+                err
+            });
+        }
+        return Ok(parse_eslint_json(&stdout));
+    }
+
+    Err("eslint binary not found".to_string())
 }
 
 /// Maps a language ID to its default LSP server binary + args.
@@ -822,5 +972,59 @@ mod tests {
         let out = apply_text_edits(src, &edits);
         assert!(out.contains("let bar = 1;"));
         assert!(out.contains("\"{bar}\""));
+    }
+
+    #[test]
+    fn parse_eslint_json_maps_lines_severities_and_rules() {
+        let sample = r#"[{
+            "filePath": "/tmp/app.ts",
+            "messages": [
+                {
+                    "ruleId": "no-unused-vars",
+                    "severity": 2,
+                    "message": "'x' is defined but never used.",
+                    "line": 4,
+                    "column": 7,
+                    "endColumn": 8
+                },
+                {
+                    "ruleId": "prefer-const",
+                    "severity": 1,
+                    "message": "'y' is never reassigned.",
+                    "line": 5,
+                    "column": 5
+                }
+            ]
+        }]"#;
+        let diags = parse_eslint_json(sample);
+        assert_eq!(diags.len(), 2);
+        assert_eq!(diags[0].line, 3);
+        assert_eq!(diags[0].start_col, 6);
+        assert_eq!(diags[0].end_col, 7);
+        assert_eq!(diags[0].severity, DiagnosticSeverity::Error);
+        assert_eq!(
+            diags[0].message,
+            "[eslint] 'x' is defined but never used. (no-unused-vars)"
+        );
+        assert_eq!(diags[1].severity, DiagnosticSeverity::Warning);
+    }
+
+    #[test]
+    fn untrusted_workspace_skips_local_node_modules_bin() {
+        let root = std::env::temp_dir().join(format!("fastide-lsp-trust-{}", std::process::id()));
+        let bin_dir = root.join("node_modules").join(".bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let fake_ts = bin_dir.join("typescript-language-server");
+        std::fs::write(&fake_ts, "").unwrap();
+
+        let untrusted = server_candidates_for_language_trusted("typescript", Some(&root), false);
+        assert!(!untrusted
+            .iter()
+            .any(|(cmd, _)| cmd.contains("node_modules")));
+
+        let trusted = server_candidates_for_language_trusted("typescript", Some(&root), true);
+        assert!(trusted.iter().any(|(cmd, _)| cmd.contains("node_modules")));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

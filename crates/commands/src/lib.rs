@@ -259,6 +259,19 @@ pub const BUILTIN_COMMANDS: &[CommandMeta] = &[
     CommandMeta::new("editor.action.goToReferences", "Go", "Go to References"),
     CommandMeta::new("workbench.action.selectTheme", "Preferences", "Color Theme"),
     CommandMeta::new(
+        "workbench.action.importVsixTheme",
+        "Preferences",
+        "Import VSCode Theme (.vsix / .json)...",
+    ),
+    CommandMeta::new(
+        "workbench.action.reloadThemes",
+        "Preferences",
+        "Reload Custom Themes",
+    ),
+    CommandMeta::new("errorLens.toggle", "View", "Toggle Error Lens"),
+    CommandMeta::new("eslint.restart", "ESLint", "Restart ESLint Server"),
+    CommandMeta::new("git.fileHistory", "Git", "File History"),
+    CommandMeta::new(
         "workbench.action.selectLayout",
         "View",
         "Select Layout Preset...",

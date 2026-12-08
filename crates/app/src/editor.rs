@@ -3,7 +3,9 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use git::{gutter_markers_from_baseline, GutterBaseline, GutterMark, MAX_LIVE_DIFF_BYTES};
+use git::{
+    gutter_markers_from_baseline, BlameLine, GutterBaseline, GutterMark, MAX_LIVE_DIFF_BYTES,
+};
 use gpui::{
     actions, div, px, Bounds, ClipboardItem, Context, EntityInputHandler, FocusHandle, Focusable,
     Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, InteractiveElement, IntoElement,
@@ -117,6 +119,7 @@ pub struct EditorView {
     pub(crate) language: Language,
     pub(crate) git_markers: HashMap<usize, GutterMark>,
     pub(crate) git_baseline: Option<GutterBaseline>,
+    pub(crate) blame_lines: HashMap<usize, BlameLine>,
     git_markers_revision: u64,
     pub(crate) diagnostics: Vec<Diagnostic>,
     pub(crate) find_matches: Vec<Range<usize>>,
@@ -136,6 +139,7 @@ pub struct EditorView {
     pub(crate) trim_trailing_whitespace_on_save: bool,
     pub(crate) edit_version: u64,
     pub(crate) theme: Theme,
+    pub(crate) error_lens_enabled: bool,
     inline_completions: Vec<lsp_client::CompletionItem>,
     inline_selected: usize,
     hover_text: Option<String>,
@@ -165,6 +169,7 @@ impl EditorView {
             language,
             git_markers: HashMap::new(),
             git_baseline: None,
+            blame_lines: HashMap::new(),
             git_markers_revision: 0,
             diagnostics: Vec::new(),
             find_matches: Vec::new(),
@@ -184,6 +189,7 @@ impl EditorView {
             trim_trailing_whitespace_on_save: false,
             edit_version: 0,
             theme: Theme::dark_plus(),
+            error_lens_enabled: true,
             inline_completions: Vec::new(),
             inline_selected: 0,
             hover_text: None,
@@ -323,6 +329,11 @@ impl EditorView {
 
     pub fn set_diagnostics(&mut self, diags: Vec<Diagnostic>, cx: &mut Context<Self>) {
         self.diagnostics = diags;
+        cx.notify();
+    }
+
+    pub fn set_blame_lines(&mut self, blame: HashMap<usize, BlameLine>, cx: &mut Context<Self>) {
+        self.blame_lines = blame;
         cx.notify();
     }
 

@@ -116,6 +116,44 @@ pub enum GutterMark {
     Deleted,
 }
 
+/// Blame metadata for a single 0-based source line (GitLens-style inline blame).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlameLine {
+    pub commit: String,
+    pub author: String,
+    pub author_time: i64,
+    pub summary: String,
+}
+
+impl BlameLine {
+    pub fn format_inline(&self, now_secs: i64) -> String {
+        if self.commit.bytes().all(|b| b == b'0') {
+            return "You (uncommitted changes)".to_string();
+        }
+        let rel = format_relative_unix_time(self.author_time, now_secs);
+        let summary = if self.summary.chars().count() > 64 {
+            let cut: String = self.summary.chars().take(61).collect();
+            format!("{cut}...")
+        } else {
+            self.summary.clone()
+        };
+        if summary.is_empty() {
+            format!("{}, {}", self.author, rel)
+        } else {
+            format!("{}, {} • {}", self.author, rel, summary)
+        }
+    }
+}
+
+/// One commit entry in a file's Git history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitEntry {
+    pub hash: String,
+    pub author: String,
+    pub relative_date: String,
+    pub summary: String,
+}
+
 /// Cached baseline for computing live in-memory gutter diff markers without
 /// requiring a file save or spawning `git` on every edit.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -567,6 +605,75 @@ impl GitRepo {
         Some(GutterBaseline::Head(
             String::from_utf8_lossy(&out.stdout).into_owned(),
         ))
+    }
+
+    /// Computes 0-based line blame metadata for `file_path` via
+    /// `git blame --line-porcelain`. Returns an empty map for untracked files
+    /// or files larger than [`MAX_LIVE_DIFF_BYTES`].
+    pub fn blame_file(&self, file_path: &Path) -> HashMap<usize, BlameLine> {
+        let Some(rel) = self.relative_path(file_path) else {
+            return HashMap::new();
+        };
+        if !self.is_tracked(&rel) {
+            return HashMap::new();
+        }
+        if std::fs::metadata(file_path)
+            .map(|m| m.len() > MAX_LIVE_DIFF_BYTES as u64)
+            .unwrap_or(false)
+        {
+            return HashMap::new();
+        }
+        let Some(out) = self.run(&["blame", "--line-porcelain", "--", &rel]) else {
+            return HashMap::new();
+        };
+        if !out.status.success() {
+            return HashMap::new();
+        }
+        parse_blame_porcelain(&String::from_utf8_lossy(&out.stdout))
+    }
+
+    /// Returns up to `limit` recent commits that touched `file_path`.
+    pub fn file_history(&self, file_path: &Path, limit: usize) -> Vec<CommitEntry> {
+        let Some(rel) = self.relative_path(file_path) else {
+            return Vec::new();
+        };
+        if !self.is_tracked(&rel) {
+            return Vec::new();
+        }
+        let limit_str = limit.clamp(1, 200).to_string();
+        let Some(out) = self.run(&[
+            "log",
+            "-n",
+            &limit_str,
+            "--format=%h\t%an\t%ar\t%s",
+            "--",
+            &rel,
+        ]) else {
+            return Vec::new();
+        };
+        if !out.status.success() {
+            return Vec::new();
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|line| {
+                let mut parts = line.splitn(4, '\t');
+                let hash = parts.next()?.trim().to_string();
+                let author = parts.next()?.trim().to_string();
+                let relative_date = parts.next()?.trim().to_string();
+                let summary = parts.next().unwrap_or("").trim().to_string();
+                if hash.is_empty() {
+                    None
+                } else {
+                    Some(CommitEntry {
+                        hash,
+                        author,
+                        relative_date,
+                        summary,
+                    })
+                }
+            })
+            .collect()
     }
 
     fn is_tracked(&self, rel: &str) -> bool {
@@ -1079,6 +1186,94 @@ fn parse_hunk_header(line: &str) -> Option<(&str, &str)> {
     Some((old_part, new_part))
 }
 
+pub fn format_relative_unix_time(timestamp: i64, now_secs: i64) -> String {
+    let diff = (now_secs - timestamp).max(0);
+    if diff < 60 {
+        "just now".to_string()
+    } else if diff < 3600 {
+        let m = diff / 60;
+        if m == 1 {
+            "1 minute ago".to_string()
+        } else {
+            format!("{m} minutes ago")
+        }
+    } else if diff < 86_400 {
+        let h = diff / 3600;
+        if h == 1 {
+            "1 hour ago".to_string()
+        } else {
+            format!("{h} hours ago")
+        }
+    } else if diff < 2_592_000 {
+        let d = diff / 86_400;
+        if d == 1 {
+            "1 day ago".to_string()
+        } else {
+            format!("{d} days ago")
+        }
+    } else if diff < 31_536_000 {
+        let mo = diff / 2_592_000;
+        if mo == 1 {
+            "1 month ago".to_string()
+        } else {
+            format!("{mo} months ago")
+        }
+    } else {
+        let y = diff / 31_536_000;
+        if y == 1 {
+            "1 year ago".to_string()
+        } else {
+            format!("{y} years ago")
+        }
+    }
+}
+
+/// Parses `git blame --line-porcelain` output into 0-based line -> [`BlameLine`].
+pub fn parse_blame_porcelain(raw: &str) -> HashMap<usize, BlameLine> {
+    let mut out = HashMap::new();
+    let mut commit = String::new();
+    let mut final_line_1: Option<usize> = None;
+    let mut author = String::new();
+    let mut author_time: i64 = 0;
+    let mut summary = String::new();
+
+    for line in raw.lines() {
+        if line.starts_with('\t') {
+            if let Some(l1) = final_line_1.take() {
+                out.insert(
+                    l1.saturating_sub(1),
+                    BlameLine {
+                        commit: commit.clone(),
+                        author: author.clone(),
+                        author_time,
+                        summary: summary.clone(),
+                    },
+                );
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("author ") {
+            author = rest.trim().to_string();
+        } else if let Some(rest) = line.strip_prefix("author-time ") {
+            author_time = rest.trim().parse().unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix("summary ") {
+            summary = rest.trim().to_string();
+        } else {
+            let mut parts = line.split_whitespace();
+            if let (Some(sha), Some(_orig), Some(fin)) = (parts.next(), parts.next(), parts.next())
+            {
+                if sha.len() >= 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    if let Ok(n) = fin.parse::<usize>() {
+                        commit = sha.to_string();
+                        final_line_1 = Some(n);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1401,6 +1596,29 @@ mod tests {
         fs::write(&file, deleted).unwrap();
         let git_del = repo.gutter_markers(&file);
         assert_eq!(live_del, git_del);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn blame_file_and_file_history_return_commit_metadata() {
+        let dir = temp_repo();
+        let file = dir.join("blame_demo.rs");
+        fs::write(&file, "fn a() {}\nfn b() {}\n").unwrap();
+        let repo = GitRepo::discover(&dir).unwrap();
+        repo.commit("first commit", true).unwrap();
+
+        let blame = repo.blame_file(&file);
+        assert_eq!(blame.len(), 2);
+        let l0 = blame.get(&0).unwrap();
+        assert_eq!(l0.summary, "first commit");
+        assert!(l0
+            .format_inline(l0.author_time + 120)
+            .contains("2 minutes ago"));
+
+        let history = repo.file_history(&file, 10);
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].summary, "first commit");
 
         fs::remove_dir_all(&dir).unwrap();
     }

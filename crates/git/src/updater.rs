@@ -200,11 +200,14 @@ pub fn check_for_updates(info: &BuildInfo) -> Result<UpdateCheckOutcome, String>
         ));
     }
 
-    let branch = git_output(&info.repo_dir, &["symbolic-ref", "--quiet", "--short", "HEAD"])
-        .map_err(|_| {
-            "Local fastIde repository is in detached HEAD state — checkout a branch to update"
-                .to_string()
-        })?;
+    let branch = git_output(
+        &info.repo_dir,
+        &["symbolic-ref", "--quiet", "--short", "HEAD"],
+    )
+    .map_err(|_| {
+        "Local fastIde repository is in detached HEAD state — checkout a branch to update"
+            .to_string()
+    })?;
 
     let (remote, remote_branch) = git_output(
         &info.repo_dir,
@@ -452,11 +455,7 @@ pub fn generate_windows_updater_script(
 /// pulls the latest changes, rebuilds the package, installs the new binary if
 /// applicable, and relaunches the app.
 #[cfg_attr(windows, allow(dead_code))]
-pub fn generate_unix_updater_script(
-    info: &UpdateInfo,
-    target: &InstallTarget,
-    pid: u32,
-) -> String {
+pub fn generate_unix_updater_script(info: &UpdateInfo, target: &InstallTarget, pid: u32) -> String {
     let profile = if info.is_debug { "debug" } else { "release" };
     let build_cmd = if info.is_debug {
         format!("cargo build -p {}", info.package_name)
@@ -632,7 +631,10 @@ pub fn run_tui_update(info: &UpdateInfo, cli_args: &[std::ffi::OsString]) -> Res
 
         println!("==> Relaunching {}...", info.package_name);
         let err = Command::new(&relaunch_path).args(cli_args).exec();
-        Err(format!("Failed to relaunch {}: {err}", relaunch_path.display()))
+        Err(format!(
+            "Failed to relaunch {}: {err}",
+            relaunch_path.display()
+        ))
     }
 }
 
@@ -675,11 +677,7 @@ fn launch_windows_updater(
 }
 
 #[cfg(not(windows))]
-fn launch_unix_updater(
-    info: &UpdateInfo,
-    target: &InstallTarget,
-    pid: u32,
-) -> Result<(), String> {
+fn launch_unix_updater(info: &UpdateInfo, target: &InstallTarget, pid: u32) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::process::CommandExt;
 
@@ -800,7 +798,10 @@ mod tests {
         let (_bare, work, sha) = init_remote_and_clone(&root);
 
         let info = sample_build_info(work, sha);
-        assert_eq!(check_for_updates(&info).unwrap(), UpdateCheckOutcome::UpToDate);
+        assert_eq!(
+            check_for_updates(&info).unwrap(),
+            UpdateCheckOutcome::UpToDate
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -847,13 +848,19 @@ mod tests {
         let local_sha = run_git(&work, &["rev-parse", "HEAD"]);
 
         let info = sample_build_info(work, local_sha);
-        assert_eq!(check_for_updates(&info).unwrap(), UpdateCheckOutcome::UpToDate);
+        assert_eq!(
+            check_for_updates(&info).unwrap(),
+            UpdateCheckOutcome::UpToDate
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn check_for_updates_errors_when_repo_missing() {
-        let info = sample_build_info(PathBuf::from("/nonexistent/fastide/repo/path"), String::new());
+        let info = sample_build_info(
+            PathBuf::from("/nonexistent/fastide/repo/path"),
+            String::new(),
+        );
         assert!(check_for_updates(&info).is_err());
     }
 
@@ -863,7 +870,10 @@ mod tests {
         let (bare, work, sha1) = init_remote_and_clone(&root);
 
         let other = root.join("other");
-        run_git(&root, &["clone", bare.to_str().unwrap(), other.to_str().unwrap()]);
+        run_git(
+            &root,
+            &["clone", bare.to_str().unwrap(), other.to_str().unwrap()],
+        );
         run_git(&other, &["config", "user.email", "test@example.com"]);
         run_git(&other, &["config", "user.name", "Test User"]);
         std::fs::write(other.join("README.md"), "v2\n").unwrap();
@@ -874,11 +884,15 @@ mod tests {
         let info = sample_build_info(work.clone(), sha1.clone());
 
         std::fs::write(work.join("README.md"), "local dirty\n").unwrap();
-        assert!(check_for_updates(&info).unwrap_err().contains("uncommitted"));
+        assert!(check_for_updates(&info)
+            .unwrap_err()
+            .contains("uncommitted"));
         run_git(&work, &["checkout", "--", "README.md"]);
 
         run_git(&work, &["checkout", "--detach", &sha1]);
-        assert!(check_for_updates(&info).unwrap_err().contains("detached HEAD"));
+        assert!(check_for_updates(&info)
+            .unwrap_err()
+            .contains("detached HEAD"));
         run_git(&work, &["checkout", "main"]);
 
         std::fs::write(work.join("LOCAL.txt"), "diverge\n").unwrap();
@@ -947,7 +961,8 @@ mod tests {
         let win = generate_windows_updater_script(&info, &target, 4242);
         assert!(win.contains("$targetPid = 4242"));
         assert!(win.contains("C:\\Users\\O''Connor\\fastide"));
-        assert!(win.contains("git pull --ff-only 'https://github.com/espartacoparra/fastide.git' 'main'"));
+        assert!(win
+            .contains("git pull --ff-only 'https://github.com/espartacoparra/fastide.git' 'main'"));
         assert!(win.contains("cargo build --release -p fastide-tui"));
         assert!(win.contains("is still running after waiting; aborting update."));
         assert!(win.contains("Relaunching previous fastide-tui"));
