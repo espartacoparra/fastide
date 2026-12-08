@@ -32,6 +32,14 @@ use crate::session::{
 const MAX_CLOSED_TABS: usize = 50;
 const MAX_LSP_SYNC_BYTES: usize = 2 * 1024 * 1024;
 
+fn split_quick_open_display(rel: &str) -> (String, String) {
+    let trimmed = rel.trim_end_matches(['/', '\\']);
+    match trimmed.rfind(['/', '\\']) {
+        Some(idx) => (trimmed[idx + 1..].to_string(), trimmed[..idx].to_string()),
+        None => (trimmed.to_string(), String::new()),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FocusPane {
     Editor,
@@ -2895,7 +2903,7 @@ impl TuiApp {
                         .as_ref()
                         .map(|t| t.relative_display(p))
                         .unwrap_or_else(|| p.display().to_string());
-                    (rel, String::new())
+                    split_quick_open_display(&rel)
                 })
                 .collect(),
             PaletteMode::GoToLine => vec![(

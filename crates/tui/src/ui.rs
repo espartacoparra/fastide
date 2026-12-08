@@ -1481,23 +1481,131 @@ fn draw_palette(frame: &mut Frame, app: &TuiApp, area: Rect) {
         } else {
             rgb(t.editor_fg)
         };
-        let r_len = right.chars().count();
-        let l_budget = iw.saturating_sub(r_len + 3);
-        let l_txt = truncate_str(label, l_budget);
-        let pad = iw.saturating_sub(l_txt.chars().count() + r_len + 2);
-        lines.push(Line::from(vec![
-            Span::styled(format!(" {l_txt}"), Style::default().fg(fg).bg(bg)),
-            Span::styled(" ".repeat(pad), Style::default().bg(bg)),
-            Span::styled(
-                format!("{right} "),
-                Style::default().fg(rgb(t.muted_fg)).bg(bg),
-            ),
-        ]));
+        if app.palette_mode == PaletteMode::QuickOpen {
+            let base_style = Style::default().fg(fg).bg(bg);
+            let match_style = Style::default()
+                .fg(rgb(t.tab_active_top_border))
+                .bg(bg)
+                .add_modifier(Modifier::BOLD);
+            let l_txt = truncate_str(label, iw.saturating_sub(2));
+            let l_len = l_txt.chars().count();
+            let mut spans = Vec::new();
+            spans.push(Span::styled(" ", base_style));
+            spans.extend(highlight_match_spans(
+                &l_txt,
+                &app.palette_query,
+                base_style,
+                match_style,
+            ));
+            let mut used = 1 + l_len;
+            if !right.is_empty() {
+                let rem = iw.saturating_sub(used + 3);
+                if rem > 0 {
+                    let r_txt = truncate_str(right, rem);
+                    let r_len = r_txt.chars().count();
+                    spans.push(Span::styled("  ", Style::default().bg(bg)));
+                    spans.push(Span::styled(
+                        r_txt,
+                        Style::default().fg(rgb(t.muted_fg)).bg(bg),
+                    ));
+                    used += 2 + r_len;
+                }
+            }
+            let pad = iw.saturating_sub(used);
+            if pad > 0 {
+                spans.push(Span::styled(" ".repeat(pad), Style::default().bg(bg)));
+            }
+            lines.push(Line::from(spans));
+        } else {
+            let r_len = right.chars().count();
+            let l_budget = iw.saturating_sub(r_len + 3);
+            let l_txt = truncate_str(label, l_budget);
+            let pad = iw.saturating_sub(l_txt.chars().count() + r_len + 2);
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {l_txt}"), Style::default().fg(fg).bg(bg)),
+                Span::styled(" ".repeat(pad), Style::default().bg(bg)),
+                Span::styled(
+                    format!("{right} "),
+                    Style::default().fg(rgb(t.muted_fg)).bg(bg),
+                ),
+            ]));
+        }
     }
     frame.render_widget(
         Paragraph::new(lines).style(Style::default().bg(rgb(t.palette_bg))),
         rows[1],
     );
+}
+
+fn highlight_match_spans(
+    text: &str,
+    query: &str,
+    base_style: Style,
+    match_style: Style,
+) -> Vec<Span<'static>> {
+    let q_chars: Vec<char> = query
+        .trim()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect();
+    if q_chars.is_empty() || text.is_empty() {
+        return vec![Span::styled(text.to_string(), base_style)];
+    }
+
+    let chars: Vec<char> = text.chars().collect();
+    let lower: Vec<char> = chars
+        .iter()
+        .map(|c| c.to_lowercase().next().unwrap_or(*c))
+        .collect();
+    let mut matched = vec![false; chars.len()];
+
+    // Prefer a contiguous case-insensitive substring match first.
+    let mut found = false;
+    if q_chars.len() <= lower.len() {
+        for start in 0..=lower.len() - q_chars.len() {
+            if lower[start..start + q_chars.len()] == q_chars[..] {
+                for m in &mut matched[start..start + q_chars.len()] {
+                    *m = true;
+                }
+                found = true;
+                break;
+            }
+        }
+    }
+
+    // Fall back to a subsequence match when all query characters appear in order.
+    if !found {
+        let mut positions = Vec::with_capacity(q_chars.len());
+        let mut qi = 0;
+        for (i, ch) in lower.iter().enumerate() {
+            if qi < q_chars.len() && *ch == q_chars[qi] {
+                positions.push(i);
+                qi += 1;
+            }
+        }
+        if qi == q_chars.len() {
+            for pos in positions {
+                matched[pos] = true;
+            }
+        }
+    }
+
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let is_match = matched[i];
+        let start = i;
+        while i < chars.len() && matched[i] == is_match {
+            i += 1;
+        }
+        let chunk: String = chars[start..i].iter().collect();
+        spans.push(Span::styled(
+            chunk,
+            if is_match { match_style } else { base_style },
+        ));
+    }
+    spans
 }
 
 fn draw_confirm_dialog(frame: &mut Frame, app: &TuiApp, area: Rect) {

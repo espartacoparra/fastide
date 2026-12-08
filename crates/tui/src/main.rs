@@ -830,4 +830,84 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL));
         assert_eq!(app.active_editor().unwrap().cursor_line_col().0, 6);
     }
+
+    #[test]
+    fn quick_open_shows_filename_before_directory_path() {
+        let base = std::env::temp_dir().join(format!(
+            "fastide-tui-quick-open-display-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let nested_dir = base.join("crates").join("tui").join("src");
+        std::fs::create_dir_all(&nested_dir).unwrap();
+        std::fs::write(base.join("Cargo.toml"), "[workspace]\n").unwrap();
+        std::fs::write(nested_dir.join("session.rs"), "pub fn init() {}\n").unwrap();
+
+        let mut app = TuiApp::new_with_session_path(vec![base.clone()], None);
+        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        assert_eq!(app.focus, app::FocusPane::Palette);
+        assert_eq!(app.palette_mode, app::PaletteMode::QuickOpen);
+
+        for ch in "session".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+
+        let items = app.filtered_palette_items();
+        assert_eq!(
+            items,
+            vec![("session.rs".to_string(), "crates/tui/src".to_string())]
+        );
+
+        // Render on a normal terminal and verify filename appears before directory path.
+        let backend = TestBackend::new(100, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let rendered: String = (0..24)
+            .map(|y| {
+                (0..100)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<Vec<_>>()
+                    .join("")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rendered.contains("session.rs  crates/tui/src"),
+            "expected filename followed by directory path in Quick Open, got:\n{rendered}"
+        );
+
+        // Render on a narrow terminal: filename must stay intact even if path truncates.
+        let narrow_backend = TestBackend::new(40, 16);
+        let mut narrow_terminal = Terminal::new(narrow_backend).unwrap();
+        narrow_terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+        let nbuf = narrow_terminal.backend().buffer();
+        let narrow_rendered: String = (0..16)
+            .map(|y| {
+                (0..40)
+                    .map(|x| nbuf[(x, y)].symbol())
+                    .collect::<Vec<_>>()
+                    .join("")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            narrow_rendered.contains("session.rs"),
+            "expected filename to remain intact on narrow terminal, got:\n{narrow_rendered}"
+        );
+
+        // Root-level file has no directory suffix.
+        for _ in 0.."session".len() {
+            app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        }
+        for ch in "Cargo".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert_eq!(
+            app.filtered_palette_items(),
+            vec![("Cargo.toml".to_string(), String::new())]
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
