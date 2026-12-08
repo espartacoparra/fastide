@@ -196,15 +196,19 @@ mod tests {
         assert!(app.should_quit);
         drop(app);
 
-        // 2. Reopen with no CLI paths: should restore ws_b and Tokyo Night.
+        let expected_cwd = std::env::current_dir()
+            .ok()
+            .map(|p| p.canonicalize().unwrap_or(p));
+
+        // 2. Reopen with no CLI paths: should open in current working directory and restore Tokyo Night.
         let reopened = TuiApp::new_with_session_path(Vec::new(), Some(session_file.clone()));
         assert_eq!(reopened.theme.name, "Tokyo Night");
         assert_eq!(
             reopened.workspace_dir().map(std::path::Path::to_path_buf),
-            Some(ws_b.canonicalize().unwrap())
+            expected_cwd
         );
 
-        // 3. Reopen with explicit CLI path ws_a: CLI wins and updates saved session.
+        // 3. Reopen with explicit CLI path ws_a: CLI wins over cwd.
         let cli_override =
             TuiApp::new_with_session_path(vec![ws_a.clone()], Some(session_file.clone()));
         assert_eq!(
@@ -220,7 +224,7 @@ mod tests {
             reopened_after_cli
                 .workspace_dir()
                 .map(std::path::Path::to_path_buf),
-            Some(ws_a.canonicalize().unwrap())
+            expected_cwd
         );
         assert_eq!(reopened_after_cli.theme.name, "Tokyo Night");
 

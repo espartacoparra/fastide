@@ -180,9 +180,10 @@ fn canonicalize_dir(path: PathBuf) -> PathBuf {
 
 /// Resolves the initial workspace root and file tabs on TUI startup.
 ///
-/// Explicit CLI paths take priority. When launched with no CLI paths, the last
-/// saved session workspace is restored if it still exists on disk; otherwise
-/// `cwd` is used as a fallback.
+/// Explicit CLI paths take priority. When launched with no CLI paths, `cwd`
+/// (the directory where `fastide-tui` is executed) is used if available;
+/// otherwise the last saved session workspace is restored if it still exists
+/// on disk.
 pub fn resolve_startup_paths(
     cli_paths: Vec<PathBuf>,
     saved_workspace: Option<&Path>,
@@ -216,13 +217,11 @@ pub fn resolve_startup_paths(
     }
 
     if root_dir.is_none() {
-        if initial_files.is_empty() {
+        root_dir = cwd.filter(|p| p.is_dir()).map(canonicalize_dir);
+        if root_dir.is_none() && initial_files.is_empty() {
             if let Some(ws) = saved_workspace.filter(|p| p.is_dir()) {
                 root_dir = Some(canonicalize_dir(ws.to_path_buf()));
             }
-        }
-        if root_dir.is_none() {
-            root_dir = cwd.map(canonicalize_dir);
         }
     }
 
@@ -319,29 +318,33 @@ mod tests {
     }
 
     #[test]
-    fn startup_restores_saved_workspace_when_no_cli_paths() {
+    fn startup_prefers_cwd_over_saved_workspace_when_no_cli_paths() {
         let base =
             std::env::temp_dir().join(format!("fastide-tui-ws-restore-{}", std::process::id()));
         let saved = base.join("saved-ws");
         let cwd = base.join("cwd-ws");
+        let cli_dir = base.join("cli-ws");
         std::fs::create_dir_all(&saved).unwrap();
         std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&cli_dir).unwrap();
 
+        // With no CLI paths, cwd wins over saved workspace.
         let (root, files) =
             resolve_startup_paths(Vec::new(), Some(saved.as_path()), Some(cwd.clone()));
-        assert_eq!(root, Some(canonicalize_dir(saved.clone())));
+        assert_eq!(root, Some(canonicalize_dir(cwd.clone())));
         assert!(files.is_empty());
 
-        // CLI dir overrides saved workspace.
-        let (root_cli, _) =
-            resolve_startup_paths(vec![cwd.clone()], Some(saved.as_path()), Some(cwd.clone()));
-        assert_eq!(root_cli, Some(canonicalize_dir(cwd.clone())));
+        // Explicit CLI dir overrides both cwd and saved workspace.
+        let (root_cli, _) = resolve_startup_paths(
+            vec![cli_dir.clone()],
+            Some(saved.as_path()),
+            Some(cwd.clone()),
+        );
+        assert_eq!(root_cli, Some(canonicalize_dir(cli_dir)));
 
-        // Missing saved workspace falls back to cwd.
-        let missing = base.join("does-not-exist");
-        let (root_fallback, _) =
-            resolve_startup_paths(Vec::new(), Some(missing.as_path()), Some(cwd.clone()));
-        assert_eq!(root_fallback, Some(canonicalize_dir(cwd)));
+        // When cwd is unavailable, fall back to saved workspace if it exists.
+        let (root_fallback, _) = resolve_startup_paths(Vec::new(), Some(saved.as_path()), None);
+        assert_eq!(root_fallback, Some(canonicalize_dir(saved)));
 
         let _ = std::fs::remove_dir_all(&base);
     }
