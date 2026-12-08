@@ -6,6 +6,7 @@ mod session;
 mod theme_ext;
 mod ui;
 
+use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -37,7 +38,8 @@ fn restore_terminal() {
 fn main() -> io::Result<()> {
     memory::configure_allocator();
 
-    let cli_paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let cli_paths: Vec<PathBuf> = raw_args.iter().map(PathBuf::from).collect();
     let mut app = TuiApp::new(cli_paths);
 
     // Ensure raw mode & alternate screen are always restored on panic.
@@ -61,6 +63,13 @@ fn main() -> io::Result<()> {
 
     let result = run_loop(&mut terminal, &mut app);
     restore_terminal();
+
+    // Apply a confirmed self-update only after the alternate screen is gone.
+    if let Some(info) = app.take_pending_update() {
+        if let Err(err) = git::updater::run_tui_update(&info, &raw_args) {
+            eprintln!("Update failed: {err}");
+        }
+    }
     result
 }
 

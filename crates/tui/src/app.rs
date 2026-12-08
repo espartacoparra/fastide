@@ -8,6 +8,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use git::updater::{self, BuildInfo, UpdateCheckOutcome, UpdateInfo, UpdateStatus};
 use git::{side_by_side_diff, DiffRow, GitEntry, GitRepo, GitStatus};
 use lsp_client::{server_candidates_for_language, server_key_for_language, Diagnostic, LspClient};
 use ratatui::layout::Rect;
@@ -108,6 +109,7 @@ pub struct LayoutRects {
     pub left_resize: Rect,
     pub right_resize: Rect,
     pub terminal_resize: Rect,
+    pub update_btn: Rect,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -320,6 +322,16 @@ pub const COMMANDS: &[CommandEntry] = &[
         shortcut: "",
     },
     CommandEntry {
+        id: "app.checkUpdates",
+        label: "Help: Check for Updates",
+        shortcut: "",
+    },
+    CommandEntry {
+        id: "app.installUpdate",
+        label: "Help: Update fastIde TUI Now",
+        shortcut: "",
+    },
+    CommandEntry {
         id: "app.quit",
         label: "Quit FastIDE TUI",
         shortcut: "Ctrl+Q",
@@ -405,6 +417,14 @@ pub struct TuiApp {
     pub notice: Option<String>,
     pub hover_popup: Option<String>,
 
+    // Self-update: background git checks and a deferred rebuild after quit
+    pub update_status: UpdateStatus,
+    pending_update_on_close: Option<UpdateInfo>,
+    update_tx: Sender<(bool, Result<UpdateCheckOutcome, String>)>,
+    update_rx: Receiver<(bool, Result<UpdateCheckOutcome, String>)>,
+    update_check_in_flight: bool,
+    initial_update_checked: bool,
+
     // Persisted session file path (injectable for isolated tests)
     session_path: Option<PathBuf>,
 }
@@ -436,6 +456,7 @@ impl TuiApp {
         let git_repos = git_repo.clone().into_iter().collect::<Vec<_>>();
         let (git_status_tx, git_status_rx) = mpsc::channel();
         let (git_discover_tx, git_discover_rx) = mpsc::channel();
+        let (update_tx, update_rx) = mpsc::channel();
 
         let mut tabs: Vec<TuiEditor> = initial_files
             .into_iter()
@@ -509,6 +530,12 @@ impl TuiApp {
             last_lsp_synced_version: 0,
             notice: None,
             hover_popup: None,
+            update_status: UpdateStatus::Idle,
+            pending_update_on_close: None,
+            update_tx,
+            update_rx,
+            update_check_in_flight: false,
+            initial_update_checked: false,
             session_path,
         };
 
@@ -700,6 +727,21 @@ impl TuiApp {
         if self.git_refresh_pending && !self.git_refresh_in_flight {
             self.git_refresh_pending = false;
             self.request_git_status_refresh();
+        }
+
+        // Drain async self-update check results without blocking UI.
+        while let Ok((manual, result)) = self.update_rx.try_recv() {
+            self.update_check_in_flight = false;
+            self.apply_update_result(manual, result);
+            changed = true;
+        }
+
+        // Silent update checks: once ~3s after startup, then every ~30 min.
+        if !self.initial_update_checked && tick_count >= 100 {
+            self.initial_update_checked = true;
+            self.check_for_updates(false);
+        } else if tick_count > 0 && tick_count.is_multiple_of(60_000) {
+            self.check_for_updates(false);
         }
 
         // Reap exited terminal and poll PTY output only when visible.
@@ -1423,6 +1465,12 @@ impl TuiApp {
     }
 
     fn handle_tab_bar_click(&mut self, col: u16) {
+        let btn = self.layout_rects.update_btn;
+        if btn.width > 0 && col >= btn.x && col < btn.x + btn.width {
+            self.trigger_update();
+            return;
+        }
+
         let mut x = self.layout_rects.tab_bar.x;
         for (i, tab) in self.tabs.iter().enumerate() {
             let label = format!(
@@ -3486,6 +3534,8 @@ impl TuiApp {
                     }
                 }
             }
+            "app.checkUpdates" => self.check_for_updates(true),
+            "app.installUpdate" => self.trigger_update(),
             "app.quit" => self.request_quit(),
             _ => {}
         }
@@ -3599,6 +3649,86 @@ impl TuiApp {
         }
     }
 
+    /// Starts a non-blocking update check against the local fastIde repository.
+    /// Silent checks are skipped while another check is still running.
+    fn check_for_updates(&mut self, manual: bool) {
+        if matches!(self.update_status, UpdateStatus::Updating) {
+            if manual {
+                self.notice = Some("Update already in progress".to_string());
+            }
+            return;
+        }
+        if !manual && self.update_check_in_flight {
+            return;
+        }
+        let info = BuildInfo {
+            repo_dir: PathBuf::from(env!("FASTIDE_REPO_DIR")),
+            built_commit: env!("FASTIDE_GIT_COMMIT").to_string(),
+            branch: env!("FASTIDE_GIT_BRANCH").to_string(),
+            is_debug: env!("FASTIDE_BUILD_PROFILE") == "debug",
+            package_name: "fastide-tui".to_string(),
+            bin_name: "fastide-tui".to_string(),
+        };
+        self.update_check_in_flight = true;
+        if manual {
+            self.notice = Some("Checking for updates...".to_string());
+        }
+        let tx = self.update_tx.clone();
+        thread::spawn(move || {
+            let result = updater::check_for_updates(&info);
+            let _ = tx.send((manual, result));
+        });
+    }
+
+    /// Applies a known update by closing the TUI; the rebuild runs after the
+    /// terminal is restored. Without a known update, runs a manual check.
+    fn trigger_update(&mut self) {
+        if let UpdateStatus::Available(info) = self.update_status.clone() {
+            self.pending_update_on_close = Some(info);
+            self.update_status = UpdateStatus::Updating;
+            self.notice = Some("Closing fastIde TUI to apply update...".to_string());
+            self.request_quit();
+        } else {
+            self.check_for_updates(true);
+        }
+    }
+
+    /// Takes the confirmed update to apply once the terminal has been restored.
+    pub fn take_pending_update(&mut self) -> Option<UpdateInfo> {
+        self.pending_update_on_close.take()
+    }
+
+    fn apply_update_result(&mut self, manual: bool, result: Result<UpdateCheckOutcome, String>) {
+        // Once an update is handed off, the app is closing; keep that state.
+        if matches!(self.update_status, UpdateStatus::Updating) {
+            return;
+        }
+        match result {
+            Ok(UpdateCheckOutcome::UpToDate) => {
+                self.update_status = UpdateStatus::UpToDate;
+                if manual {
+                    self.notice = Some("fastIde TUI is up to date".to_string());
+                }
+            }
+            Ok(UpdateCheckOutcome::Available(info)) => {
+                let newly_available = !matches!(self.update_status, UpdateStatus::Available(_));
+                if manual || newly_available {
+                    self.notice = Some(info.notice_message());
+                }
+                self.update_status = UpdateStatus::Available(info);
+            }
+            Err(err) => {
+                // A failed check must never hide an update found earlier.
+                if manual {
+                    self.notice = Some(format!("Update check failed: {err}"));
+                    if !matches!(self.update_status, UpdateStatus::Available(_)) {
+                        self.update_status = UpdateStatus::Error(err);
+                    }
+                }
+            }
+        }
+    }
+
     fn handle_confirm_key(&mut self, key: KeyEvent) {
         let Some(action) = self.confirm_action.clone() else {
             self.focus = FocusPane::Editor;
@@ -3640,6 +3770,10 @@ impl TuiApp {
             KeyCode::Esc | KeyCode::Char('c') | KeyCode::Char('C') => {
                 self.confirm_action = None;
                 self.focus = FocusPane::Editor;
+                if let Some(info) = self.pending_update_on_close.take() {
+                    self.update_status = UpdateStatus::Available(info);
+                    self.notice = Some("Update cancelled".to_string());
+                }
             }
             _ => {}
         }
@@ -4072,4 +4206,127 @@ fn contains(rect: Rect, col: u16, row: u16) -> bool {
         && col < rect.x.saturating_add(rect.width)
         && row >= rect.y
         && row < rect.y.saturating_add(rect.height)
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    fn sample_update() -> UpdateInfo {
+        UpdateInfo {
+            repo_dir: PathBuf::from("/nonexistent/fastide"),
+            branch: "main".to_string(),
+            fetch_source: "origin".to_string(),
+            remote_branch: "main".to_string(),
+            current_commit: "1111111aaaa".to_string(),
+            remote_commit: "2222222bbbb".to_string(),
+            commits_behind: 2,
+            summary: Some("Fix bug".to_string()),
+            is_debug: false,
+            package_name: "fastide-tui".to_string(),
+            bin_name: "fastide-tui".to_string(),
+        }
+    }
+
+    #[test]
+    fn update_button_click_hands_off_update_and_quits_without_dirty_tabs() {
+        let mut app = TuiApp::new_with_session_path(Vec::new(), None);
+        app.layout_rects.tab_bar = Rect::new(0, 0, 80, 1);
+        app.layout_rects.update_btn = Rect::new(60, 0, 16, 1);
+        app.update_status = UpdateStatus::Available(sample_update());
+
+        // A click left of the button is a normal tab click and must not start the update.
+        app.handle_tab_bar_click(5);
+        assert_eq!(app.update_status, UpdateStatus::Available(sample_update()));
+        assert!(app.take_pending_update().is_none());
+
+        app.handle_tab_bar_click(62);
+        assert!(app.should_quit);
+        assert_eq!(app.update_status, UpdateStatus::Updating);
+        assert_eq!(app.take_pending_update(), Some(sample_update()));
+        assert_eq!(app.take_pending_update(), None);
+    }
+
+    #[test]
+    fn cancelling_quit_confirmation_restores_available_update() {
+        let mut app = TuiApp::new_with_session_path(Vec::new(), None);
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert!(app.active_editor().unwrap().is_dirty());
+        app.update_status = UpdateStatus::Available(sample_update());
+
+        app.execute_command("app.installUpdate");
+        assert_eq!(app.focus, FocusPane::ConfirmClose);
+        assert!(!app.should_quit);
+        assert_eq!(app.update_status, UpdateStatus::Updating);
+
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.focus, FocusPane::Editor);
+        assert_eq!(app.update_status, UpdateStatus::Available(sample_update()));
+        assert!(app.take_pending_update().is_none());
+        assert!(!app.should_quit);
+    }
+
+    #[test]
+    fn background_failure_keeps_known_update_while_manual_results_report() {
+        let mut app = TuiApp::new_with_session_path(Vec::new(), None);
+        app.update_status = UpdateStatus::Available(sample_update());
+        assert!(app.notice.is_none());
+
+        app.update_check_in_flight = true;
+        app.update_tx
+            .send((false, Err("offline".to_string())))
+            .unwrap();
+        app.tick(1);
+        assert!(!app.update_check_in_flight);
+        assert_eq!(app.update_status, UpdateStatus::Available(sample_update()));
+        assert!(app.notice.is_none());
+
+        app.update_tx
+            .send((true, Err("offline".to_string())))
+            .unwrap();
+        app.tick(2);
+        assert_eq!(app.update_status, UpdateStatus::Available(sample_update()));
+        assert_eq!(app.notice.as_deref(), Some("Update check failed: offline"));
+
+        app.update_tx
+            .send((true, Ok(UpdateCheckOutcome::UpToDate)))
+            .unwrap();
+        app.tick(3);
+        assert_eq!(app.update_status, UpdateStatus::UpToDate);
+        assert_eq!(app.notice.as_deref(), Some("fastIde TUI is up to date"));
+    }
+
+    #[test]
+    fn available_update_renders_right_aligned_button_with_hit_rect() {
+        let mut app = TuiApp::new_with_session_path(Vec::new(), None);
+        app.update_status = UpdateStatus::Available(sample_update());
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+
+        let tab_bar = app.layout_rects.tab_bar;
+        let btn = app.layout_rects.update_btn;
+        assert_eq!(tab_bar.height, 1);
+        assert_eq!(btn.y, tab_bar.y);
+        assert_eq!(
+            btn.x + btn.width,
+            tab_bar.x + tab_bar.width,
+            "update button must be right-aligned"
+        );
+
+        let buf = terminal.backend().buffer();
+        let row: String = (btn.x..btn.x + btn.width)
+            .map(|x| {
+                let idx = btn.y as usize * buf.area.width as usize + x as usize;
+                buf.content()[idx].symbol()
+            })
+            .collect();
+        assert!(row.contains("Update (2)"), "button row was {row:?}");
+
+        app.update_status = UpdateStatus::UpToDate;
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        assert_eq!(app.layout_rects.update_btn, Rect::default());
+    }
 }

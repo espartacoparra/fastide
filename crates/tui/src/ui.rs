@@ -1,5 +1,6 @@
 //! Pure, zero-I/O `ratatui` renderer for FastIDE TUI.
 
+use git::updater::UpdateStatus;
 use git::{DiffKind, GutterMark};
 use lsp_client::DiagnosticSeverity;
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
@@ -40,6 +41,7 @@ pub fn draw(frame: &mut Frame, app: &mut TuiApp) {
         draw_tab_bar(frame, app, root[0]);
     } else {
         app.layout_rects.tab_bar = Rect::default();
+        app.layout_rects.update_btn = Rect::default();
     }
 
     app.layout_rects.workspace_area = root[1];
@@ -284,7 +286,8 @@ fn draw_horizontal_rule(frame: &mut Frame, app: &TuiApp, area: Rect, active: boo
     frame.render_widget(Paragraph::new(line), area);
 }
 
-fn draw_tab_bar(frame: &mut Frame, app: &TuiApp, area: Rect) {
+fn draw_tab_bar(frame: &mut Frame, app: &mut TuiApp, area: Rect) {
+    app.layout_rects.update_btn = Rect::default();
     let t = &app.theme;
     let bar_bg = rgb(t.tabs_bg);
     let mut spans: Vec<Span> = Vec::new();
@@ -327,6 +330,36 @@ fn draw_tab_bar(frame: &mut Frame, app: &TuiApp, area: Rect) {
                     .bg(rgb(t.tab_active_bg))
                     .add_modifier(Modifier::BOLD),
             ));
+        }
+    }
+
+    // Right-aligned self-update control. Only an available update is clickable.
+    let update_control = match &app.update_status {
+        UpdateStatus::Available(info) => Some((format!(" ↑ {} ", info.button_label()), true)),
+        UpdateStatus::Updating => Some((" Updating... ".to_string(), false)),
+        _ => None,
+    };
+    if let Some((label, clickable)) = update_control {
+        let used_w: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+        let label_w = label.chars().count();
+        if used_w + label_w <= max_w {
+            let pad = max_w - used_w - label_w;
+            spans.push(Span::styled(" ".repeat(pad), Style::default().bg(bar_bg)));
+            spans.push(Span::styled(
+                label,
+                Style::default()
+                    .fg(rgb(t.status_bar_fg))
+                    .bg(rgb(t.status_bar_bg))
+                    .add_modifier(Modifier::BOLD),
+            ));
+            if clickable {
+                app.layout_rects.update_btn = Rect::new(
+                    area.x.saturating_add((used_w + pad) as u16),
+                    area.y,
+                    label_w as u16,
+                    1,
+                );
+            }
         }
     }
 

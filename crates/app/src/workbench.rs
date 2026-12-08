@@ -26,7 +26,7 @@ use workspace::{FileTree, SearchMatch, WorkspaceWatcher};
 use crate::editor::{EditorEvent, EditorView};
 use crate::icons;
 use crate::theme::hsla;
-use crate::updater::{self, BuildInfo, UpdateCheckOutcome, UpdateInfo, UpdateStatus};
+use crate::updater::{self, UpdateCheckOutcome, UpdateInfo, UpdateStatus};
 
 mod close_confirm;
 mod text_input;
@@ -2948,7 +2948,7 @@ impl Workbench {
             cx.notify();
         }
 
-        let build_info = BuildInfo::current();
+        let build_info = updater::current_build_info();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()

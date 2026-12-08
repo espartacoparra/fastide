@@ -2,6 +2,8 @@
 //! commit, discard, unified diff, branch detection, and per-line gutter diff
 //! markers. Talks to the system `git` binary.
 
+pub mod updater;
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
