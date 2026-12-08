@@ -241,6 +241,17 @@ pub const BUILTIN_COMMANDS: &[CommandMeta] = &[
         "New Untitled Text File",
     ),
     CommandMeta::new("workbench.action.files.openFolder", "File", "Open Folder"),
+    CommandMeta::new("workbench.action.newWindow", "File", "New Window"),
+    CommandMeta::new(
+        "workbench.action.openFolderNewWindow",
+        "File",
+        "Open Folder in New Window...",
+    ),
+    CommandMeta::new(
+        "workbench.action.removeRootFolder",
+        "Workspace",
+        "Remove Folder from Workspace...",
+    ),
     CommandMeta::new("workbench.action.files.save", "File", "Save"),
     CommandMeta::new("workbench.action.files.saveAs", "File", "Save As..."),
     CommandMeta::new("workbench.action.files.saveAll", "File", "Save All"),

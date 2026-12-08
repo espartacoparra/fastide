@@ -86,7 +86,9 @@ enum PaletteMode {
     RenameSymbol,
     Problems,
     OpenFolder,
+    OpenFolderNewWindow,
     AddFolder,
+    RemoveFolder,
     SaveAs,
     References,
     ThemePicker,
@@ -176,13 +178,28 @@ fn menu_entries(id: MenuId) -> &'static [MenuEntry] {
                 accel: "Ctrl+N",
             },
             MenuEntry::Item {
+                label: "New Window",
+                command: "workbench.action.newWindow",
+                accel: "Ctrl+Shift+N",
+            },
+            MenuEntry::Item {
                 label: "Open Folder...",
                 command: "workbench.action.files.openFolder",
                 accel: "Ctrl+K Ctrl+O",
             },
             MenuEntry::Item {
+                label: "Open Folder in New Window...",
+                command: "workbench.action.openFolderNewWindow",
+                accel: "",
+            },
+            MenuEntry::Item {
                 label: "Add Folder to Workspace...",
                 command: "workbench.action.addRootFolder",
+                accel: "",
+            },
+            MenuEntry::Item {
+                label: "Remove Folder from Workspace...",
+                command: "workbench.action.removeRootFolder",
                 accel: "",
             },
             MenuEntry::Separator,
@@ -502,17 +519,25 @@ impl Workbench {
             }
         }
 
-        let saved_session = user_config_path("session.conf")
+        let global_session = user_config_path("session.conf")
             .and_then(|p| SessionState::load_from(&p))
             .unwrap_or_default();
 
         let (mut workspace_roots, initial_files) = resolve_startup_paths(
             cli_paths,
-            saved_session.workspace.as_deref(),
+            global_session.workspace.as_deref(),
             std::env::current_dir().ok(),
         );
 
         let workspace_root = workspace_roots.first().cloned();
+        let saved_session = workspace_root
+            .as_deref()
+            .and_then(|ws| {
+                user_config_path("session.conf")
+                    .and_then(|p| p.parent().map(|d| session::workspace_session_path(d, ws)))
+                    .and_then(|p| SessionState::load_from(&p))
+            })
+            .unwrap_or(global_session);
         let (settings, settings_warn) = Settings::load(
             user_config_path("settings.json").as_deref(),
             workspace_root.as_deref(),
@@ -916,7 +941,7 @@ impl Workbench {
             .workspace_dir()
             .map(|p| p.canonicalize().unwrap_or_else(|_| p.to_path_buf()));
         let state = SessionState {
-            workspace,
+            workspace: workspace.clone(),
             extra_workspaces,
             ignored_git_repos: self.ignored_git_repos.iter().cloned().collect(),
             layout: self.layout,
@@ -935,6 +960,9 @@ impl Workbench {
             color_theme: Some(self.theme.name.clone()),
         };
         state.save_to(&path);
+        if let (Some(ws), Some(cfg_dir)) = (workspace.as_deref(), path.parent()) {
+            state.save_to(&session::workspace_session_path(cfg_dir, ws));
+        }
     }
 
     /// Starts non-blocking background initialization for the opened workspace:
@@ -1368,6 +1396,57 @@ impl Workbench {
             .collect()
     }
 
+    fn open_commit_diff_from_history(&mut self, entry: &git::CommitEntry, cx: &mut Context<Self>) {
+        let Some(path) = self
+            .tabs
+            .get(self.active_tab)
+            .and_then(|e| e.read(cx).file_path().cloned())
+        else {
+            return;
+        };
+        let Some(repo_idx) = self.git_repo_index_for_path(&path) else {
+            return;
+        };
+        let repo = self.git_repos[repo_idx].repo.clone();
+        let repo_root = repo.root().to_path_buf();
+        let rel = repo
+            .relative_path(&path)
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        let hash = entry.hash.clone();
+        let notice = format!(
+            "{} — {} ({}, {})",
+            entry.hash, entry.summary, entry.author, entry.relative_date
+        );
+        let gen = self.workspace_gen;
+        cx.spawn(async move |this, cx| {
+            let text = cx
+                .background_executor()
+                .spawn(async move { repo.commit_diff(&hash, &path) })
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                if wb.workspace_gen != gen {
+                    return;
+                }
+                wb.notice = Some(notice);
+                if !text.is_empty() {
+                    wb.git_diff = Some(GitDiffView {
+                        repo_root,
+                        entry: git::GitEntry {
+                            path: rel,
+                            code: 'M',
+                            orig_path: None,
+                        },
+                        staged: false,
+                        text,
+                    });
+                    wb.diff_open = true;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn all_themes(&self) -> Vec<Theme> {
         let mut themes = Theme::all_builtin();
         for ct in &self.custom_themes {
@@ -1620,8 +1699,19 @@ impl Workbench {
                         .map(|diags| (path, diags))
                 })
                 .await;
-            let Ok((path, diags)) = result else {
-                return;
+            let (path, diags) = match result {
+                Ok(pair) => pair,
+                Err(err) => {
+                    if err != "eslint binary not found" {
+                        let _ = this.update(cx, |wb, cx| {
+                            if wb.workspace_gen == gen {
+                                wb.notice = Some(format!("ESLint: {err}"));
+                                cx.notify();
+                            }
+                        });
+                    }
+                    return;
+                }
             };
             let _ = this.update(cx, |wb, cx| {
                 if wb.workspace_gen != gen {
@@ -2293,6 +2383,18 @@ impl Workbench {
         cx.notify();
     }
 
+    fn filtered_workspace_roots(&self) -> Vec<PathBuf> {
+        let q = self.palette_query.trim().to_ascii_lowercase();
+        let Some(tree) = &self.file_tree else {
+            return Vec::new();
+        };
+        tree.roots()
+            .iter()
+            .filter(|r| q.is_empty() || r.to_string_lossy().to_ascii_lowercase().contains(&q))
+            .cloned()
+            .collect()
+    }
+
     fn add_workspace_folder(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let root = root.canonicalize().unwrap_or(root);
         if !root.is_dir() {
@@ -2650,6 +2752,41 @@ impl Workbench {
             }
             "workbench.action.files.newUntitledFile" => {
                 self.open_new_untitled(window, cx);
+            }
+            "workbench.action.newWindow" => {
+                if let Err(err) = spawn_new_window(None) {
+                    self.notice = Some(err);
+                } else {
+                    self.notice = Some("Opened new fastIde window".to_string());
+                }
+                cx.notify();
+            }
+            "workbench.action.openFolderNewWindow" => {
+                self.open_palette(PaletteMode::OpenFolderNewWindow, window, cx);
+                let base = self
+                    .workspace_dir()
+                    .and_then(|path| path.parent())
+                    .map(|path| path.to_path_buf())
+                    .or_else(|| std::env::var("HOME").ok().map(PathBuf::from));
+                if let Some(base) = base {
+                    self.palette_query = format!("{}{}", base.display(), std::path::MAIN_SEPARATOR);
+                }
+                self.palette_selected = 0;
+                cx.notify();
+            }
+            "workbench.action.removeRootFolder" => {
+                let roots_len = self
+                    .file_tree
+                    .as_ref()
+                    .map(|t| t.roots().len())
+                    .unwrap_or(0);
+                if roots_len <= 1 {
+                    self.notice =
+                        Some("Cannot remove the only folder in the workspace".to_string());
+                    cx.notify();
+                } else {
+                    self.open_palette(PaletteMode::RemoveFolder, window, cx);
+                }
             }
             "workbench.action.files.openFolder" => {
                 self.open_palette(PaletteMode::OpenFolder, window, cx);
@@ -3565,7 +3702,10 @@ impl Workbench {
             "tab"
                 if matches!(
                     self.palette_mode,
-                    PaletteMode::OpenFolder | PaletteMode::AddFolder | PaletteMode::SaveAs
+                    PaletteMode::OpenFolder
+                        | PaletteMode::OpenFolderNewWindow
+                        | PaletteMode::AddFolder
+                        | PaletteMode::SaveAs
                 ) =>
             {
                 let matches = self.open_folder_matches();
@@ -3642,9 +3782,11 @@ impl Workbench {
             PaletteMode::GoToLine | PaletteMode::RenameSymbol => 0,
             PaletteMode::GoToSymbol => self.filtered_symbols().len(),
             PaletteMode::Problems => self.filtered_problems().len(),
-            PaletteMode::OpenFolder | PaletteMode::AddFolder | PaletteMode::SaveAs => {
-                self.open_folder_matches().len()
-            }
+            PaletteMode::OpenFolder
+            | PaletteMode::OpenFolderNewWindow
+            | PaletteMode::AddFolder
+            | PaletteMode::SaveAs => self.open_folder_matches().len(),
+            PaletteMode::RemoveFolder => self.filtered_workspace_roots().len(),
             PaletteMode::References => self.reference_items.len().min(12),
             PaletteMode::ThemePicker => self.filtered_themes().len(),
             PaletteMode::LayoutPicker => LayoutPreset::SELECTABLE.len() + 1,
@@ -3765,8 +3907,9 @@ impl Workbench {
                     self.with_active_editor(window, cx, |e, w, cx| e.goto_line(line, col, w, cx));
                 }
             }
-            PaletteMode::OpenFolder | PaletteMode::AddFolder => {
+            PaletteMode::OpenFolder | PaletteMode::OpenFolderNewWindow | PaletteMode::AddFolder => {
                 let is_add = self.palette_mode == PaletteMode::AddFolder;
+                let is_new_win = self.palette_mode == PaletteMode::OpenFolderNewWindow;
                 let expanded = expand_folder_query(&self.palette_query);
                 let target = if expanded.is_dir() {
                     Some(expanded)
@@ -3778,12 +3921,30 @@ impl Workbench {
                 let typed = self.palette_query.trim().to_string();
                 self.close_palette(window, cx);
                 match target {
+                    Some(dir) if is_new_win => {
+                        if let Err(err) = spawn_new_window(Some(&dir)) {
+                            self.notice = Some(err);
+                        } else {
+                            self.notice = Some(format!("Opened {} in new window", dir.display()));
+                        }
+                        cx.notify();
+                    }
                     Some(dir) if is_add => self.add_workspace_folder(dir, window, cx),
                     Some(dir) => self.open_workspace(dir, window, cx),
                     None => {
                         self.notice = Some(format!("Folder not found: {typed}"));
                         cx.notify();
                     }
+                }
+            }
+            PaletteMode::RemoveFolder => {
+                let chosen = self
+                    .filtered_workspace_roots()
+                    .get(self.palette_selected)
+                    .cloned();
+                self.close_palette(window, cx);
+                if let Some(root) = chosen {
+                    self.remove_workspace_folder(&root, window, cx);
                 }
             }
             PaletteMode::SaveAs => {
@@ -3876,13 +4037,11 @@ impl Workbench {
                 }
             }
             PaletteMode::FileHistory => {
-                if let Some(entry) = self.filtered_history().get(self.palette_selected).cloned() {
-                    self.notice = Some(format!(
-                        "{} — {} ({}, {})",
-                        entry.hash, entry.summary, entry.author, entry.relative_date
-                    ));
-                }
+                let entry = self.filtered_history().get(self.palette_selected).cloned();
                 self.close_palette(window, cx);
+                if let Some(entry) = entry {
+                    self.open_commit_diff_from_history(&entry, cx);
+                }
             }
             PaletteMode::KeymapPreset => {
                 let preset = if self.palette_selected == 0 {
@@ -5531,9 +5690,17 @@ impl Workbench {
                 "",
                 "Open folder: type path (Tab to complete, Enter to open, Esc to cancel)",
             ),
+            PaletteMode::OpenFolderNewWindow => (
+                "New Window → ",
+                "Type folder path to open in new window (Tab to autocomplete)...",
+            ),
             PaletteMode::AddFolder => (
                 "",
                 "Add folder to workspace: type path (Tab to complete, Enter to add, Esc to cancel)",
+            ),
+            PaletteMode::RemoveFolder => (
+                "Remove Folder → ",
+                "Select workspace folder to remove (Enter to remove)...",
             ),
             PaletteMode::SaveAs => (
                 "Save As → ",
@@ -5793,10 +5960,14 @@ impl Workbench {
                     );
                 }
             }
-            PaletteMode::OpenFolder | PaletteMode::AddFolder | PaletteMode::SaveAs => {
+            PaletteMode::OpenFolder
+            | PaletteMode::OpenFolderNewWindow
+            | PaletteMode::AddFolder
+            | PaletteMode::SaveAs => {
                 let verb = match self.palette_mode {
                     PaletteMode::AddFolder => "add",
                     PaletteMode::SaveAs => "save as",
+                    PaletteMode::OpenFolderNewWindow => "open in new window",
                     _ => "open",
                 };
                 list = list.child(
@@ -5874,6 +6045,49 @@ impl Workbench {
                                     .child(icons::icon(icons::CHEVRON_RIGHT, 12.0)),
                             )
                             .child(display),
+                    );
+                }
+            }
+            PaletteMode::RemoveFolder => {
+                for (idx, root_path) in self.filtered_workspace_roots().into_iter().enumerate() {
+                    let selected = idx == self.palette_selected;
+                    let name = root_path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("workspace")
+                        .to_string();
+                    let full_str = root_path.display().to_string();
+                    let target = root_path.clone();
+                    list = list.child(
+                        div()
+                            .id(("palette-rm-root", idx))
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .cursor(CursorStyle::PointingHand)
+                            .bg(if selected {
+                                hsla(t.palette_selected_bg)
+                            } else {
+                                hsla(t.palette_bg)
+                            })
+                            .text_size(px(12.0))
+                            .text_color(hsla(t.editor_fg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _e, w, cx| {
+                                    this.close_palette(w, cx);
+                                    this.remove_workspace_folder(&target, w, cx);
+                                }),
+                            )
+                            .child(name)
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(hsla(t.muted_fg))
+                                    .child(full_str),
+                            ),
                     );
                 }
             }
@@ -6098,10 +6312,7 @@ impl Workbench {
                         "{} • {} • {}",
                         entry.hash, entry.author, entry.relative_date
                     );
-                    let notice_text = format!(
-                        "{} — {} ({}, {})",
-                        entry.hash, entry.summary, entry.author, entry.relative_date
-                    );
+                    let entry_clone = entry.clone();
                     list = list.child(
                         div()
                             .id(("palette-history", idx))
@@ -6121,8 +6332,9 @@ impl Workbench {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _e, w, cx| {
-                                    this.notice = Some(notice_text.clone());
+                                    let e = entry_clone.clone();
                                     this.close_palette(w, cx);
+                                    this.open_commit_diff_from_history(&e, cx);
                                 }),
                             )
                             .child(summary)
@@ -6659,6 +6871,33 @@ fn prompt_value_mut(prompt: &mut ExplorerPrompt) -> &mut String {
         | ExplorerPrompt::Rename { value, .. }
         | ExplorerPrompt::ImportTheme { value } => value,
     }
+}
+
+fn spawn_new_window(folder: Option<&Path>) -> Result<(), String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("Could not resolve fastide executable: {e}"))?;
+    let mut cmd = std::process::Command::new(exe);
+    if let Some(dir) = folder {
+        cmd.arg(dir);
+    }
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.env("FASTIDE_DETACHED", "1").process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+    }
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Failed to open new window: {e}"))
 }
 
 fn load_trusted_workspaces() -> HashSet<PathBuf> {

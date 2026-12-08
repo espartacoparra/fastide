@@ -192,9 +192,26 @@ impl FileTree {
         self.rebuild_rows();
     }
 
+    fn ensure_within_roots(&self, path: &Path) -> io::Result<PathBuf> {
+        let canon = path.canonicalize()?;
+        let in_root = self.roots.iter().any(|r| {
+            r.canonicalize()
+                .map(|cr| canon.starts_with(&cr))
+                .unwrap_or(false)
+        });
+        if !in_root {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("path escapes workspace root: {}", path.display()),
+            ));
+        }
+        Ok(canon)
+    }
+
     pub fn create_file(&mut self, parent: &Path, name: &str) -> io::Result<PathBuf> {
         let name = validate_entry_name(name)?;
-        let target = parent.join(name);
+        let canon_parent = self.ensure_within_roots(parent)?;
+        let target = canon_parent.join(name);
         if target.exists() {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -209,7 +226,8 @@ impl FileTree {
 
     pub fn create_dir(&mut self, parent: &Path, name: &str) -> io::Result<PathBuf> {
         let name = validate_entry_name(name)?;
-        let target = parent.join(name);
+        let canon_parent = self.ensure_within_roots(parent)?;
+        let target = canon_parent.join(name);
         if target.exists() {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -227,6 +245,11 @@ impl FileTree {
         let parent = old_path.parent().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "cannot rename root path")
         })?;
+        self.ensure_within_roots(parent)?;
+        let meta = fs::symlink_metadata(old_path)?;
+        if !meta.file_type().is_symlink() {
+            self.ensure_within_roots(old_path)?;
+        }
         let new_path = parent.join(new_name);
         if new_path.exists() {
             return Err(io::Error::new(
@@ -249,10 +272,19 @@ impl FileTree {
                 "refusing to delete workspace root",
             ));
         }
-        if path.is_dir() {
-            fs::remove_dir_all(path)?;
-        } else {
+        let meta = fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() {
+            if let Some(parent) = path.parent() {
+                self.ensure_within_roots(parent)?;
+            }
             fs::remove_file(path)?;
+        } else {
+            self.ensure_within_roots(path)?;
+            if meta.is_dir() {
+                fs::remove_dir_all(path)?;
+            } else {
+                fs::remove_file(path)?;
+            }
         }
         self.expanded.remove(path);
         self.refresh();
@@ -374,17 +406,15 @@ impl FileTree {
         if needle.is_empty() || max_matches == 0 {
             return Ok(Vec::new());
         }
-        let compiled_re = if use_regex {
-            Some(
-                regex::RegexBuilder::new(needle)
-                    .case_insensitive(true)
-                    .build()
-                    .map_err(|e| format!("Invalid regex: {e}"))?,
-            )
+        let pattern = if use_regex {
+            needle.to_string()
         } else {
-            None
+            regex::escape(needle)
         };
-        let needle_lc = needle.to_lowercase();
+        let compiled_re = regex::RegexBuilder::new(&pattern)
+            .case_insensitive(true)
+            .build()
+            .map_err(|e| format!("Invalid regex: {e}"))?;
         let mut results = Vec::new();
 
         for path in self.list_files(2_000) {
@@ -400,12 +430,8 @@ impl FileTree {
             let rel_path = self.relative_display(&path);
 
             for (idx, line) in content.lines().enumerate() {
-                let found_byte = if let Some(re) = &compiled_re {
-                    re.find(line).map(|m| m.start())
-                } else {
-                    line.to_lowercase().find(&needle_lc)
-                };
-                if let Some(byte_pos) = found_byte {
+                if let Some(m) = compiled_re.find(line) {
+                    let byte_pos = m.start();
                     let col = line[..byte_pos.min(line.len())].chars().count() + 1;
                     let preview = line.trim().chars().take(120).collect();
                     results.push(SearchMatch {
@@ -443,7 +469,7 @@ impl FileTree {
                 .map_err(|e| format!("Invalid regex: {e}"))?
         } else {
             regex::RegexBuilder::new(&regex::escape(needle))
-                .case_insensitive(true)
+                .case_insensitive(false)
                 .build()
                 .map_err(|e| format!("Invalid pattern: {e}"))?
         };
@@ -451,10 +477,10 @@ impl FileTree {
         let mut files_modified = 0usize;
         let mut total_replacements = 0usize;
         for path in self.list_files(2_000) {
-            let Ok(meta) = fs::metadata(&path) else {
+            let Ok(smeta) = fs::symlink_metadata(&path) else {
                 continue;
             };
-            if meta.len() > 2 * 1024 * 1024 {
+            if smeta.file_type().is_symlink() || smeta.len() > 2 * 1024 * 1024 {
                 continue;
             }
             let Ok(content) = fs::read_to_string(&path) else {
@@ -465,7 +491,8 @@ impl FileTree {
                 continue;
             }
             let updated = re.replace_all(&content, replacement);
-            if updated.as_ref() != content.as_str() && fs::write(&path, updated.as_bytes()).is_ok()
+            if updated.as_ref() != content.as_str()
+                && atomic_write_file(&path, updated.as_bytes()).is_ok()
             {
                 files_modified += 1;
                 total_replacements += count;
@@ -481,9 +508,13 @@ impl FileTree {
         let mut entries: Vec<DirEntry> = read_dir
             .flatten()
             .filter_map(|e| {
+                let ft = e.file_type().ok()?;
+                if ft.is_symlink() {
+                    return None;
+                }
                 let name = e.file_name().to_str()?.to_string();
                 let path = e.path();
-                let is_dir = path.is_dir();
+                let is_dir = ft.is_dir();
                 if is_dir && IGNORED_DIRS.contains(&name.as_str()) {
                     return None;
                 }
@@ -552,13 +583,75 @@ impl FileTree {
     }
 }
 
+fn atomic_write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let pid = std::process::id();
+    for attempt in 0..8u32 {
+        let tmp = parent.join(format!(".fastide-replace-{pid}-{nanos}-{attempt}.tmp"));
+        if let Ok(mut f) = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            let res = f.write_all(bytes).and_then(|()| f.sync_all());
+            drop(f);
+            if res.is_ok() && fs::rename(&tmp, path).is_ok() {
+                return Ok(());
+            }
+            let _ = fs::remove_file(&tmp);
+            return Err(io::Error::other("atomic replace failed"));
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not create temp file for replace",
+    ))
+}
+
 fn validate_entry_name(name: &str) -> io::Result<&str> {
     let trimmed = name.trim();
+    let stem = trimmed
+        .split('.')
+        .next()
+        .unwrap_or(trimmed)
+        .to_ascii_uppercase();
+    let is_windows_reserved = matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
     if trimmed.is_empty()
         || trimmed == "."
         || trimmed == ".."
         || trimmed.contains('/')
         || trimmed.contains('\\')
+        || trimmed.contains(':')
+        || is_windows_reserved
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -622,5 +715,39 @@ mod tests {
 
         let _ = fs::remove_dir_all(&a);
         let _ = fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn search_handles_case_byte_expansion_and_literal_replace_preserves_case() {
+        let root = make_temp_dir("utf8-search");
+        fs::write(root.join("case.txt"), "Straße x\nFOO foo\n").unwrap();
+        let tree = FileTree::open(&root).unwrap();
+
+        // Must not panic when to_lowercase changes UTF-8 byte length (ẞ / İ)
+        fs::write(root.join("sharp.txt"), "ẞx\nİy\n").unwrap();
+        let hits = tree.search_text("x", 10);
+        assert!(hits.iter().any(|h| h.rel_path.ends_with("sharp.txt")));
+
+        let (_, count) = tree.replace_text("foo", "bar", false).unwrap();
+        assert_eq!(count, 1);
+        let updated = fs::read_to_string(root.join("case.txt")).unwrap();
+        assert!(updated.contains("FOO bar"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_windows_reserved_and_escape_paths() {
+        assert!(validate_entry_name("C:evil").is_err());
+        assert!(validate_entry_name("NUL.txt").is_err());
+
+        let root = make_temp_dir("containment");
+        let outside = make_temp_dir("outside");
+        let mut tree = FileTree::open(&root).unwrap();
+        assert!(tree.create_file(&outside, "evil.txt").is_err());
+        assert!(tree.delete(&outside).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
     }
 }

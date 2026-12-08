@@ -198,6 +198,20 @@ impl SessionState {
     }
 }
 
+pub(super) fn workspace_session_path(config_dir: &Path, workspace: &Path) -> PathBuf {
+    let canon = workspace
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.to_path_buf());
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in canon.to_string_lossy().as_bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    config_dir
+        .join("sessions")
+        .join(format!("{hash:016x}.conf"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,6 +265,10 @@ mod tests {
         let loaded = SessionState::load_from(&path).expect("saved session should load");
         assert_eq!(loaded.workspace, state.workspace);
         assert_eq!(loaded.color_theme, state.color_theme);
+
+        let a = workspace_session_path(&base, Path::new("/tmp/proj-a"));
+        let b = workspace_session_path(&base, Path::new("/tmp/proj-b"));
+        assert_ne!(a, b);
 
         let _ = std::fs::remove_dir_all(&base);
     }

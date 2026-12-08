@@ -40,14 +40,20 @@ impl OriginalText {
         Self::Owned(text)
     }
 
-    /// Memory-maps `path` without copying it. The whole map is UTF-8 validated
-    /// once here, so later slices can assume valid text.
+    /// Loads `path` into memory for normal files (`<= 4 MiB`), or memory-maps
+    /// larger files without copying. UTF-8 is validated once here, so later
+    /// slices can assume valid text.
     pub fn open(path: &Path) -> io::Result<Self> {
+        const MMAP_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
         let file = File::open(path)?;
-        if file.metadata()?.len() == 0 {
-            // mmap of a zero-length file fails on Linux; an empty buffer is
-            // equivalent and needs no mapping.
+        let len = file.metadata()?.len();
+        if len == 0 {
             return Ok(Self::Owned(String::new()));
+        }
+        if len <= MMAP_THRESHOLD_BYTES {
+            drop(file);
+            let text = std::fs::read_to_string(path)?;
+            return Ok(Self::Owned(text));
         }
         #[allow(unsafe_code)]
         // SAFETY: the mapping is read-only (`Mmap::map` hands out only shared

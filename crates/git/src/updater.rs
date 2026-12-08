@@ -638,19 +638,51 @@ pub fn run_tui_update(info: &UpdateInfo, cli_args: &[std::ffi::OsString]) -> Res
     }
 }
 
+fn create_exclusive_temp_file(
+    prefix: &str,
+    ext: &str,
+    executable: bool,
+) -> Result<(PathBuf, std::fs::File), String> {
+    let _ = executable;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let pid = std::process::id();
+    for attempt in 0..16u32 {
+        let path = std::env::temp_dir().join(format!("{prefix}-{pid}-{nanos}-{attempt}.{ext}"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(if executable { 0o700 } else { 0o600 });
+        }
+        if let Ok(file) = opts.open(&path) {
+            return Ok((path, file));
+        }
+    }
+    Err("Failed to allocate exclusive temporary file".to_string())
+}
+
 #[cfg(windows)]
 fn launch_windows_updater(
     info: &UpdateInfo,
     target: &InstallTarget,
     pid: u32,
 ) -> Result<(), String> {
+    use std::io::Write;
     use std::os::windows::process::CommandExt;
     const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 
-    let script_path = std::env::temp_dir().join(format!("{}-update-{pid}.ps1", info.bin_name));
+    let (script_path, mut script_file) =
+        create_exclusive_temp_file(&format!("{}-update", info.bin_name), "ps1", false)?;
     let script = generate_windows_updater_script(info, target, pid);
-    std::fs::write(&script_path, script)
+    script_file
+        .write_all(script.as_bytes())
+        .and_then(|()| script_file.flush())
         .map_err(|e| format!("Failed to write updater script: {e}"))?;
+    drop(script_file);
 
     let args = [
         "-NoProfile",
@@ -678,15 +710,17 @@ fn launch_windows_updater(
 
 #[cfg(not(windows))]
 fn launch_unix_updater(info: &UpdateInfo, target: &InstallTarget, pid: u32) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::io::Write;
     use std::os::unix::process::CommandExt;
 
-    let script_path = std::env::temp_dir().join(format!("{}-update-{pid}.sh", info.bin_name));
+    let (script_path, mut script_file) =
+        create_exclusive_temp_file(&format!("{}-update", info.bin_name), "sh", true)?;
     let script = generate_unix_updater_script(info, target, pid);
-    std::fs::write(&script_path, script)
+    script_file
+        .write_all(script.as_bytes())
+        .and_then(|()| script_file.flush())
         .map_err(|e| format!("Failed to write updater script: {e}"))?;
-    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700))
-        .map_err(|e| format!("Failed to mark updater script executable: {e}"))?;
+    drop(script_file);
 
     let script_str = script_path.to_string_lossy().to_string();
 
@@ -713,9 +747,8 @@ fn launch_unix_updater(info: &UpdateInfo, target: &InstallTarget, pid: u32) -> R
         }
     }
 
-    let log_path = std::env::temp_dir().join(format!("{}-update-{pid}.log", info.bin_name));
-    let log_file = std::fs::File::create(&log_path)
-        .map_err(|e| format!("Failed to create updater log file: {e}"))?;
+    let (_log_path, log_file) =
+        create_exclusive_temp_file(&format!("{}-update", info.bin_name), "log", false)?;
     let log_err = log_file
         .try_clone()
         .map_err(|e| format!("Failed to clone updater log handle: {e}"))?;

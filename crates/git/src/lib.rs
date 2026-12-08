@@ -676,6 +676,27 @@ impl GitRepo {
             .collect()
     }
 
+    /// Returns the unified diff of `file_path` introduced by `commit`.
+    pub fn commit_diff(&self, commit: &str, file_path: &Path) -> String {
+        let sha = commit.trim();
+        if sha.is_empty() || sha.starts_with('-') || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return String::new();
+        }
+        let Some(rel) = self.relative_path(file_path) else {
+            return String::new();
+        };
+        self.run(&["show", "--no-color", "--format=", sha, "--", &rel])
+            .map(|o| {
+                let slice = if o.stdout.len() > MAX_DIFF_BYTES {
+                    &o.stdout[..MAX_DIFF_BYTES]
+                } else {
+                    &o.stdout[..]
+                };
+                String::from_utf8_lossy(slice).into_owned()
+            })
+            .unwrap_or_default()
+    }
+
     fn is_tracked(&self, rel: &str) -> bool {
         self.run(&["ls-files", "--error-unmatch", "--", rel])
             .is_some_and(|o| o.status.success())

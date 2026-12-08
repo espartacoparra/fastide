@@ -425,7 +425,13 @@ mod tests {
 
     #[test]
     fn side_by_side_diff_and_git_file_dir_rows_render_cleanly() {
-        let mut app = TuiApp::new_with_session_path(Vec::new(), None);
+        let base =
+            std::env::temp_dir().join(format!("fastide-tui-diff-git-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let _ = git::GitRepo::init(&base).unwrap();
+
+        let mut app = TuiApp::new_with_session_path(vec![base.clone()], None);
         app.git_status.branch = "main".to_string();
         app.git_status.unstaged.push(git::GitEntry {
             path: "crates/tui/src/app.rs".to_string(),
@@ -469,6 +475,7 @@ mod tests {
         // q closes diff view cleanly
         app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
         assert!(app.diff_view.is_none());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

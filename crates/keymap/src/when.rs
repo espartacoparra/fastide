@@ -25,7 +25,11 @@ impl WhenExpr {
         if tokens.is_empty() {
             return Err("empty `when` expression".to_string());
         }
-        let mut parser = Parser { tokens, pos: 0 };
+        let mut parser = Parser {
+            tokens,
+            pos: 0,
+            depth: 0,
+        };
         let expr = parser.parse_or()?;
         if parser.pos < parser.tokens.len() {
             return Err(format!(
@@ -148,12 +152,28 @@ fn is_ident_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b':')
 }
 
+const MAX_WHEN_DEPTH: usize = 64;
+
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    depth: usize,
 }
 
 impl Parser {
+    fn enter_depth(&mut self) -> Result<(), String> {
+        if self.depth >= MAX_WHEN_DEPTH {
+            return Err(format!(
+                "`when` expression exceeds maximum nesting depth ({MAX_WHEN_DEPTH})"
+            ));
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn leave_depth(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
     fn peek(&self) -> Option<&Token> {
         self.tokens.get(self.pos)
     }
@@ -190,9 +210,13 @@ impl Parser {
 
     fn parse_unary(&mut self) -> Result<WhenExpr, String> {
         if self.peek() == Some(&Token::Not) {
+            self.enter_depth()?;
             self.next();
-            let inner = self.parse_unary()?;
-            return Ok(WhenExpr::Not(Box::new(inner)));
+            let res = self
+                .parse_unary()
+                .map(|inner| WhenExpr::Not(Box::new(inner)));
+            self.leave_depth();
+            return res;
         }
         self.parse_primary()
     }
@@ -200,7 +224,10 @@ impl Parser {
     fn parse_primary(&mut self) -> Result<WhenExpr, String> {
         match self.next() {
             Some(Token::LParen) => {
-                let expr = self.parse_or()?;
+                self.enter_depth()?;
+                let res = self.parse_or();
+                self.leave_depth();
+                let expr = res?;
                 if self.next() != Some(Token::RParen) {
                     return Err("expected ')' in `when` expression".to_string());
                 }
@@ -228,5 +255,21 @@ impl Parser {
             Some(Token::Str(s)) | Some(Token::Ident(s)) => Ok(s),
             other => Err(format!("expected value after comparison, got {other:?}")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deeply_nested_when_expression_returns_error_without_overflow() {
+        let deep_not = format!("{}editorTextFocus", "!".repeat(200));
+        assert!(WhenExpr::parse(&deep_not).is_err());
+
+        let deep_parens = format!("{}editorTextFocus{}", "(".repeat(200), ")".repeat(200));
+        assert!(WhenExpr::parse(&deep_parens).is_err());
+
+        assert!(WhenExpr::parse("!editorTextFocus && (foo || bar)").is_ok());
     }
 }
