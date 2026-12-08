@@ -67,6 +67,7 @@ pub enum PaletteMode {
     OpenFolder,
     GitMenu,
     GitBranches,
+    FileHistory,
 }
 
 #[derive(Debug, Clone)]
@@ -232,6 +233,16 @@ pub const COMMANDS: &[CommandEntry] = &[
         shortcut: "Alt+T",
     },
     CommandEntry {
+        id: "errorLens.toggle",
+        label: "View: Toggle Error Lens",
+        shortcut: "",
+    },
+    CommandEntry {
+        id: "git.fileHistory",
+        label: "Git: File History",
+        shortcut: "",
+    },
+    CommandEntry {
         id: "edit.find",
         label: "Edit: Find in File",
         shortcut: "Ctrl+F",
@@ -387,6 +398,8 @@ pub struct TuiApp {
     git_status_rx: Receiver<GitStatusResult>,
     git_discover_tx: Sender<GitDiscoverResult>,
     git_discover_rx: Receiver<GitDiscoverResult>,
+    blame_tx: Sender<(PathBuf, HashMap<usize, git::BlameLine>)>,
+    blame_rx: Receiver<(PathBuf, HashMap<usize, git::BlameLine>)>,
 
     // In-file Find / Replace
     pub find_open: bool,
@@ -407,7 +420,9 @@ pub struct TuiApp {
     pub palette_symbols: Vec<DocumentSymbol>,
     pub palette_problems: Vec<(PathBuf, Diagnostic)>,
     pub palette_git_branches: Vec<String>,
+    pub palette_file_history: Vec<git::CommitEntry>,
     pub confirm_action: Option<ConfirmAction>,
+    pub error_lens_enabled: bool,
 
     // LSP
     pub lsp_clients: HashMap<String, LspClient>,
@@ -456,6 +471,7 @@ impl TuiApp {
         let git_repos = git_repo.clone().into_iter().collect::<Vec<_>>();
         let (git_status_tx, git_status_rx) = mpsc::channel();
         let (git_discover_tx, git_discover_rx) = mpsc::channel();
+        let (blame_tx, blame_rx) = mpsc::channel();
         let (update_tx, update_rx) = mpsc::channel();
 
         let mut tabs: Vec<TuiEditor> = initial_files
@@ -511,6 +527,8 @@ impl TuiApp {
             git_status_rx,
             git_discover_tx,
             git_discover_rx,
+            blame_tx,
+            blame_rx,
             find_open: false,
             find_with_replace: false,
             find_query: String::new(),
@@ -525,7 +543,9 @@ impl TuiApp {
             palette_symbols: Vec::new(),
             palette_problems: Vec::new(),
             palette_git_branches: Vec::new(),
+            palette_file_history: Vec::new(),
             confirm_action: None,
+            error_lens_enabled: load_error_lens_setting(),
             lsp_clients: HashMap::new(),
             last_lsp_synced_version: 0,
             notice: None,
@@ -694,6 +714,16 @@ impl TuiApp {
                 self.refresh_active_git_gutter();
                 self.request_git_status_refresh();
                 changed = true;
+            }
+        }
+
+        // Drain async Git blame results without blocking UI.
+        while let Ok((blamed_path, blame)) = self.blame_rx.try_recv() {
+            for ed in &mut self.tabs {
+                if ed.file_path.as_ref() == Some(&blamed_path) {
+                    ed.blame_lines = blame.clone();
+                    changed = true;
+                }
             }
         }
 
@@ -3026,6 +3056,22 @@ impl TuiApp {
                     (b.clone(), tag)
                 })
                 .collect(),
+            PaletteMode::FileHistory => self
+                .palette_file_history
+                .iter()
+                .filter(|c| {
+                    q.is_empty()
+                        || c.summary.to_lowercase().contains(&q)
+                        || c.author.to_lowercase().contains(&q)
+                        || c.hash.to_lowercase().contains(&q)
+                })
+                .map(|c| {
+                    (
+                        c.summary.clone(),
+                        format!("{} • {} • {}", c.hash, c.author, c.relative_date),
+                    )
+                })
+                .collect(),
         }
     }
 
@@ -3463,6 +3509,27 @@ impl TuiApp {
                     }
                 }
             }
+            PaletteMode::FileHistory => {
+                let q = query.to_lowercase();
+                let entry = self
+                    .palette_file_history
+                    .iter()
+                    .filter(|c| {
+                        q.is_empty()
+                            || c.summary.to_lowercase().contains(&q)
+                            || c.author.to_lowercase().contains(&q)
+                            || c.hash.to_lowercase().contains(&q)
+                    })
+                    .nth(sel)
+                    .cloned();
+                self.close_palette();
+                if let Some(c) = entry {
+                    self.notice = Some(format!(
+                        "{} — {} ({}, {})",
+                        c.hash, c.summary, c.author, c.relative_date
+                    ));
+                }
+            }
         }
     }
 
@@ -3491,6 +3558,40 @@ impl TuiApp {
             "view.layoutPreset" => self.open_palette(PaletteMode::LayoutPicker),
             "view.layout" => self.open_palette(PaletteMode::LayoutConfig),
             "view.theme" => self.open_palette(PaletteMode::ThemePicker),
+            "errorLens.toggle" => {
+                self.error_lens_enabled = !self.error_lens_enabled;
+                self.notice = Some(if self.error_lens_enabled {
+                    "Error Lens: On".to_string()
+                } else {
+                    "Error Lens: Off".to_string()
+                });
+            }
+            "git.fileHistory" => {
+                let path_opt = self
+                    .tabs
+                    .get(self.active_tab)
+                    .and_then(|e| e.file_path.clone());
+                let Some(path) = path_opt else {
+                    self.notice = Some("Open a file first to view its Git history".to_string());
+                    return;
+                };
+                let owning_repo = GitRepo::find_owning_in(&self.git_repos, &path)
+                    .and_then(|i| self.git_repos.get(i))
+                    .or(self.git_repo.as_ref())
+                    .cloned()
+                    .or_else(|| path.parent().and_then(GitRepo::discover));
+                let Some(repo) = owning_repo else {
+                    self.notice = Some("Active file is not inside a Git repository".to_string());
+                    return;
+                };
+                let history = repo.file_history(&path, 50);
+                if history.is_empty() {
+                    self.notice = Some("No Git commit history found for this file".to_string());
+                } else {
+                    self.palette_file_history = history;
+                    self.open_palette(PaletteMode::FileHistory);
+                }
+            }
             "edit.find" => self.open_find(false),
             "edit.replace" => self.open_find(true),
             "edit.copy" => self.copy_active_selection(),
@@ -3896,9 +3997,16 @@ impl TuiApp {
                 ed_mut.git_baseline = baseline;
                 ed_mut.git_markers = markers;
             }
+            let tx = self.blame_tx.clone();
+            let path_bg = p.clone();
+            thread::spawn(move || {
+                let blame = repo.blame_file(&path_bg);
+                let _ = tx.send((path_bg, blame));
+            });
         } else if let Some(ed_mut) = self.tabs.get_mut(self.active_tab) {
             ed_mut.git_baseline = None;
             ed_mut.git_markers.clear();
+            ed_mut.blame_lines.clear();
         }
     }
 
@@ -4130,6 +4238,30 @@ impl TuiApp {
         ed.click_at(target_line, target_col, extend);
         self.ensure_active_cursor_visible();
     }
+}
+
+fn load_error_lens_setting() -> bool {
+    let Some(path) = tui_session_path().and_then(|p| p.parent().map(|d| d.join("settings.json")))
+    else {
+        return true;
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return true;
+    };
+    for line in raw.lines() {
+        if let Some((_, rest)) = line.split_once("\"errorLens.enabled\"") {
+            if let Some((_, val)) = rest.split_once(':') {
+                let v = val.trim().trim_end_matches(',');
+                if v == "false" {
+                    return false;
+                }
+                if v == "true" {
+                    return true;
+                }
+            }
+        }
+    }
+    true
 }
 
 fn sanitize_single_line(raw: &str) -> String {

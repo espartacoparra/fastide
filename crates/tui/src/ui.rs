@@ -836,17 +836,17 @@ fn draw_editor(frame: &mut Frame, app: &TuiApp, area: Rect) {
         let line_bg = if is_cur { cur_line_bg } else { bg };
 
         // Diagnostic indicator for this line
-        let diag_sev = ed
+        let best_diag = ed
             .diagnostics
             .iter()
             .filter(|d| d.line == line_idx)
-            .map(|d| d.severity)
-            .min_by_key(|s| match s {
+            .min_by_key(|d| match d.severity {
                 DiagnosticSeverity::Error => 0,
                 DiagnosticSeverity::Warning => 1,
                 DiagnosticSeverity::Info => 2,
                 DiagnosticSeverity::Hint => 3,
             });
+        let diag_sev = best_diag.map(|d| d.severity);
         let (diag_ch, diag_color) = match diag_sev {
             Some(DiagnosticSeverity::Error) => ("●", rgb_u32(0xf14c4c)),
             Some(DiagnosticSeverity::Warning) => ("●", rgb_u32(0xcca700)),
@@ -915,6 +915,60 @@ fn draw_editor(frame: &mut Frame, app: &TuiApp, area: Rect) {
                     ));
                 }
                 col_pos += 1;
+            }
+        }
+
+        // Error Lens inline diagnostic or GitLens inline blame at end of line
+        let remaining_cols = (ed.scroll_x + code_w).saturating_sub(col_pos.max(ed.scroll_x));
+        let mut rendered_inline = false;
+        if app.error_lens_enabled && remaining_cols > 4 {
+            if let Some(d) = best_diag {
+                let first_line = d.message.lines().next().unwrap_or("").trim();
+                if !first_line.is_empty() {
+                    let prefix = "  ";
+                    let avail = remaining_cols.saturating_sub(prefix.len());
+                    if avail > 2 {
+                        let shown: String = if first_line.chars().count() > avail {
+                            let cut: String =
+                                first_line.chars().take(avail.saturating_sub(1)).collect();
+                            format!("{prefix}{cut}…")
+                        } else {
+                            format!("{prefix}{first_line}")
+                        };
+                        let shown_cols = shown.chars().count();
+                        spans.push(Span::styled(
+                            shown,
+                            Style::default().fg(diag_color).bg(line_bg),
+                        ));
+                        col_pos = col_pos.max(ed.scroll_x) + shown_cols;
+                        rendered_inline = true;
+                    }
+                }
+            }
+        }
+        if !rendered_inline && is_cur && remaining_cols > 6 {
+            if let Some(blame) = ed.blame_lines.get(&line_idx) {
+                let now_secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                let inline = blame.format_inline(now_secs);
+                let prefix = "  ";
+                let avail = remaining_cols.saturating_sub(prefix.len());
+                if avail > 4 {
+                    let shown: String = if inline.chars().count() > avail {
+                        let cut: String = inline.chars().take(avail.saturating_sub(1)).collect();
+                        format!("{prefix}{cut}…")
+                    } else {
+                        format!("{prefix}{inline}")
+                    };
+                    let shown_cols = shown.chars().count();
+                    spans.push(Span::styled(
+                        shown,
+                        Style::default().fg(rgb(t.muted_fg)).bg(line_bg),
+                    ));
+                    col_pos = col_pos.max(ed.scroll_x) + shown_cols;
+                }
             }
         }
 
@@ -1363,6 +1417,7 @@ fn draw_palette(frame: &mut Frame, app: &TuiApp, area: Rect) {
         PaletteMode::OpenFolder => " Open Folder ",
         PaletteMode::GitMenu => " Git Options ",
         PaletteMode::GitBranches => " Switch Branch ",
+        PaletteMode::FileHistory => " Git File History ",
     };
 
     let block = Block::default()
