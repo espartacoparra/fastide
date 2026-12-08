@@ -3543,6 +3543,21 @@ impl Workbench {
             cx.stop_propagation();
             return;
         }
+        {
+            let mods = event.keystroke.modifiers;
+            let key_lc = event.keystroke.key.to_ascii_lowercase();
+            if (mods.control && !mods.alt && key_lc == "q")
+                || (mods.alt && !mods.control && key_lc == "f4")
+            {
+                if self.request_close_window(window, cx) {
+                    window.remove_window();
+                } else {
+                    cx.notify();
+                }
+                cx.stop_propagation();
+                return;
+            }
+        }
         if self.git_repo_context_menu.is_some() && event.keystroke.key == "escape" {
             self.git_repo_context_menu = None;
             cx.notify();
@@ -3705,16 +3720,6 @@ impl Workbench {
             || !self.resolver.pending().is_empty();
 
         if !should_resolve {
-            return;
-        }
-
-        if (mods.control && key_lc == "q") || (mods.alt && key_lc == "f4") {
-            if self.request_close_window(window, cx) {
-                window.remove_window();
-            } else {
-                cx.notify();
-            }
-            cx.stop_propagation();
             return;
         }
 

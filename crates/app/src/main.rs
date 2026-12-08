@@ -70,6 +70,9 @@ fn main() {
     #[cfg(not(unix))]
     let _ = foreground;
 
+    let app_exited = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let exited_run = app_exited.clone();
+
     Application::with_platform(gpui_platform::current_platform(false)).run(move |cx: &mut App| {
         // VS Code's codicon icon font, embedded in the binary so icons match the
         // shapes users already know from VS Code.
@@ -79,9 +82,16 @@ fn main() {
 
         bind_keys(cx);
 
-        cx.on_window_closed(|cx, _window_id| {
+        cx.on_window_closed(move |cx, _window_id| {
             if cx.windows().is_empty() {
                 cx.quit();
+                let exited = exited_run.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    if !exited.load(std::sync::atomic::Ordering::Acquire) {
+                        std::process::exit(0);
+                    }
+                });
             }
         })
         .detach();
@@ -106,6 +116,8 @@ fn main() {
 
         cx.activate(true);
     });
+
+    app_exited.store(true, std::sync::atomic::Ordering::Release);
 
     // Ensure detached GUI process exits immediately after the platform run loop ends
     // without waiting on lingering background/X11/watcher threads.
