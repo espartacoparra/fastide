@@ -900,7 +900,7 @@ fn draw_editor(frame: &mut Frame, app: &TuiApp, area: Rect) {
         let mut col_pos = 0usize;
         for tok in tokens {
             let slice = &line_text[tok.range.clone()];
-            let fg = token_color(tok.kind, is_light);
+            let fg = token_color(tok.kind, &t.name, is_light);
             for (rel_b, ch) in slice.char_indices() {
                 if col_pos >= ed.scroll_x + code_w {
                     break;

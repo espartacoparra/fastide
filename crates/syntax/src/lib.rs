@@ -168,6 +168,141 @@ impl TokenKind {
             Self::Escape => 0xee0000,
         }
     }
+
+    /// Returns a theme-matched 0xRRGGBB foreground color for built-in themes
+    /// (Tokyo Night, Monokai, Gruvbox, Dracula, Nord, Catppuccin, One Dark),
+    /// falling back to VS Code Light+ or Dark+.
+    pub fn color_for_theme(self, theme_name: &str, is_light: bool) -> u32 {
+        let lower = theme_name.to_ascii_lowercase();
+        if lower.contains("tokyo") {
+            return match self {
+                Self::Plain => 0xc0caf5,
+                Self::Keyword => 0x9d7cd8,
+                Self::ControlKeyword => 0xbb9af7,
+                Self::Type | Self::Namespace => 0x2ac3de,
+                Self::String => 0x9ece6a,
+                Self::Comment => 0x565f89,
+                Self::Number | Self::Constant => 0xff9e64,
+                Self::Function | Self::Macro => 0x7aa2f7,
+                Self::Attribute => 0xbb9af7,
+                Self::Heading => 0x7aa2f7,
+                Self::Variable => 0xc0caf5,
+                Self::Property => 0x73daca,
+                Self::Operator => 0x89ddff,
+                Self::Punctuation => 0x89ddff,
+                Self::Tag => 0xf7768e,
+                Self::TagAttribute => 0x7aa2f7,
+                Self::Lifetime => 0xf7768e,
+                Self::Escape => 0x89ddff,
+            };
+        }
+        if lower.contains("monokai") {
+            return match self {
+                Self::Plain => 0xf8f8f2,
+                Self::Keyword | Self::Type => 0x66d9ef,
+                Self::ControlKeyword | Self::Tag | Self::Operator => 0xf92672,
+                Self::String => 0xe6db74,
+                Self::Comment => 0x75715e,
+                Self::Number | Self::Constant | Self::Escape => 0xae81ff,
+                Self::Function | Self::Macro | Self::TagAttribute => 0xa6e22e,
+                Self::Attribute | Self::Lifetime => 0xf92672,
+                Self::Heading => 0xa6e22e,
+                Self::Variable | Self::Property => 0xf8f8f2,
+                Self::Namespace => 0x66d9ef,
+                Self::Punctuation => 0x88846f,
+            };
+        }
+        if lower.contains("gruvbox") {
+            return match self {
+                Self::Plain => 0xebdbb2,
+                Self::Keyword | Self::ControlKeyword | Self::Tag => 0xfb4934,
+                Self::Type | Self::Namespace => 0xfabd2f,
+                Self::String => 0xb8bb26,
+                Self::Comment => 0x928374,
+                Self::Number | Self::Constant | Self::Escape => 0xd3869b,
+                Self::Function | Self::Macro => 0xb8bb26,
+                Self::Attribute | Self::Lifetime => 0xfe8019,
+                Self::Heading => 0xb8bb26,
+                Self::Variable | Self::Property | Self::TagAttribute => 0x83a598,
+                Self::Operator => 0xfe8019,
+                Self::Punctuation => 0xa89984,
+            };
+        }
+        if lower.contains("dracula") {
+            return match self {
+                Self::Plain => 0xf8f8f2,
+                Self::Keyword | Self::ControlKeyword | Self::Tag | Self::Operator => 0xff79c6,
+                Self::Type | Self::Namespace => 0x8be9fd,
+                Self::String => 0xf1fa8c,
+                Self::Comment => 0x6272a4,
+                Self::Number | Self::Constant => 0xbd93f9,
+                Self::Function | Self::Macro | Self::TagAttribute => 0x50fa7b,
+                Self::Attribute | Self::Lifetime => 0xffb86c,
+                Self::Heading => 0xbd93f9,
+                Self::Variable | Self::Property => 0xf8f8f2,
+                Self::Punctuation => 0x6272a4,
+                Self::Escape => 0xff79c6,
+            };
+        }
+        if lower.contains("nord") {
+            return match self {
+                Self::Plain => 0xd8dee9,
+                Self::Keyword | Self::ControlKeyword | Self::Tag => 0x81a1c1,
+                Self::Type | Self::Namespace => 0x8fbcbb,
+                Self::String => 0xa3be8c,
+                Self::Comment => 0x616e88,
+                Self::Number | Self::Constant => 0xb48ead,
+                Self::Function | Self::Macro => 0x88c0d0,
+                Self::Attribute | Self::Lifetime => 0xd08770,
+                Self::Heading => 0x88c0d0,
+                Self::Variable | Self::Property | Self::TagAttribute => 0xd8dee9,
+                Self::Operator => 0x81a1c1,
+                Self::Punctuation => 0x616e88,
+                Self::Escape => 0xebcb8b,
+            };
+        }
+        if lower.contains("catppuccin") {
+            return match self {
+                Self::Plain => 0xcdd6f4,
+                Self::Keyword | Self::ControlKeyword => 0xcba6f7,
+                Self::Type | Self::Namespace => 0xf9e2af,
+                Self::String => 0xa6e3a1,
+                Self::Comment => 0x6c7086,
+                Self::Number | Self::Constant => 0xfab387,
+                Self::Function | Self::Macro => 0x89b4fa,
+                Self::Attribute | Self::Lifetime => 0xf5c2e7,
+                Self::Heading => 0x89b4fa,
+                Self::Variable => 0xcdd6f4,
+                Self::Property | Self::TagAttribute => 0x94e2d5,
+                Self::Tag => 0xf38ba8,
+                Self::Operator => 0x89dceb,
+                Self::Punctuation => 0x9399b2,
+                Self::Escape => 0xf5c2e7,
+            };
+        }
+        if lower.contains("one dark") {
+            return match self {
+                Self::Plain => 0xabb2bf,
+                Self::Keyword | Self::ControlKeyword => 0xc678dd,
+                Self::Type | Self::Namespace => 0xe5c07b,
+                Self::String => 0x98c379,
+                Self::Comment => 0x5c6370,
+                Self::Number | Self::Constant | Self::TagAttribute => 0xd19a66,
+                Self::Function | Self::Macro => 0x61afef,
+                Self::Attribute | Self::Lifetime => 0xc678dd,
+                Self::Heading => 0xe06c75,
+                Self::Variable | Self::Property | Self::Tag => 0xe06c75,
+                Self::Operator => 0x56b6c2,
+                Self::Punctuation => 0xabb2bf,
+                Self::Escape => 0x56b6c2,
+            };
+        }
+        if is_light {
+            self.light_plus_rgb()
+        } else {
+            self.dark_plus_rgb()
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

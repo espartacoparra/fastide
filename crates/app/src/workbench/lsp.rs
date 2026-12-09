@@ -330,9 +330,16 @@ impl Workbench {
         save_after: bool,
         cx: &mut Context<Self>,
     ) {
-        let (path_opt, text, edit_version) = {
+        let (path_opt, lang_id, text, edit_version, tab_size, insert_spaces) = {
             let v = editor.read(cx);
-            (v.file_path().cloned(), v.buffer_text(), v.edit_version())
+            (
+                v.file_path().cloned(),
+                v.language().lsp_id(),
+                v.buffer_text(),
+                v.edit_version(),
+                v.tab_size,
+                v.insert_spaces,
+            )
         };
         let Some(path) = path_opt else {
             return;
@@ -379,7 +386,30 @@ impl Workbench {
                     workspace::FormatOutcome::ToolError(err) => {
                         wb.notice = Some(format!("Format error: {err}"));
                     }
-                    workspace::FormatOutcome::NoFormatter => {}
+                    workspace::FormatOutcome::NoFormatter => {
+                        let server_key = server_key_for_language(lang_id);
+                        if let Some(client) = wb.lsp_clients.get(server_key) {
+                            let current_text = editor.read(cx).buffer_text();
+                            client.did_change(&path, &current_text);
+                            let edits = client.format_document(&path, tab_size, insert_spaces);
+                            if !edits.is_empty() {
+                                let formatted =
+                                    lsp_client::apply_text_edits(&current_text, &edits);
+                                if editor.update(cx, |e, cx| {
+                                    e.replace_document_text(&formatted, save_after, cx)
+                                }) {
+                                    wb.notice = Some("Formatted with LSP".to_string());
+                                    if save_after {
+                                        wb.refresh_git_for_path(&path, cx);
+                                    }
+                                }
+                            } else if !save_after {
+                                wb.notice = Some("Already formatted (LSP)".to_string());
+                            }
+                        } else if !save_after {
+                            wb.notice = Some("No formatter active for this file".to_string());
+                        }
+                    }
                 }
                 cx.notify();
             });
@@ -388,35 +418,14 @@ impl Workbench {
     }
 
     /// Format the active document via project-local formatter or LSP (`editor.action.formatDocument`).
-    pub(super) fn format_active_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn format_active_document(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if let Some(editor) = self.tabs.get(self.active_tab).cloned() {
-            let (path_opt, lang_id, text, tab_size, insert_spaces) = {
-                let v = editor.read(cx);
-                (
-                    v.file_path().cloned(),
-                    v.language().lsp_id(),
-                    v.buffer_text(),
-                    v.tab_size,
-                    v.insert_spaces,
-                )
-            };
-            if path_opt.is_some() {
-                self.format_tab_async(editor.clone(), false, cx);
-                return;
-            }
-            let server_key = server_key_for_language(lang_id);
-            if let (Some(path), Some(client)) = (path_opt, self.lsp_clients.get(server_key)) {
-                client.did_change(&path, &text);
-                let edits = client.format_document(&path, tab_size, insert_spaces);
-                if editor.update(cx, |e, cx| e.apply_lsp_edits(&edits, window, cx)) {
-                    self.notice = Some("Formatted document".to_string());
-                } else {
-                    self.notice = Some("Document already formatted".to_string());
-                }
+            if editor.read(cx).file_path().is_some() {
+                self.format_tab_async(editor, false, cx);
             } else {
-                self.notice = Some("No formatter active for this file".to_string());
+                self.notice = Some("Save the file first to format it".to_string());
+                cx.notify();
             }
-            cx.notify();
         }
     }
 

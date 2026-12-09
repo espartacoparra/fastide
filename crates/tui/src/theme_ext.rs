@@ -21,12 +21,8 @@ pub fn rgb_u32(v: u32) -> Color {
     )
 }
 
-pub fn token_color(kind: TokenKind, is_light: bool) -> Color {
-    if is_light {
-        rgb_u32(kind.light_plus_rgb())
-    } else {
-        rgb_u32(kind.dark_plus_rgb())
-    }
+pub fn token_color(kind: TokenKind, theme_name: &str, is_light: bool) -> Color {
+    rgb_u32(kind.color_for_theme(theme_name, is_light))
 }
 
 pub fn is_light_theme(t: &theme::Theme) -> bool {

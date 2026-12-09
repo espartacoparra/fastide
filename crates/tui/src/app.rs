@@ -4204,11 +4204,35 @@ impl TuiApp {
         };
         let text = ed.buffer.text();
         let edit_version = ed.edit_version;
+        let tab_size = ed.tab_size;
+        let insert_spaces = ed.insert_spaces;
+        let server_key = server_key_for_language(ed.language.lsp_id());
+        let lsp_client = self.lsp_clients.get(server_key).cloned();
         let gen = self.git_gen;
         let workspace_root = self.workspace_dir().map(Path::to_path_buf);
         let tx = self.format_tx.clone();
         thread::spawn(move || {
-            let outcome = workspace::format_source(&path, &text, workspace_root.as_deref());
+            let mut outcome =
+                workspace::format_source(&path, &text, workspace_root.as_deref());
+            if matches!(outcome, workspace::FormatOutcome::NoFormatter) {
+                if let Some(client) = lsp_client {
+                    client.did_change(&path, &text);
+                    let edits = client.format_document(&path, tab_size, insert_spaces);
+                    if !edits.is_empty() {
+                        let formatted = lsp_client::apply_text_edits(&text, &edits);
+                        if formatted != text {
+                            outcome = workspace::FormatOutcome::Formatted {
+                                text: formatted,
+                                formatter: "LSP",
+                            };
+                        } else {
+                            outcome = workspace::FormatOutcome::Unchanged { formatter: "LSP" };
+                        }
+                    } else {
+                        outcome = workspace::FormatOutcome::Unchanged { formatter: "LSP" };
+                    }
+                }
+            }
             let _ = tx.send((gen, path, edit_version, save_after, outcome));
         });
     }

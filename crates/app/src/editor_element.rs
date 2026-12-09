@@ -411,6 +411,7 @@ impl Element for EditorElement {
                 &byte_range,
                 language,
                 line_state,
+                &theme.name,
                 is_light,
                 marked_range.as_ref(),
                 diag_sev,
@@ -793,6 +794,7 @@ fn build_line_runs(
     byte_range: &Range<usize>,
     language: Language,
     state: LineState,
+    theme_name: &str,
     is_light: bool,
     marked_range: Option<&Range<usize>>,
     diag_severity: Option<DiagnosticSeverity>,
@@ -827,11 +829,7 @@ fn build_line_runs(
 
     let mut runs = Vec::with_capacity(spans.len());
     for span in spans {
-        let color_rgb = if is_light {
-            span.kind.light_plus_rgb()
-        } else {
-            span.kind.dark_plus_rgb()
-        };
+        let color_rgb = span.kind.color_for_theme(theme_name, is_light);
         let color: gpui::Hsla = rgb(color_rgb).into();
         let is_marked = marked_rel
             .as_ref()
