@@ -6,20 +6,21 @@ use std::path::{Path, PathBuf};
 
 use git::{side_by_side_diff, DiffKind, GitEntry, GitRepo, GitStatus};
 use gpui::{
-    div, px, rgb, Context, CursorStyle, Div, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, ParentElement, Pixels, Point, StatefulInteractiveElement, Styled,
-    Window,
+    div, px, rgb, ClipboardItem, Context, CursorStyle, Div, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Pixels, Point,
+    StatefulInteractiveElement, Styled, Window,
 };
 
 use super::{InputFocus, Workbench, TABS_BAR_HEIGHT};
 use crate::icons;
 use crate::theme::hsla;
 
-/// Editable multi-line commit message with a UTF-8-safe byte cursor.
+/// Editable multi-line commit message with a UTF-8-safe byte cursor and selection.
 #[derive(Debug, Default, Clone)]
 pub(super) struct CommitInput {
     text: String,
     cursor: usize,
+    selection_anchor: Option<usize>,
 }
 
 impl CommitInput {
@@ -27,42 +28,180 @@ impl CommitInput {
         &self.text
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.text.is_empty()
-    }
-
     pub fn clear(&mut self) {
         self.text.clear();
         self.cursor = 0;
+        self.selection_anchor = None;
     }
 
-    fn clamped_cursor(&self) -> usize {
-        let mut c = self.cursor.min(self.text.len());
+    fn clamp_boundary(&self, pos: usize) -> usize {
+        let mut c = pos.min(self.text.len());
         while c > 0 && !self.text.is_char_boundary(c) {
             c -= 1;
         }
         c
     }
 
+    fn clamped_cursor(&self) -> usize {
+        self.clamp_boundary(self.cursor)
+    }
+
+    pub fn selection_range(&self) -> Option<(usize, usize)> {
+        let anchor = self.clamp_boundary(self.selection_anchor?);
+        let cursor = self.clamped_cursor();
+        if anchor == cursor {
+            None
+        } else if anchor < cursor {
+            Some((anchor, cursor))
+        } else {
+            Some((cursor, anchor))
+        }
+    }
+
+    pub fn selected_text(&self) -> Option<&str> {
+        let (start, end) = self.selection_range()?;
+        Some(&self.text[start..end])
+    }
+
+    pub fn select_all(&mut self) {
+        if self.text.is_empty() {
+            self.cursor = 0;
+            self.selection_anchor = None;
+        } else {
+            self.selection_anchor = Some(0);
+            self.cursor = self.text.len();
+        }
+    }
+
+    pub fn delete_selection(&mut self) -> bool {
+        let Some((start, end)) = self.selection_range() else {
+            self.selection_anchor = None;
+            return false;
+        };
+        self.text.drain(start..end);
+        self.cursor = start;
+        self.selection_anchor = None;
+        true
+    }
+
+    fn prepare_move(&mut self, extend: bool) {
+        if extend {
+            if self.selection_anchor.is_none() {
+                self.selection_anchor = Some(self.clamped_cursor());
+            }
+        } else {
+            self.selection_anchor = None;
+        }
+    }
+
+    #[cfg(test)]
     pub fn display_with_cursor(&self) -> String {
         let c = self.clamped_cursor();
         format!("{}|{}", &self.text[..c], &self.text[c..])
     }
 
+    pub fn render_multiline(&self, focused: bool, placeholder: &str, t: &theme::Theme) -> Div {
+        if self.text.is_empty() && !focused {
+            return div().text_color(hsla(t.muted_fg)).child(placeholder.to_string());
+        }
+        if !focused {
+            return div().text_color(hsla(t.editor_fg)).child(self.text.clone());
+        }
+
+        let sel = self.selection_range();
+        let cursor = self.clamped_cursor();
+        let mut col = div().flex().flex_col().w_full();
+        let mut line_start = 0usize;
+
+        for raw_line in self.text.split('\n') {
+            let line_end = line_start + raw_line.len();
+            let mut row = div().flex().flex_row().flex_wrap().items_center().min_h(px(16.0));
+
+            let has_sel_here = sel.is_some_and(|(s, e)| e > line_start && s < line_end);
+            if let (true, Some((s, e))) = (has_sel_here, sel) {
+                let ls = s.max(line_start);
+                let le = e.min(line_end);
+                if ls > line_start {
+                    row = row.child(self.text[line_start..ls].to_string());
+                }
+                if le > ls {
+                    row = row.child(
+                        div()
+                            .bg(hsla(t.selection_bg))
+                            .text_color(hsla(t.editor_fg))
+                            .child(self.text[ls..le].to_string()),
+                    );
+                }
+                if le < line_end {
+                    row = row.child(self.text[le..line_end].to_string());
+                }
+            } else if cursor >= line_start && cursor <= line_end && sel.is_none() {
+                if cursor > line_start {
+                    row = row.child(self.text[line_start..cursor].to_string());
+                }
+                row = row.child(
+                    div()
+                        .w(px(1.5))
+                        .h(px(14.0))
+                        .bg(hsla(t.editor_fg)),
+                );
+                if cursor < line_end {
+                    row = row.child(self.text[cursor..line_end].to_string());
+                }
+            } else if !raw_line.is_empty() {
+                row = row.child(raw_line.to_string());
+            } else {
+                row = row.child(" ");
+            }
+
+            col = col.child(row);
+            line_start = line_end + 1;
+        }
+
+        col
+    }
+
     pub fn insert(&mut self, s: &str) {
+        self.delete_selection();
         let c = self.clamped_cursor();
         self.text.insert_str(c, s);
         self.cursor = c + s.len();
     }
 
+    #[cfg(test)]
     pub fn move_left(&mut self) {
+        self.move_left_ext(false);
+    }
+
+    pub fn move_left_ext(&mut self, extend: bool) {
+        if !extend {
+            if let Some((start, _)) = self.selection_range() {
+                self.cursor = start;
+                self.selection_anchor = None;
+                return;
+            }
+        }
+        self.prepare_move(extend);
         let c = self.clamped_cursor();
         if let Some((prev, _)) = self.text[..c].char_indices().next_back() {
             self.cursor = prev;
         }
     }
 
+    #[cfg(test)]
     pub fn move_right(&mut self) {
+        self.move_right_ext(false);
+    }
+
+    pub fn move_right_ext(&mut self, extend: bool) {
+        if !extend {
+            if let Some((_, end)) = self.selection_range() {
+                self.cursor = end;
+                self.selection_anchor = None;
+                return;
+            }
+        }
+        self.prepare_move(extend);
         let c = self.clamped_cursor();
         if let Some(ch) = self.text[c..].chars().next() {
             self.cursor = c + ch.len_utf8();
@@ -70,6 +209,11 @@ impl CommitInput {
     }
 
     pub fn move_word_left(&mut self) {
+        self.move_word_left_ext(false);
+    }
+
+    pub fn move_word_left_ext(&mut self, extend: bool) {
+        self.prepare_move(extend);
         let mut c = self.clamped_cursor();
         let bytes = &self.text[..c];
         let mut chars = bytes.char_indices().rev().peekable();
@@ -90,7 +234,13 @@ impl CommitInput {
         self.cursor = c;
     }
 
+    #[cfg(test)]
     pub fn move_word_right(&mut self) {
+        self.move_word_right_ext(false);
+    }
+
+    pub fn move_word_right_ext(&mut self, extend: bool) {
+        self.prepare_move(extend);
         let base = self.clamped_cursor();
         let rest = &self.text[base..];
         let mut offset = 0;
@@ -114,7 +264,13 @@ impl CommitInput {
         self.cursor = base + offset;
     }
 
+    #[cfg(test)]
     pub fn move_home(&mut self, whole_text: bool) {
+        self.move_home_ext(whole_text, false);
+    }
+
+    pub fn move_home_ext(&mut self, whole_text: bool, extend: bool) {
+        self.prepare_move(extend);
         if whole_text {
             self.cursor = 0;
             return;
@@ -123,7 +279,13 @@ impl CommitInput {
         self.cursor = self.text[..c].rfind('\n').map_or(0, |nl| nl + 1);
     }
 
+    #[cfg(test)]
     pub fn move_end(&mut self, whole_text: bool) {
+        self.move_end_ext(whole_text, false);
+    }
+
+    pub fn move_end_ext(&mut self, whole_text: bool, extend: bool) {
+        self.prepare_move(extend);
         if whole_text {
             self.cursor = self.text.len();
             return;
@@ -134,7 +296,13 @@ impl CommitInput {
             .map_or(self.text.len(), |rel| c + rel);
     }
 
+    #[cfg(test)]
     pub fn move_up(&mut self) {
+        self.move_up_ext(false);
+    }
+
+    pub fn move_up_ext(&mut self, extend: bool) {
+        self.prepare_move(extend);
         let c = self.clamped_cursor();
         let line_start = self.text[..c].rfind('\n').map_or(0, |nl| nl + 1);
         if line_start == 0 {
@@ -152,7 +320,13 @@ impl CommitInput {
         self.cursor = prev_start + rel;
     }
 
+    #[cfg(test)]
     pub fn move_down(&mut self) {
+        self.move_down_ext(false);
+    }
+
+    pub fn move_down_ext(&mut self, extend: bool) {
+        self.prepare_move(extend);
         let c = self.clamped_cursor();
         let line_start = self.text[..c].rfind('\n').map_or(0, |nl| nl + 1);
         let Some(nl_rel) = self.text[c..].find('\n') else {
@@ -173,6 +347,9 @@ impl CommitInput {
     }
 
     pub fn backspace(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
         let c = self.clamped_cursor();
         if let Some((prev, _)) = self.text[..c].char_indices().next_back() {
             self.text.drain(prev..c);
@@ -181,6 +358,9 @@ impl CommitInput {
     }
 
     pub fn backspace_word(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
         let end = self.clamped_cursor();
         self.move_word_left();
         let start = self.clamped_cursor();
@@ -191,6 +371,9 @@ impl CommitInput {
     }
 
     pub fn delete(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
         let c = self.clamped_cursor();
         if let Some(ch) = self.text[c..].chars().next() {
             self.text.drain(c..c + ch.len_utf8());
@@ -320,12 +503,41 @@ impl Workbench {
     ) -> bool {
         let mods = event.keystroke.modifiers;
         let key = event.keystroke.key.as_str();
+        let cmd = mods.control || mods.platform;
 
-        if mods.control && key == "enter" {
+        if cmd && !mods.alt && key == "enter" {
             self.commit_git_repo(self.active_git_repo, cx);
             return true;
         }
-        if mods.control && !mods.alt && !mods.platform && key.eq_ignore_ascii_case("v") {
+        if cmd && !mods.alt && key.eq_ignore_ascii_case("a") {
+            if let Some(state) = self.git_repos.get_mut(self.active_git_repo) {
+                state.commit_msg.select_all();
+                cx.notify();
+            }
+            return true;
+        }
+        if cmd && !mods.alt && key.eq_ignore_ascii_case("c") {
+            if let Some(text) = self
+                .git_repos
+                .get(self.active_git_repo)
+                .and_then(|state| state.commit_msg.selected_text())
+                .map(str::to_string)
+            {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
+            return true;
+        }
+        if cmd && !mods.alt && key.eq_ignore_ascii_case("x") {
+            if let Some(state) = self.git_repos.get_mut(self.active_git_repo) {
+                if let Some(text) = state.commit_msg.selected_text().map(str::to_string) {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    state.commit_msg.delete_selection();
+                    cx.notify();
+                }
+            }
+            return true;
+        }
+        if cmd && !mods.alt && key.eq_ignore_ascii_case("v") {
             if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
                 let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
                 if let Some(state) = self.git_repos.get_mut(self.active_git_repo) {
@@ -350,39 +562,39 @@ impl Workbench {
         match key {
             "left" if !mods.alt && !mods.platform => {
                 if mods.control {
-                    input.move_word_left();
+                    input.move_word_left_ext(mods.shift);
                 } else {
-                    input.move_left();
+                    input.move_left_ext(mods.shift);
                 }
                 cx.notify();
                 true
             }
             "right" if !mods.alt && !mods.platform => {
                 if mods.control {
-                    input.move_word_right();
+                    input.move_word_right_ext(mods.shift);
                 } else {
-                    input.move_right();
+                    input.move_right_ext(mods.shift);
                 }
                 cx.notify();
                 true
             }
             "up" if !mods.control && !mods.alt && !mods.platform => {
-                input.move_up();
+                input.move_up_ext(mods.shift);
                 cx.notify();
                 true
             }
             "down" if !mods.control && !mods.alt && !mods.platform => {
-                input.move_down();
+                input.move_down_ext(mods.shift);
                 cx.notify();
                 true
             }
             "home" if !mods.alt && !mods.platform => {
-                input.move_home(mods.control);
+                input.move_home_ext(mods.control, mods.shift);
                 cx.notify();
                 true
             }
             "end" if !mods.alt && !mods.platform => {
-                input.move_end(mods.control);
+                input.move_end_ext(mods.control, mods.shift);
                 cx.notify();
                 true
             }
@@ -1366,13 +1578,11 @@ impl Workbench {
             // Commit box for this repo
             let commit_focused =
                 self.input_focus == InputFocus::GitCommit && self.active_git_repo == repo_idx;
-            let commit_display = if repo_state.commit_msg.is_empty() && !commit_focused {
-                "Message (Ctrl+Enter to commit)".to_string()
-            } else if commit_focused {
-                repo_state.commit_msg.display_with_cursor()
-            } else {
-                repo_state.commit_msg.text().to_string()
-            };
+            let commit_content = repo_state.commit_msg.render_multiline(
+                commit_focused,
+                "Message (Ctrl+Enter to commit)",
+                t,
+            );
             list = list.child(
                 div()
                     .id(("git-commit-input", repo_idx))
@@ -1391,11 +1601,7 @@ impl Workbench {
                         hsla(t.panel_border)
                     })
                     .text_size(px(12.0))
-                    .text_color(if repo_state.commit_msg.is_empty() && !commit_focused {
-                        hsla(t.muted_fg)
-                    } else {
-                        hsla(t.editor_fg)
-                    })
+                    .text_color(hsla(t.editor_fg))
                     .cursor(CursorStyle::IBeam)
                     .on_mouse_down(
                         MouseButton::Left,
@@ -1406,7 +1612,7 @@ impl Workbench {
                             cx.notify();
                         }),
                     )
-                    .child(commit_display),
+                    .child(commit_content),
             );
 
             let (commit_label, can_commit) = if !status.staged.is_empty() {
@@ -1849,5 +2055,31 @@ mod tests {
 
         input.clear();
         assert_eq!(input.display_with_cursor(), "|");
+    }
+
+    #[test]
+    fn commit_input_selection_copy_cut_and_replace() {
+        let mut input = CommitInput::default();
+        input.insert("feat: título\ncuerpo");
+
+        input.select_all();
+        assert_eq!(input.selected_text(), Some("feat: título\ncuerpo"));
+
+        input.insert("fix: nuevo");
+        assert_eq!(input.text(), "fix: nuevo");
+        assert_eq!(input.selected_text(), None);
+
+        input.move_word_left_ext(true);
+        assert_eq!(input.selected_text(), Some("nuevo"));
+
+        assert!(input.delete_selection());
+        assert_eq!(input.text(), "fix: ");
+        assert_eq!(input.selected_text(), None);
+
+        input.move_left_ext(true);
+        input.move_left_ext(true);
+        assert_eq!(input.selected_text(), Some(": "));
+        input.backspace();
+        assert_eq!(input.text(), "fix");
     }
 }

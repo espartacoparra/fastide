@@ -15,13 +15,65 @@ use theme::Theme;
 
 use super::expand_folder_query;
 use super::layout::{LayoutConfig, LayoutPreset};
+use super::text_input::TextInputOutcome;
 use super::{spawn_new_window, PaletteMode, PendingRootAction, Workbench};
 use crate::icons;
 use crate::theme::hsla;
 
 impl Workbench {
+    pub(super) fn invalidate_quick_open_index(&mut self, cx: &mut Context<Self>) {
+        self.quick_open_index_dirty = true;
+        if self.palette_open && self.palette_mode == PaletteMode::QuickOpen {
+            self.refresh_quick_open_index(cx);
+        }
+    }
+
+    pub(super) fn refresh_quick_open_index(&mut self, cx: &mut Context<Self>) {
+        let Some(tree) = &self.file_tree else {
+            self.quick_open_files.clear();
+            self.quick_open_index_dirty = false;
+            self.quick_open_indexing = false;
+            return;
+        };
+        let roots = tree.roots().to_vec();
+        self.quick_open_index_gen = self.quick_open_index_gen.wrapping_add(1);
+        let gen = self.quick_open_index_gen;
+        self.quick_open_index_dirty = false;
+        self.quick_open_indexing = true;
+        cx.spawn(async move |this, cx| {
+            let files = cx
+                .background_executor()
+                .spawn(async move {
+                    workspace::list_files_for_roots(&roots, workspace::QUICK_OPEN_FILE_LIMIT)
+                })
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                if wb.quick_open_index_gen != gen {
+                    return;
+                }
+                wb.quick_open_files = files;
+                wb.quick_open_indexing = false;
+                if wb.palette_open && wb.palette_mode == PaletteMode::QuickOpen {
+                    let count = wb.quick_open_matches().len();
+                    if wb.palette_selected >= count {
+                        wb.palette_selected = 0;
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn quick_open_matches(&self) -> Vec<(String, PathBuf)> {
+        let Some(tree) = &self.file_tree else {
+            return Vec::new();
+        };
+        tree.search_files_in(&self.quick_open_files, self.palette_query.as_str(), 12)
+    }
+
     fn filtered_branches(&self) -> Vec<&String> {
-        let q = self.palette_query.trim().to_ascii_lowercase();
+        let q = self.palette_query.as_str().trim().to_ascii_lowercase();
         self.branch_items
             .iter()
             .filter(|b| q.is_empty() || b.to_ascii_lowercase().contains(&q))
@@ -30,7 +82,7 @@ impl Workbench {
     }
 
     fn filtered_history(&self) -> Vec<git::CommitEntry> {
-        let q = self.palette_query.trim().to_ascii_lowercase();
+        let q = self.palette_query.as_str().trim().to_ascii_lowercase();
         self.history_items
             .iter()
             .filter(|c| {
@@ -60,7 +112,7 @@ impl Workbench {
     }
 
     fn filtered_themes(&self) -> Vec<Theme> {
-        let q = self.palette_query.trim().to_ascii_lowercase();
+        let q = self.palette_query.as_str().trim().to_ascii_lowercase();
         self.all_themes()
             .into_iter()
             .filter(|t| q.is_empty() || t.name.to_ascii_lowercase().contains(&q))
@@ -106,6 +158,12 @@ impl Workbench {
             0
         };
         self.resolver.clear();
+        if mode == PaletteMode::QuickOpen
+            && (self.quick_open_index_dirty || self.quick_open_files.is_empty())
+            && !self.quick_open_indexing
+        {
+            self.refresh_quick_open_index(cx);
+        }
         window.focus(&self.focus_handle, cx);
         cx.notify();
     }
@@ -173,7 +231,7 @@ impl Workbench {
         }
         self.palette_folder_gen = self.palette_folder_gen.wrapping_add(1);
         let gen = self.palette_folder_gen;
-        let query = self.palette_query.clone();
+        let query = self.palette_query.as_str().to_string();
         cx.spawn(async move |this, cx| {
             let (dirs, is_dir) = cx
                 .background_executor()
@@ -198,7 +256,7 @@ impl Workbench {
     }
 
     fn filtered_workspace_roots(&self) -> Vec<PathBuf> {
-        let q = self.palette_query.trim().to_ascii_lowercase();
+        let q = self.palette_query.as_str().trim().to_ascii_lowercase();
         let Some(tree) = &self.file_tree else {
             return Vec::new();
         };
@@ -213,7 +271,7 @@ impl Workbench {
         let Some(tree) = &self.file_tree else {
             return Vec::new();
         };
-        let q = self.palette_query.trim().to_ascii_lowercase();
+        let q = self.palette_query.as_str().trim().to_ascii_lowercase();
         tree.list_dirs(200)
             .into_iter()
             .filter(|(label, _)| q.is_empty() || label.to_ascii_lowercase().contains(&q))
@@ -254,28 +312,33 @@ impl Workbench {
             {
                 let matches = self.open_folder_matches();
                 if let Some(chosen) = matches.get(self.palette_selected) {
-                    self.palette_query =
-                        format!("{}{}", chosen.display(), std::path::MAIN_SEPARATOR);
+                    self.palette_query
+                        .set_text(format!("{}{}", chosen.display(), std::path::MAIN_SEPARATOR));
                     self.palette_selected = 0;
                     self.refresh_folder_matches(cx);
                     cx.notify();
                 }
             }
             "enter" => self.confirm_palette_selection(window, cx),
-            _ => {
-                if Self::handle_simple_text_input(&mut self.palette_query, event) == Some("changed")
-                {
+            _ => match self.palette_query.handle_key(event, cx) {
+                TextInputOutcome::Changed => {
                     self.palette_selected = 0;
                     self.preview_selected_theme(cx);
                     self.refresh_folder_matches(cx);
                     cx.notify();
                 }
-            }
+                TextInputOutcome::Handled => cx.notify(),
+                TextInputOutcome::Escape => self.close_palette(window, cx),
+                TextInputOutcome::Enter | TextInputOutcome::EnterBackward => {
+                    self.confirm_palette_selection(window, cx);
+                }
+                TextInputOutcome::Tab | TextInputOutcome::Ignored => {}
+            },
         }
     }
 
     fn filtered_completions(&self) -> Vec<&CompletionItem> {
-        let q = self.palette_query.trim().to_ascii_lowercase();
+        let q = self.palette_query.as_str().trim().to_ascii_lowercase();
         let mut matches: Vec<&CompletionItem> = if q.is_empty() {
             self.completion_items.iter().collect()
         } else {
@@ -296,7 +359,7 @@ impl Workbench {
     }
 
     fn filtered_symbols(&self) -> Vec<&DocumentSymbol> {
-        let q = self.palette_query.trim().to_ascii_lowercase();
+        let q = self.palette_query.as_str().trim().to_ascii_lowercase();
         self.symbol_items
             .iter()
             .filter(|s| q.is_empty() || s.name.to_ascii_lowercase().contains(&q))
@@ -305,7 +368,7 @@ impl Workbench {
     }
 
     fn filtered_problems(&self) -> Vec<&(PathBuf, Diagnostic)> {
-        let q = self.palette_query.trim().to_ascii_lowercase();
+        let q = self.palette_query.as_str().trim().to_ascii_lowercase();
         self.problem_items
             .iter()
             .filter(|(p, d)| {
@@ -319,12 +382,12 @@ impl Workbench {
 
     fn palette_item_count(&self) -> usize {
         match self.palette_mode {
-            PaletteMode::Commands => self.commands.search(&self.palette_query).len().min(12),
-            PaletteMode::QuickOpen => self
-                .file_tree
-                .as_ref()
-                .map(|t| t.search_files(&self.palette_query, 12).len())
-                .unwrap_or(0),
+            PaletteMode::Commands => self
+                .commands
+                .search(self.palette_query.as_str())
+                .len()
+                .min(12),
+            PaletteMode::QuickOpen => self.quick_open_matches().len(),
             PaletteMode::GoToLine | PaletteMode::RenameSymbol => 0,
             PaletteMode::GoToSymbol => self.filtered_symbols().len(),
             PaletteMode::Problems => self.filtered_problems().len(),
@@ -349,7 +412,7 @@ impl Workbench {
     fn confirm_palette_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.palette_mode {
             PaletteMode::Commands => {
-                let matches = self.commands.search(&self.palette_query);
+                let matches = self.commands.search(self.palette_query.as_str());
                 let chosen = matches.get(self.palette_selected).map(|m| m.id.to_string());
                 self.close_palette(window, cx);
                 if let Some(cmd_id) = chosen {
@@ -357,18 +420,17 @@ impl Workbench {
                 }
             }
             PaletteMode::QuickOpen => {
-                let chosen = self.file_tree.as_ref().and_then(|t| {
-                    t.search_files(&self.palette_query, 12)
-                        .get(self.palette_selected)
-                        .map(|(_, path)| path.clone())
-                });
+                let chosen = self
+                    .quick_open_matches()
+                    .get(self.palette_selected)
+                    .map(|(_, path)| path.clone());
                 self.close_palette(window, cx);
                 if let Some(path) = chosen {
                     self.open_or_focus_file(path, window, cx);
                 }
             }
             PaletteMode::GoToLine => {
-                let (line, col) = parse_line_col(&self.palette_query);
+                let (line, col) = parse_line_col(self.palette_query.as_str());
                 self.close_palette(window, cx);
                 if let Some(line) = line {
                     self.with_active_editor(window, cx, |e, w, cx| e.goto_line(line, col, w, cx));
@@ -385,7 +447,7 @@ impl Workbench {
                 }
             }
             PaletteMode::RenameSymbol => {
-                let new_name = self.palette_query.trim().to_string();
+                let new_name = self.palette_query.as_str().trim().to_string();
                 self.close_palette(window, cx);
                 if !new_name.is_empty() {
                     let mut lsp_files = 0usize;
@@ -458,7 +520,7 @@ impl Workbench {
             PaletteMode::OpenFolder | PaletteMode::OpenFolderNewWindow | PaletteMode::AddFolder => {
                 let is_add = self.palette_mode == PaletteMode::AddFolder;
                 let is_new_win = self.palette_mode == PaletteMode::OpenFolderNewWindow;
-                let expanded = expand_folder_query(&self.palette_query);
+                let expanded = expand_folder_query(self.palette_query.as_str());
                 let target = if expanded.is_dir() {
                     Some(expanded)
                 } else {
@@ -466,7 +528,7 @@ impl Workbench {
                         .get(self.palette_selected)
                         .cloned()
                 };
-                let typed = self.palette_query.trim().to_string();
+                let typed = self.palette_query.as_str().trim().to_string();
                 self.close_palette(window, cx);
                 match target {
                     Some(dir) if is_new_win => {
@@ -518,8 +580,8 @@ impl Workbench {
                 }
             }
             PaletteMode::SaveAs => {
-                let target = expand_folder_query(&self.palette_query);
-                let typed = self.palette_query.trim().to_string();
+                let target = expand_folder_query(self.palette_query.as_str());
+                let typed = self.palette_query.as_str().trim().to_string();
                 self.close_palette(window, cx);
                 if typed.is_empty() || target.is_dir() {
                     self.notice = Some("Enter a file path (not a directory) to save".to_string());
@@ -531,6 +593,7 @@ impl Workbench {
                             tree.refresh();
                             self.clamp_explorer_scroll();
                         }
+                        self.invalidate_quick_open_index(cx);
                         self.refresh_active_editor_decorations(cx);
                         self.sync_title(window, cx);
                         self.save_session(cx);
@@ -591,7 +654,7 @@ impl Workbench {
                 }
             }
             PaletteMode::GitCreateBranch => {
-                let name = self.palette_query.trim().to_string();
+                let name = self.palette_query.as_str().trim().to_string();
                 self.close_palette(window, cx);
                 if let Some(state) = self.git_repos.get(self.active_git_repo) {
                     let res = state.repo.create_branch(&name);
@@ -698,12 +761,6 @@ impl Workbench {
             PaletteMode::KeymapPreset => ("", "Select Keybinding Map (Enter to apply)..."),
             PaletteMode::Completion => ("", "LSP Completions (Enter to insert)..."),
         };
-        let query_display = if self.palette_query.is_empty() {
-            placeholder.to_string()
-        } else {
-            format!("{prefix}{}", self.palette_query)
-        };
-
         let mut list = div()
             .id("palette-list")
             .flex()
@@ -713,7 +770,7 @@ impl Workbench {
 
         match self.palette_mode {
             PaletteMode::Commands => {
-                let matches = self.commands.search(&self.palette_query);
+                let matches = self.commands.search(self.palette_query.as_str());
                 for (idx, meta) in matches.iter().take(12).enumerate() {
                     let selected = idx == self.palette_selected;
                     let shortcut = self
@@ -755,43 +812,65 @@ impl Workbench {
                 }
             }
             PaletteMode::QuickOpen => {
-                if let Some(tree) = &self.file_tree {
-                    let matches = tree.search_files(&self.palette_query, 12);
+                let matches = self.quick_open_matches();
+                if matches.is_empty() && self.quick_open_indexing {
+                    list = list.child(
+                        div()
+                            .px(px(12.0))
+                            .py(px(8.0))
+                            .text_size(px(12.0))
+                            .text_color(hsla(t.muted_fg))
+                            .child("Indexing workspace files..."),
+                    );
+                } else {
                     for (idx, (rel, path)) in matches.into_iter().enumerate() {
                         let selected = idx == self.palette_selected;
                         let icon = workspace::icon_for_path(&path, false, false);
-                        list = list.child(
-                            div()
-                                .id(("palette-file", idx))
-                                .px(px(12.0))
-                                .py(px(6.0))
-                                .flex()
-                                .items_center()
-                                .gap(px(8.0))
-                                .cursor(CursorStyle::PointingHand)
-                                .bg(if selected {
-                                    hsla(t.palette_selected_bg)
-                                } else {
-                                    hsla(t.palette_bg)
-                                })
-                                .text_size(px(13.0))
-                                .text_color(hsla(t.editor_fg))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _e, w, cx| {
-                                        this.close_palette(w, cx);
-                                        this.open_or_focus_file(path.clone(), w, cx);
-                                    }),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(20.0))
-                                        .text_size(px(10.0))
-                                        .text_color(rgb(icon.color))
-                                        .child(icon.badge),
-                                )
-                                .child(rel),
-                        );
+                        let (file_name, dir_opt) = split_quick_open_display(&rel);
+                        let mut row = div()
+                            .id(("palette-file", idx))
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .cursor(CursorStyle::PointingHand)
+                            .bg(if selected {
+                                hsla(t.palette_selected_bg)
+                            } else {
+                                hsla(t.palette_bg)
+                            })
+                            .text_size(px(13.0))
+                            .text_color(hsla(t.editor_fg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _e, w, cx| {
+                                    this.close_palette(w, cx);
+                                    this.open_or_focus_file(path.clone(), w, cx);
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .w(px(20.0))
+                                    .flex_shrink_0()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(icon.color))
+                                    .child(icon.badge),
+                            )
+                            .child(div().flex_shrink_0().child(file_name.to_string()));
+
+                        if let Some(dir) = dir_opt {
+                            row = row.child(
+                                div()
+                                    .flex_1()
+                                    .overflow_hidden()
+                                    .text_size(px(11.0))
+                                    .text_color(hsla(t.muted_fg))
+                                    .child(dir.to_string()),
+                            );
+                        }
+
+                        list = list.child(row);
                     }
                 }
             }
@@ -958,7 +1037,8 @@ impl Workbench {
                         )),
                 );
                 if self.palette_mode == PaletteMode::SaveAs {
-                    if !self.palette_query.trim().is_empty() && !self.palette_query_is_dir {
+                    if !self.palette_query.as_str().trim().is_empty() && !self.palette_query_is_dir
+                    {
                         list = list.child(
                             div()
                                 .px(px(12.0))
@@ -967,7 +1047,7 @@ impl Workbench {
                                 .text_color(rgb(0x89d185))
                                 .child(format!(
                                     "Press Enter to save as {}",
-                                    self.palette_query.trim()
+                                    self.palette_query.as_str().trim()
                                 )),
                         );
                     }
@@ -980,7 +1060,7 @@ impl Workbench {
                             .text_color(rgb(0x89d185))
                             .child(format!(
                                 "Press Enter to {verb} {}",
-                                self.palette_query.trim()
+                                self.palette_query.as_str().trim()
                             )),
                     );
                 }
@@ -1007,8 +1087,11 @@ impl Workbench {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _e, _w, cx| {
-                                    this.palette_query =
-                                        format!("{}{}", browse_target, std::path::MAIN_SEPARATOR);
+                                    this.palette_query.set_text(format!(
+                                        "{}{}",
+                                        browse_target,
+                                        std::path::MAIN_SEPARATOR
+                                    ));
                                     this.palette_selected = 0;
                                     this.refresh_folder_matches(cx);
                                     cx.notify();
@@ -1493,6 +1576,37 @@ impl Workbench {
             }
         }
 
+        let mut input_row = div()
+            .m(px(8.0))
+            .px(px(10.0))
+            .py(px(6.0))
+            .flex()
+            .items_center()
+            .bg(hsla(t.palette_input_bg))
+            .text_size(px(13.0))
+            .cursor(CursorStyle::IBeam);
+        if !prefix.is_empty() && !self.palette_query.is_empty() {
+            input_row = input_row.child(
+                div()
+                    .flex_shrink_0()
+                    .text_color(hsla(t.muted_fg))
+                    .child(prefix),
+            );
+        }
+        input_row = input_row.child(
+            div()
+                .flex_1()
+                .overflow_hidden()
+                .child(self.palette_query.render_inline(
+                    true,
+                    placeholder,
+                    hsla(t.editor_fg),
+                    hsla(t.muted_fg),
+                    hsla(t.selection_bg),
+                    hsla(t.editor_fg),
+                )),
+        );
+
         div()
             .absolute()
             .top(px(40.0))
@@ -1508,22 +1622,26 @@ impl Workbench {
                     .border_color(hsla(t.palette_border))
                     .flex()
                     .flex_col()
-                    .child(
-                        div()
-                            .m(px(8.0))
-                            .px(px(10.0))
-                            .py(px(6.0))
-                            .bg(hsla(t.palette_input_bg))
-                            .text_size(px(13.0))
-                            .text_color(if self.palette_query.is_empty() {
-                                hsla(t.muted_fg)
-                            } else {
-                                hsla(t.editor_fg)
-                            })
-                            .child(query_display),
-                    )
+                    .child(input_row)
                     .child(list),
             )
+    }
+}
+
+/// Splits a workspace-relative path into `(file_name, Option<dir_path>)` so
+/// Quick Open displays the filename first and its parent directory after.
+fn split_quick_open_display(rel: &str) -> (&str, Option<&str>) {
+    match rel.rfind(['/', '\\']) {
+        Some(idx) => {
+            let dir = &rel[..idx];
+            let name = &rel[idx + 1..];
+            if dir.is_empty() {
+                (name, None)
+            } else {
+                (name, Some(dir))
+            }
+        }
+        None => (rel, None),
     }
 }
 
@@ -1655,5 +1773,18 @@ mod tests {
         assert_eq!(parse_line_col(":7"), (Some(7), 1));
         assert_eq!(parse_line_col(" 9:x "), (Some(9), 1));
         assert_eq!(parse_line_col("abc"), (None, 1));
+    }
+
+    #[test]
+    fn split_quick_open_display_handles_unix_windows_and_root_paths() {
+        assert_eq!(
+            split_quick_open_display("crates/app/src/workbench/palette.rs"),
+            ("palette.rs", Some("crates/app/src/workbench"))
+        );
+        assert_eq!(
+            split_quick_open_display(r"crates\app\src\main.rs"),
+            ("main.rs", Some(r"crates\app\src"))
+        );
+        assert_eq!(split_quick_open_display("Cargo.toml"), ("Cargo.toml", None));
     }
 }

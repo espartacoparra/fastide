@@ -125,10 +125,21 @@ pub(super) enum PendingRootAction {
 
 #[derive(Debug, Clone)]
 enum ExplorerPrompt {
-    NewFile { parent: PathBuf, value: String },
-    NewFolder { parent: PathBuf, value: String },
-    Rename { target: PathBuf, value: String },
-    ImportTheme { value: String },
+    NewFile {
+        parent: PathBuf,
+        value: TextInputState,
+    },
+    NewFolder {
+        parent: PathBuf,
+        value: TextInputState,
+    },
+    Rename {
+        target: PathBuf,
+        value: TextInputState,
+    },
+    ImportTheme {
+        value: TextInputState,
+    },
 }
 
 /// Top-level menu-bar entries, mirroring VS Code's classic menu layout.
@@ -503,11 +514,15 @@ pub struct Workbench {
     resizing: Option<ResizeDrag>,
     palette_open: bool,
     palette_mode: PaletteMode,
-    palette_query: String,
+    palette_query: TextInputState,
     palette_selected: usize,
     palette_folder_matches: Vec<PathBuf>,
     palette_folder_gen: u64,
     palette_query_is_dir: bool,
+    quick_open_files: Vec<PathBuf>,
+    quick_open_index_gen: u64,
+    quick_open_index_dirty: bool,
+    quick_open_indexing: bool,
     active_menu: Option<MenuId>,
     layout: LayoutConfig,
     layout_before_preview: Option<(LayoutConfig, bool, bool, bool)>,
@@ -804,6 +819,7 @@ impl Workbench {
                                 tree.refresh();
                                 wb.clamp_explorer_scroll();
                             }
+                            wb.invalidate_quick_open_index(cx);
                             if any_overflow {
                                 wb.refresh_git(cx);
                             } else {
@@ -916,11 +932,15 @@ impl Workbench {
             resizing: None,
             palette_open: false,
             palette_mode: PaletteMode::Commands,
-            palette_query: String::new(),
+            palette_query: TextInputState::new(),
             palette_selected: 0,
             palette_folder_matches: Vec::new(),
             palette_folder_gen: 0,
             palette_query_is_dir: false,
+            quick_open_files: Vec::new(),
+            quick_open_index_gen: 0,
+            quick_open_index_dirty: true,
+            quick_open_indexing: false,
             active_menu: None,
             layout: saved_session.layout,
             layout_before_preview: None,
@@ -946,6 +966,7 @@ impl Workbench {
             for extra in extras {
                 wb.start_background_extra_root_load(extra.clone(), cx);
             }
+            wb.refresh_quick_open_index(cx);
         }
         wb.refresh_active_editor_decorations(cx);
         wb.sync_title(window, cx);
@@ -2019,6 +2040,8 @@ impl Workbench {
         .detach();
 
         self.start_background_workspace_load(root, cx);
+        self.quick_open_files.clear();
+        self.refresh_quick_open_index(cx);
 
         let editor = cx.new(|cx| EditorView::new(None, window, cx));
         self.tabs.push(editor.clone());
@@ -2041,6 +2064,7 @@ impl Workbench {
             match tree.add_root(&root) {
                 Ok(true) => {
                     self.start_background_extra_root_load(root.clone(), cx);
+                    self.invalidate_quick_open_index(cx);
                     self.left_open = true;
                     self.left_panel = LeftPanel::Explorer;
                     self.clamp_explorer_scroll();
@@ -2090,7 +2114,7 @@ impl Workbench {
                 self.start_explorer_prompt(
                     ExplorerPrompt::NewFile {
                         parent: root,
-                        value: String::new(),
+                        value: TextInputState::new(),
                     },
                     window,
                     cx,
@@ -2100,7 +2124,7 @@ impl Workbench {
                 self.start_explorer_prompt(
                     ExplorerPrompt::NewFolder {
                         parent: root,
-                        value: String::new(),
+                        value: TextInputState::new(),
                     },
                     window,
                     cx,
@@ -2278,7 +2302,7 @@ impl Workbench {
                 this.start_explorer_prompt(
                     ExplorerPrompt::NewFile {
                         parent: nf_dir.clone(),
-                        value: String::new(),
+                        value: TextInputState::new(),
                     },
                     w,
                     cx,
@@ -2294,7 +2318,7 @@ impl Workbench {
                     this.start_explorer_prompt(
                         ExplorerPrompt::NewFolder {
                             parent: nd_dir.clone(),
-                            value: String::new(),
+                            value: TextInputState::new(),
                         },
                         w,
                         cx,
@@ -2377,7 +2401,7 @@ impl Workbench {
                     this.start_explorer_prompt(
                         ExplorerPrompt::Rename {
                             target: ren_p.clone(),
-                            value: ren_name.clone(),
+                            value: TextInputState::from_text(ren_name.clone()),
                         },
                         w,
                         cx,
@@ -2587,6 +2611,7 @@ impl Workbench {
         }
         self.watchers.retain(|w| w.root() != root);
         self.watchers.shrink_to_fit();
+        self.invalidate_quick_open_index(cx);
         self.git_repos.retain(|r| !r.repo.root().starts_with(root));
         self.git_repos.shrink_to_fit();
         if self.active_git_repo >= self.git_repos.len() {
@@ -2618,7 +2643,7 @@ impl Workbench {
             return;
         };
         if let ExplorerPrompt::ImportTheme { value } = prompt {
-            self.import_theme_from_input(&value, cx);
+            self.import_theme_from_input(value.as_str(), cx);
             self.focus_active_editor(window, cx);
             cx.notify();
             return;
@@ -2628,34 +2653,41 @@ impl Workbench {
         };
         let mut changed_paths = Vec::new();
         match prompt {
-            ExplorerPrompt::NewFile { parent, value } => match tree.create_file(&parent, &value) {
-                Ok(path) => {
-                    changed_paths.push(path.clone());
-                    self.selected_tree_path = Some(path.clone());
-                    self.open_or_focus_file(path, window, cx);
+            ExplorerPrompt::NewFile { parent, value } => {
+                match tree.create_file(&parent, value.as_str()) {
+                    Ok(path) => {
+                        changed_paths.push(path.clone());
+                        self.selected_tree_path = Some(path.clone());
+                        self.open_or_focus_file(path, window, cx);
+                    }
+                    Err(err) => self.notice = Some(format!("New file failed: {err}")),
                 }
-                Err(err) => self.notice = Some(format!("New file failed: {err}")),
-            },
-            ExplorerPrompt::NewFolder { parent, value } => match tree.create_dir(&parent, &value) {
-                Ok(path) => {
-                    tree.expand_dir(&path);
-                    changed_paths.push(path.clone());
-                    self.selected_tree_path = Some(path);
+            }
+            ExplorerPrompt::NewFolder { parent, value } => {
+                match tree.create_dir(&parent, value.as_str()) {
+                    Ok(path) => {
+                        tree.expand_dir(&path);
+                        changed_paths.push(path.clone());
+                        self.selected_tree_path = Some(path);
+                    }
+                    Err(err) => self.notice = Some(format!("New folder failed: {err}")),
                 }
-                Err(err) => self.notice = Some(format!("New folder failed: {err}")),
-            },
-            ExplorerPrompt::Rename { target, value } => match tree.rename(&target, &value) {
-                Ok(new_path) => {
-                    changed_paths.push(target);
-                    changed_paths.push(new_path.clone());
-                    self.selected_tree_path = Some(new_path);
+            }
+            ExplorerPrompt::Rename { target, value } => {
+                match tree.rename(&target, value.as_str()) {
+                    Ok(new_path) => {
+                        changed_paths.push(target);
+                        changed_paths.push(new_path.clone());
+                        self.selected_tree_path = Some(new_path);
+                    }
+                    Err(err) => self.notice = Some(format!("Rename failed: {err}")),
                 }
-                Err(err) => self.notice = Some(format!("Rename failed: {err}")),
-            },
+            }
             ExplorerPrompt::ImportTheme { .. } => unreachable!(),
         }
         self.clamp_explorer_scroll();
         if !changed_paths.is_empty() {
+            self.invalidate_quick_open_index(cx);
             self.refresh_git_for_paths(&changed_paths, cx);
         }
         self.focus_active_editor(window, cx);
@@ -2885,31 +2917,6 @@ impl Workbench {
         }
     }
 
-    fn handle_simple_text_input(target: &mut String, event: &KeyDownEvent) -> Option<&'static str> {
-        match event.keystroke.key.as_str() {
-            "escape" => Some("escape"),
-            "enter" => Some("enter"),
-            "backspace" => {
-                target.pop();
-                Some("changed")
-            }
-            _ => {
-                if !event.keystroke.modifiers.control
-                    && !event.keystroke.modifiers.alt
-                    && !event.keystroke.modifiers.platform
-                {
-                    if let Some(ch) = &event.keystroke.key_char {
-                        if !ch.chars().all(char::is_control) {
-                            target.push_str(ch);
-                            return Some("changed");
-                        }
-                    }
-                }
-                None
-            }
-        }
-    }
-
     fn handle_explorer_prompt_key(
         &mut self,
         event: &KeyDownEvent,
@@ -2919,15 +2926,17 @@ impl Workbench {
         let Some(p) = &mut self.explorer_prompt else {
             return;
         };
-        match Self::handle_simple_text_input(prompt_value_mut(p), event) {
-            Some("escape") => {
+        match prompt_value_mut(p).handle_key(event, cx) {
+            TextInputOutcome::Escape => {
                 self.explorer_prompt = None;
                 self.focus_active_editor(window, cx);
                 cx.notify();
             }
-            Some("enter") => self.confirm_explorer_prompt(window, cx),
-            Some("changed") => cx.notify(),
-            _ => {}
+            TextInputOutcome::Enter | TextInputOutcome::EnterBackward => {
+                self.confirm_explorer_prompt(window, cx);
+            }
+            TextInputOutcome::Changed | TextInputOutcome::Handled => cx.notify(),
+            TextInputOutcome::Tab | TextInputOutcome::Ignored => {}
         }
     }
 
@@ -3571,12 +3580,10 @@ impl Workbench {
             LeftPanel::Explorer => {
                 if let Some(prompt) = &self.explorer_prompt {
                     let (tag, val) = match prompt {
-                        ExplorerPrompt::NewFile { value, .. } => ("New File:", value.as_str()),
-                        ExplorerPrompt::NewFolder { value, .. } => ("New Folder:", value.as_str()),
-                        ExplorerPrompt::Rename { value, .. } => ("Rename:", value.as_str()),
-                        ExplorerPrompt::ImportTheme { value } => {
-                            ("Theme (.vsix/.json):", value.as_str())
-                        }
+                        ExplorerPrompt::NewFile { value, .. } => ("New File:", value),
+                        ExplorerPrompt::NewFolder { value, .. } => ("New Folder:", value),
+                        ExplorerPrompt::Rename { value, .. } => ("Rename:", value),
+                        ExplorerPrompt::ImportTheme { value } => ("Theme (.vsix/.json):", value),
                     };
                     content = content.child(
                         div()
@@ -3584,12 +3591,28 @@ impl Workbench {
                             .mb(px(6.0))
                             .px(px(8.0))
                             .py(px(4.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
                             .bg(hsla(t.palette_input_bg))
                             .border_1()
                             .border_color(hsla(t.tab_active_top_border))
                             .text_size(px(12.0))
                             .text_color(hsla(t.editor_fg))
-                            .child(format!("{tag} {val}|")),
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_color(hsla(t.muted_fg))
+                                    .child(tag),
+                            )
+                            .child(div().flex_1().overflow_hidden().child(val.render_inline(
+                                true,
+                                "",
+                                hsla(t.editor_fg),
+                                hsla(t.muted_fg),
+                                hsla(t.selection_bg),
+                                hsla(t.editor_fg),
+                            ))),
                     );
                 }
 
@@ -3982,7 +4005,7 @@ impl Workbench {
                                 this.start_explorer_prompt(
                                     ExplorerPrompt::Rename {
                                         target,
-                                        value: current,
+                                        value: TextInputState::from_text(current),
                                     },
                                     w,
                                     cx,
@@ -4978,7 +5001,7 @@ impl Render for Workbench {
     }
 }
 
-fn prompt_value_mut(prompt: &mut ExplorerPrompt) -> &mut String {
+fn prompt_value_mut(prompt: &mut ExplorerPrompt) -> &mut TextInputState {
     match prompt {
         ExplorerPrompt::NewFile { value, .. }
         | ExplorerPrompt::NewFolder { value, .. }

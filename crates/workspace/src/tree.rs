@@ -1,13 +1,36 @@
 //! Lazy-loaded, virtualizable workspace file tree with CRUD operations.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::icons::{icon_for_path, FileIcon};
 
-const IGNORED_DIRS: &[&str] = &[".git", "target", "node_modules", ".codegraph"];
+pub const QUICK_OPEN_FILE_LIMIT: usize = 50_000;
+
+const IGNORED_DIRS: &[&str] = &[
+    ".git",
+    "target",
+    "node_modules",
+    ".codegraph",
+    "dist",
+    "build",
+    ".next",
+    ".nuxt",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".cache",
+    ".turbo",
+    ".parcel-cache",
+    "coverage",
+    ".svelte-kit",
+    ".output",
+    ".gradle",
+    "vendor",
+    ".idea",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchMatch {
@@ -127,19 +150,7 @@ impl FileTree {
     }
 
     pub fn relative_display(&self, path: &Path) -> String {
-        for root in &self.roots {
-            if let Ok(rel) = path.strip_prefix(root) {
-                if self.roots.len() > 1 {
-                    let prefix = root
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("workspace");
-                    return format!("{prefix}/{}", rel.to_string_lossy());
-                }
-                return rel.to_string_lossy().into_owned();
-            }
-        }
-        path.to_string_lossy().into_owned()
+        relative_display_for_roots(&self.roots, path)
     }
 
     /// Flat slice of currently visible rows (for virtualized rendering).
@@ -410,100 +421,29 @@ impl FileTree {
     }
 
     /// Recursively collects workspace file paths (skipping ignored build/VCS
-    /// folders and directory symlinks) up to `limit`, for `Ctrl+P` Quick Open.
+    /// folders, `.gitignore` matches, and directory symlinks) up to `limit`,
+    /// for `Ctrl+P` Quick Open.
     pub fn list_files(&self, limit: usize) -> Vec<PathBuf> {
-        const MAX_VISITED_DIRS: usize = 10_000;
-        let mut out = Vec::new();
-        let mut stack: Vec<PathBuf> = self.roots.iter().rev().cloned().collect();
-        let mut visited_dirs = 0usize;
-        while let Some(dir) = stack.pop() {
-            if visited_dirs >= MAX_VISITED_DIRS {
-                break;
-            }
-            visited_dirs += 1;
-            let Ok(rd) = fs::read_dir(&dir) else {
-                continue;
-            };
-            let mut subdirs = Vec::new();
-            let mut files = Vec::new();
-            for entry in rd.flatten() {
-                let Ok(ft) = entry.file_type() else {
-                    continue;
-                };
-                if ft.is_symlink() {
-                    continue;
-                }
-                let path = entry.path();
-                let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                if ft.is_dir() {
-                    if !IGNORED_DIRS.contains(&name) {
-                        subdirs.push(path);
-                    }
-                } else if ft.is_file() {
-                    files.push(path);
-                }
-            }
-            files.sort();
-            subdirs.sort();
-            for f in files {
-                out.push(f);
-                if out.len() >= limit {
-                    return out;
-                }
-            }
-            for d in subdirs.into_iter().rev() {
-                stack.push(d);
-            }
-        }
-        out
+        list_files_for_roots(&self.roots, limit)
+    }
+
+    /// Filters a pre-indexed list of workspace files for Quick Open (`Ctrl+P`)
+    /// using case-insensitive multi-term substring and fuzzy matching,
+    /// prioritizing filename matches over directory path matches.
+    pub fn search_files_in(
+        &self,
+        files: &[PathBuf],
+        query: &str,
+        limit: usize,
+    ) -> Vec<(String, PathBuf)> {
+        filter_indexed_files(&self.roots, files, query, limit)
     }
 
     /// Filters workspace files for Quick Open (`Ctrl+P`) using case-insensitive
-    /// multi-term substring matching against relative paths.
+    /// multi-term substring and fuzzy matching against relative paths.
     pub fn search_files(&self, query: &str, limit: usize) -> Vec<(String, PathBuf)> {
-        let files = self.list_files(2_000);
-        let trimmed = query.trim();
-        let terms: Vec<String> = trimmed
-            .split_whitespace()
-            .map(|t| t.to_lowercase())
-            .collect();
-
-        let mut matched: Vec<(u8, String, PathBuf)> = files
-            .into_iter()
-            .filter_map(|path| {
-                let rel = self.relative_display(&path);
-                if terms.is_empty() {
-                    return Some((0, rel, path));
-                }
-                let rel_lc = rel.to_lowercase();
-                if !terms.iter().all(|t| rel_lc.contains(t)) {
-                    return None;
-                }
-                let file_lc = path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or_default()
-                    .to_lowercase();
-                let q_lc = trimmed.to_lowercase();
-                let rank = if file_lc.starts_with(&q_lc) {
-                    0
-                } else if file_lc.contains(&q_lc) {
-                    1
-                } else {
-                    2
-                };
-                Some((rank, rel, path))
-            })
-            .collect();
-
-        matched.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        matched
-            .into_iter()
-            .take(limit)
-            .map(|(_, rel, path)| (rel, path))
-            .collect()
+        let files = self.list_files(QUICK_OPEN_FILE_LIMIT);
+        self.search_files_in(&files, query, limit)
     }
 
     /// Global case-insensitive text search across workspace files (skipping
@@ -824,6 +764,327 @@ fn validate_entry_name(name: &str) -> io::Result<&str> {
     Ok(trimmed)
 }
 
+pub fn relative_display_for_roots(roots: &[PathBuf], path: &Path) -> String {
+    for root in roots {
+        if let Ok(rel) = path.strip_prefix(root) {
+            if roots.len() > 1 {
+                let prefix = root
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("workspace");
+                return format!("{prefix}/{}", rel.to_string_lossy());
+            }
+            return rel.to_string_lossy().into_owned();
+        }
+    }
+    path.to_string_lossy().into_owned()
+}
+
+#[derive(Default)]
+struct RootIgnore {
+    dir_names: HashSet<String>,
+    file_or_dir_names: HashSet<String>,
+    suffixes: Vec<String>,
+    rel_prefixes: Vec<String>,
+}
+
+impl RootIgnore {
+    fn from_root(root: &Path) -> Self {
+        let mut ignore = Self::default();
+        let Ok(content) = fs::read_to_string(root.join(".gitignore")) else {
+            return ignore;
+        };
+        for raw_line in content.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with('!') {
+                continue;
+            }
+            let dir_only = line.ends_with('/');
+            let cleaned = line.trim_start_matches('/').trim_end_matches('/');
+            if cleaned.is_empty() {
+                continue;
+            }
+            if let Some(suffix) = cleaned.strip_prefix('*') {
+                if !suffix.contains('*') && !suffix.contains('/') && !suffix.is_empty() {
+                    ignore.suffixes.push(suffix.to_string());
+                }
+                continue;
+            }
+            if cleaned.contains('*') {
+                continue;
+            }
+            if cleaned.contains('/') {
+                ignore.rel_prefixes.push(cleaned.to_string());
+            } else if dir_only {
+                ignore.dir_names.insert(cleaned.to_string());
+            } else {
+                ignore.file_or_dir_names.insert(cleaned.to_string());
+            }
+        }
+        ignore
+    }
+
+    fn is_ignored(&self, root: &Path, path: &Path, name: &str, is_dir: bool) -> bool {
+        if is_dir && self.dir_names.contains(name) {
+            return true;
+        }
+        if self.file_or_dir_names.contains(name) {
+            return true;
+        }
+        if self.suffixes.iter().any(|s| name.ends_with(s)) {
+            return true;
+        }
+        if !self.rel_prefixes.is_empty() {
+            if let Ok(rel) = path.strip_prefix(root) {
+                let rel_norm = rel.to_string_lossy().replace('\\', "/");
+                if self.rel_prefixes.iter().any(|p| {
+                    rel_norm == *p
+                        || (rel_norm.starts_with(p.as_str())
+                            && rel_norm.as_bytes().get(p.len()) == Some(&b'/'))
+                }) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Recursively collects workspace file paths across `roots` using breadth-first
+/// traversal (skipping ignored build/VCS folders, root `.gitignore` patterns,
+/// and symlinks) up to `limit`. Safe to call from a background thread.
+pub fn list_files_for_roots(roots: &[PathBuf], limit: usize) -> Vec<PathBuf> {
+    const MAX_VISITED_DIRS: usize = 50_000;
+    if limit == 0 || roots.is_empty() {
+        return Vec::new();
+    }
+    let ignores: Vec<RootIgnore> = roots.iter().map(|r| RootIgnore::from_root(r)).collect();
+    let mut out = Vec::new();
+    let mut queue: VecDeque<(PathBuf, usize)> = roots
+        .iter()
+        .enumerate()
+        .map(|(idx, r)| (r.clone(), idx))
+        .collect();
+    let mut visited_dirs = 0usize;
+
+    while let Some((dir, root_idx)) = queue.pop_front() {
+        if visited_dirs >= MAX_VISITED_DIRS {
+            break;
+        }
+        visited_dirs += 1;
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let root = &roots[root_idx];
+        let ignore = &ignores[root_idx];
+        let mut subdirs = Vec::new();
+        let mut files = Vec::new();
+        for entry in rd.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if ft.is_dir() {
+                if IGNORED_DIRS.contains(&name) || ignore.is_ignored(root, &path, name, true) {
+                    continue;
+                }
+                subdirs.push(path);
+            } else if ft.is_file() {
+                if ignore.is_ignored(root, &path, name, false) {
+                    continue;
+                }
+                files.push(path);
+            }
+        }
+        files.sort();
+        subdirs.sort();
+        for f in files {
+            out.push(f);
+            if out.len() >= limit {
+                return out;
+            }
+        }
+        for d in subdirs {
+            queue.push_back((d, root_idx));
+        }
+    }
+    out
+}
+
+fn is_word_boundary_prev(ch: char) -> bool {
+    matches!(ch, '/' | '\\' | '_' | '-' | '.' | ' ')
+}
+
+fn contains_at_boundary(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(needle) {
+        let abs = start + pos;
+        if abs == 0 {
+            return true;
+        }
+        if let Some(prev) = haystack[..abs].chars().next_back() {
+            if is_word_boundary_prev(prev) {
+                return true;
+            }
+        }
+        start = abs + needle.len().max(1);
+        if start >= haystack.len() {
+            break;
+        }
+    }
+    false
+}
+
+/// Fuzzy subsequence score (lower is better). Rewards consecutive matches and
+/// word-boundary hits, penalizes wide gaps and late starts.
+fn fuzzy_subsequence_score(needle: &str, haystack: &str) -> Option<u32> {
+    let mut n_chars = needle.chars();
+    let mut target = n_chars.next()?;
+    let mut penalty: u32 = 0;
+    let mut prev_match_idx: Option<usize> = None;
+    let mut prev_ch: Option<char> = None;
+
+    for (idx, ch) in haystack.chars().enumerate() {
+        if ch == target {
+            if let Some(prev_idx) = prev_match_idx {
+                let gap = idx.saturating_sub(prev_idx + 1);
+                if gap > 0 {
+                    penalty = penalty.saturating_add((gap as u32).min(20) * 2);
+                    if !prev_ch.is_some_and(is_word_boundary_prev) {
+                        penalty = penalty.saturating_add(4);
+                    }
+                }
+            } else {
+                // First matched character: reward start or boundary.
+                if idx > 0 && !prev_ch.is_some_and(is_word_boundary_prev) {
+                    penalty = penalty.saturating_add((idx as u32).min(20));
+                }
+            }
+            prev_match_idx = Some(idx);
+            match n_chars.next() {
+                Some(next) => target = next,
+                None => return Some(penalty.min(80)),
+            }
+        }
+        prev_ch = Some(ch);
+    }
+    None
+}
+
+fn score_term(term: &str, file_lc: &str, rel_lc: &str) -> Option<(u32, bool)> {
+    if file_lc == term {
+        return Some((0, true));
+    }
+    if file_lc.starts_with(term) {
+        return Some((10, true));
+    }
+    if contains_at_boundary(file_lc, term) {
+        return Some((20, true));
+    }
+    if file_lc.contains(term) {
+        return Some((35, true));
+    }
+    if let Some(fuzzy) = fuzzy_subsequence_score(term, file_lc) {
+        return Some((55 + fuzzy, true));
+    }
+    if contains_at_boundary(rel_lc, term) {
+        return Some((140, false));
+    }
+    if rel_lc.contains(term) {
+        return Some((160, false));
+    }
+    if let Some(fuzzy) = fuzzy_subsequence_score(term, rel_lc) {
+        return Some((220 + fuzzy, false));
+    }
+    None
+}
+
+/// Filters a pre-indexed file list for Quick Open (`Ctrl+P`) using
+/// case-insensitive multi-term substring and fuzzy matching.
+pub fn filter_indexed_files(
+    roots: &[PathBuf],
+    files: &[PathBuf],
+    query: &str,
+    limit: usize,
+) -> Vec<(String, PathBuf)> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let trimmed = query.trim();
+    let terms: Vec<String> = trimmed
+        .split_whitespace()
+        .map(|t| t.to_lowercase().replace('\\', "/"))
+        .collect();
+
+    if terms.is_empty() {
+        return files
+            .iter()
+            .take(limit)
+            .map(|path| (relative_display_for_roots(roots, path), path.clone()))
+            .collect();
+    }
+
+    let q_lc = trimmed.to_lowercase().replace('\\', "/");
+
+    let mut matched: Vec<(u32, usize, usize, String, PathBuf)> = files
+        .iter()
+        .filter_map(|path| {
+            let rel = relative_display_for_roots(roots, path);
+            let rel_lc = rel.to_lowercase().replace('\\', "/");
+            let file_lc = rel_lc
+                .rsplit_once('/')
+                .map(|(_, f)| f)
+                .unwrap_or(rel_lc.as_str());
+
+            let mut total_score: u32 = 0;
+            let mut any_file_hit = false;
+            for term in &terms {
+                let (s, hit_file) = score_term(term, file_lc, &rel_lc)?;
+                total_score = total_score.saturating_add(s);
+                any_file_hit |= hit_file;
+            }
+
+            // Reward full-query matches directly on the filename.
+            if terms.len() == 1 {
+                // Already reflected in score_term; give small bonus if stem matches exactly.
+                let stem_lc = file_lc.rsplit_once('.').map(|(s, _)| s).unwrap_or(file_lc);
+                if stem_lc == q_lc {
+                    total_score = total_score.saturating_sub(5);
+                }
+            } else if any_file_hit {
+                // Multi-term queries that also hit the filename beat directory-only hits.
+                total_score = total_score.saturating_sub(25);
+            }
+
+            let depth = rel_lc.matches('/').count();
+            let rel_len = rel.len();
+            Some((total_score, depth, rel_len, rel, path.clone()))
+        })
+        .collect();
+
+    matched.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+
+    matched
+        .into_iter()
+        .take(limit)
+        .map(|(_, _, _, rel, path)| (rel, path))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -938,6 +1199,67 @@ mod tests {
         let sub = dir_a.join("sub");
         fs::create_dir_all(&sub).unwrap();
         assert!(tree.move_entry(&dir_a, &sub).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn quick_open_finds_deep_files_beyond_2000_and_skips_ignored() {
+        let root = make_temp_dir("deep-search");
+        // Create >2000 files in a sibling directory so the old 2000-file cap would truncate.
+        let bulk = root.join("aaa_bulk");
+        fs::create_dir_all(&bulk).unwrap();
+        for i in 0..2_100 {
+            fs::write(bulk.join(format!("file_{i:04}.txt")), "").unwrap();
+        }
+        // Create ignored directories and .gitignore entries.
+        fs::write(root.join(".gitignore"), "generated/\n*.log\n").unwrap();
+        fs::create_dir_all(root.join("dist")).unwrap();
+        fs::write(root.join("dist/needle_deep.rs"), "").unwrap();
+        fs::create_dir_all(root.join("generated")).unwrap();
+        fs::write(root.join("generated/needle_deep.rs"), "").unwrap();
+        fs::write(root.join("needle_deep.log"), "").unwrap();
+
+        // Create a deeply nested target file (6 levels deep).
+        let deep = root.join("zzz/a/b/c/d/e");
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("needle_deep.rs"), "fn deep() {}\n").unwrap();
+
+        let tree = FileTree::open(&root).unwrap();
+        let hits = tree.search_files("needle_deep", 10);
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].0.ends_with("zzz/a/b/c/d/e/needle_deep.rs"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn quick_open_ranks_filename_above_path_and_supports_multi_term_and_fuzzy() {
+        let root = make_temp_dir("ranking");
+        let dir_wb = root.join("crates/app/src/workbench");
+        let dir_other = root.join("palette/nested");
+        fs::create_dir_all(&dir_wb).unwrap();
+        fs::create_dir_all(&dir_other).unwrap();
+        fs::write(dir_wb.join("palette.rs"), "").unwrap();
+        fs::write(dir_other.join("helpers.rs"), "").unwrap();
+
+        let tree = FileTree::open(&root).unwrap();
+        let indexed = tree.list_files(QUICK_OPEN_FILE_LIMIT);
+
+        // Filename match ("palette.rs") must rank ahead of directory-only match ("palette/nested/helpers.rs").
+        let hits = tree.search_files_in(&indexed, "palette", 10);
+        assert_eq!(hits.len(), 2);
+        assert!(hits[0].0.ends_with("palette.rs"));
+
+        // Multi-term query across path + filename.
+        let multi = tree.search_files_in(&indexed, "workbench pal", 10);
+        assert_eq!(multi.len(), 1);
+        assert!(multi[0].0.ends_with("workbench/palette.rs"));
+
+        // Fuzzy subsequence query.
+        let fuzzy = tree.search_files_in(&indexed, "wbpal", 10);
+        assert_eq!(fuzzy.len(), 1);
+        assert!(fuzzy[0].0.ends_with("workbench/palette.rs"));
 
         let _ = fs::remove_dir_all(&root);
     }

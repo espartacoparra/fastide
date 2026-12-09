@@ -23,6 +23,22 @@ impl TextInputState {
         Self::default()
     }
 
+    pub(super) fn from_text(value: impl Into<String>) -> Self {
+        let text = value.into();
+        let cursor = text.len();
+        Self {
+            text,
+            cursor,
+            selection_anchor: None,
+        }
+    }
+
+    pub(super) fn set_text(&mut self, value: impl Into<String>) {
+        self.text = value.into();
+        self.cursor = self.text.len();
+        self.selection_anchor = None;
+    }
+
     pub(super) fn as_str(&self) -> &str {
         &self.text
     }

@@ -13,7 +13,10 @@ pub use config::{
 };
 pub use icons::{icon_for_path, FileIcon};
 pub use settings::Settings;
-pub use tree::{FileTree, SearchMatch, TreeRow};
+pub use tree::{
+    filter_indexed_files, list_files_for_roots, FileTree, SearchMatch, TreeRow,
+    QUICK_OPEN_FILE_LIMIT,
+};
 pub use watcher::{DirtyBatch, WorkspaceWatcher};
 
 #[cfg(test)]

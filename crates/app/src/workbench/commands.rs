@@ -12,6 +12,7 @@ use gpui::{AppContext, ClipboardItem, Context, Focusable, Window};
 use syntax::extract_symbols;
 
 use super::settings::Settings;
+use super::text_input::TextInputState;
 use super::{
     load_custom_themes, spawn_new_window, user_config_path, ExplorerPrompt, InputFocus, LeftPanel,
     PaletteMode, PendingRootAction, Workbench,
@@ -277,7 +278,7 @@ impl Workbench {
                 self.left_open = true;
                 self.left_panel = LeftPanel::Explorer;
                 self.explorer_prompt = Some(ExplorerPrompt::ImportTheme {
-                    value: String::new(),
+                    value: TextInputState::new(),
                 });
                 cx.notify();
             }
@@ -348,7 +349,7 @@ impl Workbench {
                     self.start_explorer_prompt(
                         ExplorerPrompt::NewFile {
                             parent,
-                            value: String::new(),
+                            value: TextInputState::new(),
                         },
                         window,
                         cx,
@@ -362,7 +363,7 @@ impl Workbench {
                     self.start_explorer_prompt(
                         ExplorerPrompt::NewFolder {
                             parent,
-                            value: String::new(),
+                            value: TextInputState::new(),
                         },
                         window,
                         cx,
@@ -374,6 +375,7 @@ impl Workbench {
                     tree.refresh();
                     self.clamp_explorer_scroll();
                 }
+                self.invalidate_quick_open_index(cx);
                 self.refresh_git(cx);
                 cx.notify();
             }
@@ -396,7 +398,8 @@ impl Workbench {
                     .map(|path| path.to_path_buf())
                     .or_else(|| std::env::var("HOME").ok().map(PathBuf::from));
                 if let Some(base) = base {
-                    self.palette_query = format!("{}{}", base.display(), std::path::MAIN_SEPARATOR);
+                    self.palette_query
+                        .set_text(format!("{}{}", base.display(), std::path::MAIN_SEPARATOR));
                 }
                 self.palette_selected = 0;
                 self.refresh_folder_matches(cx);
@@ -423,7 +426,8 @@ impl Workbench {
                     .map(|path| path.to_path_buf())
                     .or_else(|| std::env::var("HOME").ok().map(PathBuf::from));
                 if let Some(root) = root {
-                    self.palette_query = format!("{}{}", root.display(), std::path::MAIN_SEPARATOR);
+                    self.palette_query
+                        .set_text(format!("{}{}", root.display(), std::path::MAIN_SEPARATOR));
                 }
                 self.palette_selected = 0;
                 self.refresh_folder_matches(cx);
@@ -437,7 +441,8 @@ impl Workbench {
                     .map(|path| path.to_path_buf())
                     .or_else(|| std::env::var("HOME").ok().map(PathBuf::from));
                 if let Some(base) = base {
-                    self.palette_query = format!("{}{}", base.display(), std::path::MAIN_SEPARATOR);
+                    self.palette_query
+                        .set_text(format!("{}{}", base.display(), std::path::MAIN_SEPARATOR));
                 }
                 self.palette_selected = 0;
                 self.refresh_folder_matches(cx);
@@ -461,14 +466,14 @@ impl Workbench {
                     let current = editor.read(cx).file_path().cloned();
                     self.open_palette(PaletteMode::SaveAs, window, cx);
                     if let Some(path) = current {
-                        self.palette_query = path.display().to_string();
+                        self.palette_query.set_text(path.display().to_string());
                     } else if let Some(root) = self
                         .workspace_dir()
                         .map(Path::to_path_buf)
                         .or_else(|| std::env::var("HOME").ok().map(PathBuf::from))
                     {
-                        self.palette_query =
-                            format!("{}{}", root.display(), std::path::MAIN_SEPARATOR);
+                        self.palette_query
+                            .set_text(format!("{}{}", root.display(), std::path::MAIN_SEPARATOR));
                     }
                     self.palette_selected = 0;
                     self.refresh_folder_matches(cx);
@@ -825,7 +830,7 @@ impl Workbench {
                 if let Some(editor) = self.tabs.get(self.active_tab) {
                     let (_, current) = editor.read(cx).word_prefix_at_cursor();
                     self.open_palette(PaletteMode::RenameSymbol, window, cx);
-                    self.palette_query = current;
+                    self.palette_query.set_text(current);
                     cx.notify();
                 }
             }
