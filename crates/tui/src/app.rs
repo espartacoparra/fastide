@@ -2985,6 +2985,8 @@ impl TuiApp {
     }
 
     fn refresh_palette_folders(&mut self) {
+        self.palette_folders.clear();
+        self.palette_selected = 0;
         self.palette_folder_gen = self.palette_folder_gen.wrapping_add(1);
         let gen = self.palette_folder_gen;
         let query = self.palette_query.clone();
