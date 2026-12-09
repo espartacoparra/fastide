@@ -11,7 +11,7 @@ use gpui::{
     div, img, px, rgb, AppContext, ClipboardItem, Context, CursorStyle, Entity, FocusHandle,
     Focusable, Image, ImageFormat, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render, ScrollDelta, ScrollEvent,
-    Styled, Window,
+    StatefulInteractiveElement, Styled, Window,
 };
 use keymap::{KeyChord, Keymap, KeymapResolver, Preset, ResolveOutcome};
 use lsp_client::{
@@ -446,6 +446,7 @@ pub struct Workbench {
     focus_handle: FocusHandle,
     tabs: Vec<Entity<EditorView>>,
     active_tab: usize,
+    tabs_scroll: gpui::ScrollHandle,
     split_editor: Option<Entity<EditorView>>,
     closed_tabs: Vec<PathBuf>,
     zen_restore: Option<(bool, bool, bool)>,
@@ -871,6 +872,7 @@ impl Workbench {
             focus_handle,
             tabs,
             active_tab: restored_active,
+            tabs_scroll: gpui::ScrollHandle::new(),
             split_editor: None,
             closed_tabs: Vec::new(),
             zen_restore: None,
@@ -1725,6 +1727,9 @@ impl Workbench {
 
     fn focus_active_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.input_focus = InputFocus::Editor;
+        if !self.tabs.is_empty() {
+            self.tabs_scroll.scroll_to_item(self.active_tab);
+        }
         if let Some(editor) = self.tabs.get(self.active_tab) {
             let fh = editor.read(cx).focus_handle(cx);
             window.focus(&fh, cx);
@@ -4077,14 +4082,27 @@ impl Workbench {
 
     fn render_tabs_bar(&self, cx: &Context<Self>) -> impl IntoElement {
         let t = &self.theme;
-        let mut bar = div()
-            .h(px(TABS_BAR_HEIGHT))
-            .w_full()
-            .flex_shrink_0()
+        let mut strip = div()
+            .id("tabs-strip")
+            .flex_1()
+            .min_w_0()
+            .h_full()
             .flex()
             .items_center()
-            .bg(hsla(t.tabs_bg))
-            .overflow_hidden();
+            .overflow_x_scroll()
+            .track_scroll(&self.tabs_scroll)
+            .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _w, cx| {
+                let delta = event.delta.pixel_delta(px(20.0));
+                let step = if f32::from(delta.x).abs() > 0.1 {
+                    f32::from(delta.x)
+                } else {
+                    f32::from(delta.y)
+                };
+                let cur = this.tabs_scroll.offset();
+                let next_x = (f32::from(cur.x) + step).min(0.0);
+                this.tabs_scroll.set_offset(gpui::point(px(next_x), cur.y));
+                cx.notify();
+            }));
 
         for (idx, editor) in self.tabs.iter().enumerate() {
             let view = editor.read(cx);
@@ -4095,10 +4113,12 @@ impl Workbench {
                 view.title()
             };
 
-            bar = bar.child(
+            strip = strip.child(
                 div()
                     .id(("tab", idx))
                     .h_full()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
                     .px(px(12.0))
                     .flex()
                     .items_center()
@@ -4152,10 +4172,12 @@ impl Workbench {
                     view.entry.file_name(),
                     if view.staged { "Index" } else { "Working Tree" }
                 );
-                bar = bar.child(
+                strip = strip.child(
                     div()
                         .id("tab-diff")
                         .h_full()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
                         .px(px(12.0))
                         .flex()
                         .items_center()
@@ -4195,10 +4217,11 @@ impl Workbench {
             }
         }
 
-        bar = bar.child(
+        strip = strip.child(
             div()
                 .id("tab-new")
                 .h_full()
+                .flex_shrink_0()
                 .px(px(10.0))
                 .flex()
                 .items_center()
@@ -4211,6 +4234,68 @@ impl Workbench {
                 )
                 .child("+"),
         );
+
+        let mut bar = div()
+            .h(px(TABS_BAR_HEIGHT))
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .bg(hsla(t.tabs_bg))
+            .overflow_hidden()
+            .child(strip);
+
+        if self.tabs.len() > 1 {
+            bar = bar
+                .child(
+                    div()
+                        .id("tabs-scroll-left")
+                        .h_full()
+                        .flex_shrink_0()
+                        .px(px(6.0))
+                        .flex()
+                        .items_center()
+                        .cursor(CursorStyle::PointingHand)
+                        .border_l_1()
+                        .border_color(hsla(t.panel_border))
+                        .text_size(px(13.0))
+                        .text_color(hsla(t.muted_fg))
+                        .hover(|s| s.text_color(hsla(t.tab_active_fg)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _e, _w, cx| {
+                                let cur = this.tabs_scroll.offset();
+                                let next_x = (f32::from(cur.x) + 180.0).min(0.0);
+                                this.tabs_scroll.set_offset(gpui::point(px(next_x), cur.y));
+                                cx.notify();
+                            }),
+                        )
+                        .child("‹"),
+                )
+                .child(
+                    div()
+                        .id("tabs-scroll-right")
+                        .h_full()
+                        .flex_shrink_0()
+                        .px(px(6.0))
+                        .flex()
+                        .items_center()
+                        .cursor(CursorStyle::PointingHand)
+                        .text_size(px(13.0))
+                        .text_color(hsla(t.muted_fg))
+                        .hover(|s| s.text_color(hsla(t.tab_active_fg)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _e, _w, cx| {
+                                let cur = this.tabs_scroll.offset();
+                                let next_x = f32::from(cur.x) - 180.0;
+                                this.tabs_scroll.set_offset(gpui::point(px(next_x), cur.y));
+                                cx.notify();
+                            }),
+                        )
+                        .child("›"),
+                );
+        }
 
         bar
     }
@@ -4576,20 +4661,33 @@ impl Workbench {
             right_bar = right_bar.child(lang_label);
         }
 
+        let left_single_line = left_text
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+
         div()
             .h(px(STATUS_BAR_HEIGHT))
             .w_full()
             .flex_shrink_0()
+            .overflow_hidden()
             .px(px(12.0))
             .flex()
             .items_center()
             .justify_between()
+            .gap(px(12.0))
             .bg(bg)
             .text_color(hsla(t.status_bar_fg))
             .text_size(px(12.0))
             .child(
                 div()
                     .id("status-left")
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
                     .cursor(CursorStyle::PointingHand)
                     .on_mouse_down(
                         MouseButton::Left,
@@ -4597,7 +4695,7 @@ impl Workbench {
                             this.execute_command("workbench.actions.view.problems", w, cx);
                         }),
                     )
-                    .child(left_text),
+                    .child(left_single_line),
             )
             .child(right_bar)
     }

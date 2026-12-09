@@ -412,6 +412,7 @@ pub struct TuiApp {
     // Tabs & editors
     pub tabs: Vec<TuiEditor>,
     pub active_tab: usize,
+    pub tab_scroll: usize,
     pub closed_tabs: Vec<PathBuf>,
     pub clipboard: String,
 
@@ -603,6 +604,7 @@ impl TuiApp {
             mouse_drag: None,
             tabs,
             active_tab: 0,
+            tab_scroll: 0,
             closed_tabs: Vec::new(),
             clipboard: String::new(),
             sidebar_open,
@@ -1789,14 +1791,29 @@ impl TuiApp {
         }
 
         let mut x = self.layout_rects.tab_bar.x;
-        for (i, tab) in self.tabs.iter().enumerate() {
+        let start = self.tab_scroll.min(self.tabs.len().saturating_sub(1));
+        if start > 0 {
+            if col >= x && col < x + 2 {
+                self.tab_scroll = start.saturating_sub(1);
+                return;
+            }
+            x = x.saturating_add(2);
+        }
+        let max_x = self.layout_rects.tab_bar.x.saturating_add(self.layout_rects.tab_bar.width);
+        for (i, tab) in self.tabs.iter().enumerate().skip(start) {
             let label = format!(
                 " {}{} ",
                 if tab.is_dirty() { "● " } else { "" },
                 tab.title()
             );
             let w = label.chars().count() as u16 + 1;
-            if col >= x && col < x + w {
+            if x.saturating_add(w) > max_x.saturating_sub(2) && i > start {
+                if col >= x {
+                    self.tab_scroll = (start + 1).min(self.tabs.len().saturating_sub(1));
+                }
+                return;
+            }
+            if col >= x && col < x.saturating_add(w) {
                 self.diff_view = None;
                 self.switch_tab(i);
                 self.focus = FocusPane::Editor;

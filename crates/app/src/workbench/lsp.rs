@@ -49,15 +49,8 @@ impl Workbench {
                 .await;
             let (path, diags) = match result {
                 Ok(pair) => pair,
-                Err(err) => {
-                    if err != "eslint binary not found" {
-                        let _ = this.update(cx, |wb, cx| {
-                            if wb.workspace_gen == gen {
-                                wb.notice = Some(format!("ESLint: {err}"));
-                                cx.notify();
-                            }
-                        });
-                    }
+                Err(_) => {
+                    // Never pollute the status bar with raw ESLint CLI stack traces.
                     return;
                 }
             };

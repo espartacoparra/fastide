@@ -264,31 +264,59 @@ pub fn parse_eslint_json(raw: &str) -> Vec<Diagnostic> {
 
 /// Runs `eslint --format json --stdin --stdin-filename <file_path>` as a CLI
 /// fallback when `vscode-eslint-language-server` is not installed.
+///
+/// Walks upward from `file_path` to find the project's local `node_modules/.bin/eslint`
+/// so a globally installed ESLint of an incompatible major version (e.g. ESLint 10
+/// against an ESLint 8/9 parser) is never invoked on a `package.json` project.
 pub fn run_eslint_cli(
     file_path: &Path,
     text: &str,
     workspace_root: Option<&Path>,
-    trust_workspace: bool,
+    _trust_workspace: bool,
 ) -> Result<Vec<Diagnostic>, String> {
-    let mut candidates = Vec::new();
-    if trust_workspace {
-        if let Some(root) = workspace_root {
-            let local = root.join("node_modules").join(".bin").join("eslint");
-            if local.is_file() {
-                candidates.push(local.to_string_lossy().into_owned());
-            }
+    let mut local_candidate: Option<(PathBuf, PathBuf)> = None;
+    let mut has_package_json = false;
+    let mut cur = file_path.parent();
+    while let Some(dir) = cur {
+        if dir.join("package.json").is_file() {
+            has_package_json = true;
         }
+        let bin_dir = dir.join("node_modules").join(".bin");
+        #[cfg(windows)]
+        let bin_paths = [bin_dir.join("eslint.cmd"), bin_dir.join("eslint")];
+        #[cfg(not(windows))]
+        let bin_paths = [bin_dir.join("eslint")];
+        if let Some(found) = bin_paths.into_iter().find(|p| p.is_file()) {
+            local_candidate = Some((found, dir.to_path_buf()));
+            break;
+        }
+        if workspace_root.is_some_and(|ws| ws == dir) {
+            break;
+        }
+        cur = dir.parent();
     }
-    candidates.push("eslint".to_string());
 
-    for bin in candidates {
+    let mut candidates: Vec<(String, Option<PathBuf>)> = Vec::new();
+    if let Some((bin, cwd)) = local_candidate {
+        candidates.push((bin.to_string_lossy().into_owned(), Some(cwd)));
+    } else if !has_package_json {
+        // Only fall back to global `eslint` for standalone files outside a Node project.
+        candidates.push((
+            "eslint".to_string(),
+            workspace_root.map(Path::to_path_buf),
+        ));
+    } else {
+        return Err("eslint binary not found".to_string());
+    }
+
+    for (bin, cwd) in candidates {
         let mut cmd = Command::new(&bin);
         cmd.args(["--format", "json", "--stdin", "--stdin-filename"])
             .arg(file_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if let Some(root) = workspace_root {
+        if let Some(root) = cwd.as_deref().or(workspace_root) {
             cmd.current_dir(root);
         }
         #[cfg(windows)]

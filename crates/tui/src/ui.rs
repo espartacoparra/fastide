@@ -291,15 +291,73 @@ fn draw_tab_bar(frame: &mut Frame, app: &mut TuiApp, area: Rect) {
     let t = &app.theme;
     let bar_bg = rgb(t.tabs_bg);
     let mut spans: Vec<Span> = Vec::new();
-    let mut used = 0usize;
     let max_w = area.width as usize;
 
-    for (i, tab) in app.tabs.iter().enumerate() {
+    // Reserve space for the right-aligned update button if visible.
+    let update_control = match &app.update_status {
+        UpdateStatus::Available(info) => Some((format!(" ↑ {} ", info.button_label()), true)),
+        UpdateStatus::Updating => Some((" Updating... ".to_string(), false)),
+        _ => None,
+    };
+    let update_w = update_control
+        .as_ref()
+        .map(|(l, _)| l.chars().count())
+        .unwrap_or(0);
+    let avail_w = max_w.saturating_sub(update_w);
+
+    // Compute tab widths and keep `active_tab` inside the visible window.
+    let tab_widths: Vec<usize> = app
+        .tabs
+        .iter()
+        .map(|tab| {
+            let dirty = if tab.is_dirty() { 2 } else { 0 };
+            2 + dirty + tab.title().chars().count() + 1
+        })
+        .collect();
+
+    if !app.tabs.is_empty() {
+        if app.tab_scroll >= app.tabs.len() {
+            app.tab_scroll = app.tabs.len() - 1;
+        }
+        if app.active_tab < app.tab_scroll {
+            app.tab_scroll = app.active_tab;
+        }
+        // Advance `tab_scroll` until `active_tab` fits inside `avail_w`.
+        while app.tab_scroll < app.active_tab {
+            let prefix_w = if app.tab_scroll > 0 { 2 } else { 0 };
+            let span_w: usize = tab_widths[app.tab_scroll..=app.active_tab].iter().sum();
+            let suffix_w = if app.active_tab + 1 < app.tabs.len() {
+                2
+            } else {
+                0
+            };
+            if prefix_w + span_w + suffix_w <= avail_w {
+                break;
+            }
+            app.tab_scroll += 1;
+        }
+    }
+
+    let mut used = 0usize;
+    if app.tab_scroll > 0 && avail_w >= 2 {
+        spans.push(Span::styled(
+            "‹ ",
+            Style::default()
+                .fg(rgb(t.tab_active_fg))
+                .bg(bar_bg)
+                .add_modifier(Modifier::BOLD),
+        ));
+        used += 2;
+    }
+
+    let mut rendered_end = app.tab_scroll;
+    for (i, tab) in app.tabs.iter().enumerate().skip(app.tab_scroll) {
         let is_active = i == app.active_tab && app.diff_view.is_none();
         let dirty = if tab.is_dirty() { "● " } else { "" };
         let label = format!(" {dirty}{} ", tab.title());
         let w = label.chars().count();
-        if used + w + 1 > max_w {
+        let reserve_right = if i + 1 < app.tabs.len() { 2 } else { 0 };
+        if used + w + 1 + reserve_right > avail_w && i > app.tab_scroll {
             break;
         }
         let style = if is_active {
@@ -318,11 +376,23 @@ fn draw_tab_bar(frame: &mut Frame, app: &mut TuiApp, area: Rect) {
             Style::default().fg(rgb(t.tab_border)).bg(bar_bg),
         ));
         used += w + 1;
+        rendered_end = i + 1;
+    }
+
+    if rendered_end < app.tabs.len() && used + 2 <= avail_w {
+        spans.push(Span::styled(
+            " ›",
+            Style::default()
+                .fg(rgb(t.tab_active_fg))
+                .bg(bar_bg)
+                .add_modifier(Modifier::BOLD),
+        ));
+        used += 2;
     }
 
     if let Some(diff) = &app.diff_view {
         let label = format!(" Diff: {} ", truncate_str(&diff.title, 28));
-        if used + label.chars().count() <= max_w {
+        if used + label.chars().count() <= avail_w {
             spans.push(Span::styled(
                 label,
                 Style::default()
@@ -334,11 +404,6 @@ fn draw_tab_bar(frame: &mut Frame, app: &mut TuiApp, area: Rect) {
     }
 
     // Right-aligned self-update control. Only an available update is clickable.
-    let update_control = match &app.update_status {
-        UpdateStatus::Available(info) => Some((format!(" ↑ {} ", info.button_label()), true)),
-        UpdateStatus::Updating => Some((" Updating... ".to_string(), false)),
-        _ => None,
-    };
     if let Some((label, clickable)) = update_control {
         let used_w: usize = spans.iter().map(|s| s.content.chars().count()).sum();
         let label_w = label.chars().count();
@@ -1878,5 +1943,18 @@ mod tests {
         assert_eq!(app.explorer_selected, idx);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn tab_bar_scrolls_to_keep_active_tab_visible_with_many_tabs() {
+        let mut app = TuiApp::new_with_session_path(Vec::new(), None);
+        for i in 1..=12 {
+            app.open_or_focus_file(std::path::PathBuf::from(format!("file_{i:02}.rs")));
+        }
+        assert_eq!(app.active_tab, 12);
+        let frame = render_to_string(&mut app, 60, 20);
+        assert!(app.tab_scroll > 0, "expected tab_scroll to advance for tab 12");
+        assert!(frame.contains("file_12.rs"), "active tab must be visible");
+        assert!(frame.contains("‹"), "left scroll indicator must be shown");
     }
 }
