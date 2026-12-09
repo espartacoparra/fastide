@@ -277,6 +277,16 @@ pub const COMMANDS: &[CommandEntry] = &[
         shortcut: "",
     },
     CommandEntry {
+        id: "editor.action.toggleFormatOnSave",
+        label: "Editor: Toggle Format on Save",
+        shortcut: "",
+    },
+    CommandEntry {
+        id: "editor.action.formatDocument",
+        label: "Editor: Format Document",
+        shortcut: "",
+    },
+    CommandEntry {
         id: "git.fileHistory",
         label: "Git: File History",
         shortcut: "",
@@ -477,6 +487,8 @@ pub struct TuiApp {
     palette_folder_gen: u64,
     folder_search_tx: Sender<(u64, Vec<PathBuf>)>,
     folder_search_rx: Receiver<(u64, Vec<PathBuf>)>,
+    format_tx: Sender<(u64, PathBuf, u64, bool, workspace::FormatOutcome)>,
+    format_rx: Receiver<(u64, PathBuf, u64, bool, workspace::FormatOutcome)>,
     pub palette_symbols: Vec<DocumentSymbol>,
     pub palette_problems: Vec<(PathBuf, Diagnostic)>,
     pub palette_git_branches: Vec<String>,
@@ -565,6 +577,7 @@ impl TuiApp {
         let (update_tx, update_rx) = mpsc::channel();
         let (lsp_tx, lsp_rx) = mpsc::channel();
         let (folder_search_tx, folder_search_rx) = mpsc::channel();
+        let (format_tx, format_rx) = mpsc::channel();
 
         let mut tabs: Vec<TuiEditor> = initial_files
             .into_iter()
@@ -639,6 +652,8 @@ impl TuiApp {
             palette_folder_gen: 0,
             folder_search_tx,
             folder_search_rx,
+            format_tx,
+            format_rx,
             palette_symbols: Vec::new(),
             palette_problems: Vec::new(),
             palette_git_branches: Vec::new(),
@@ -891,6 +906,51 @@ impl TuiApp {
                         changed = true;
                     }
                 }
+            }
+        }
+
+        // Drain async formatting results (Format on Save / Format Document).
+        while let Ok((gen, path, expected_version, save_after, outcome)) =
+            self.format_rx.try_recv()
+        {
+            if gen != self.git_gen {
+                continue;
+            }
+            let Some(ed) = self
+                .tabs
+                .iter_mut()
+                .find(|e| e.file_path.as_ref() == Some(&path))
+            else {
+                continue;
+            };
+            if ed.edit_version != expected_version {
+                continue;
+            }
+            match outcome {
+                workspace::FormatOutcome::Formatted {
+                    text: formatted,
+                    formatter,
+                } => {
+                    if ed.replace_document_text(&formatted, save_after) {
+                        self.notice = Some(format!("Formatted with {formatter}"));
+                        changed = true;
+                    }
+                }
+                workspace::FormatOutcome::Unchanged { formatter } => {
+                    if !save_after {
+                        self.notice = Some(format!("Already formatted ({formatter})"));
+                        changed = true;
+                    }
+                }
+                workspace::FormatOutcome::SyntaxError(err) => {
+                    self.notice = Some(format!("Format skipped (syntax): {err}"));
+                    changed = true;
+                }
+                workspace::FormatOutcome::ToolError(err) => {
+                    self.notice = Some(format!("Format error: {err}"));
+                    changed = true;
+                }
+                workspace::FormatOutcome::NoFormatter => {}
             }
         }
 
@@ -3973,6 +4033,20 @@ impl TuiApp {
                     "Error Lens: Off".to_string()
                 });
             }
+            "editor.action.toggleFormatOnSave" => {
+                self.settings.format_on_save = !self.settings.format_on_save;
+                if let Some(path) = workspace::user_config_path("settings.json") {
+                    Settings::persist_format_on_save(&path, self.settings.format_on_save);
+                }
+                self.notice = Some(if self.settings.format_on_save {
+                    "Format on Save: On".to_string()
+                } else {
+                    "Format on Save: Off".to_string()
+                });
+            }
+            "editor.action.formatDocument" => {
+                self.format_active_tab_async(false);
+            }
             "git.fileHistory" => {
                 let path_opt = self
                     .tabs
@@ -4070,8 +4144,18 @@ impl TuiApp {
         }
     }
 
+    pub fn reveal_in_explorer(&mut self, path: &Path) {
+        if let Some(tree) = &mut self.file_tree {
+            if let Some(row_idx) = tree.reveal_path(path) {
+                self.explorer_selected = row_idx;
+                self.explorer_scroll = row_idx.saturating_sub(4);
+            }
+        }
+    }
+
     pub fn open_or_focus_file(&mut self, path: PathBuf) {
         self.diff_view = None;
+        self.reveal_in_explorer(&path);
         if let Some(idx) = self
             .tabs
             .iter()
@@ -4111,10 +4195,31 @@ impl TuiApp {
         }
     }
 
+    fn format_active_tab_async(&self, save_after: bool) {
+        let Some(ed) = self.active_editor() else {
+            return;
+        };
+        let Some(path) = ed.file_path.clone() else {
+            return;
+        };
+        let text = ed.buffer.text();
+        let edit_version = ed.edit_version;
+        let gen = self.git_gen;
+        let workspace_root = self.workspace_dir().map(Path::to_path_buf);
+        let tx = self.format_tx.clone();
+        thread::spawn(move || {
+            let outcome = workspace::format_source(&path, &text, workspace_root.as_deref());
+            let _ = tx.send((gen, path, edit_version, save_after, outcome));
+        });
+    }
+
     fn save_active_tab(&mut self) {
         let res = self.active_editor_mut().map(TuiEditor::save);
         match res {
             Some(Ok(path)) => {
+                if self.settings.format_on_save {
+                    self.format_active_tab_async(true);
+                }
                 if let Some(ed) = self.active_editor() {
                     let lang_id = ed.language.lsp_id();
                     let server_key = server_key_for_language(lang_id);

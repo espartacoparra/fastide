@@ -189,6 +189,50 @@ impl FileTree {
         }
     }
 
+    /// Expands every ancestor directory from the owning workspace root down to
+    /// `target`'s parent so `target` becomes visible in `self.rows`, returning
+    /// its visible row index if found.
+    pub fn reveal_path(&mut self, target: &Path) -> Option<usize> {
+        let canon_target = target.canonicalize().unwrap_or_else(|_| target.to_path_buf());
+        let owning_root = self
+            .roots
+            .iter()
+            .find(|r| {
+                let cr = r.canonicalize().unwrap_or_else(|_| (*r).clone());
+                canon_target.starts_with(&cr)
+            })?
+            .clone();
+        let canon_root = owning_root
+            .canonicalize()
+            .unwrap_or_else(|_| owning_root.clone());
+        let rel = canon_target.strip_prefix(&canon_root).ok()?;
+
+        let mut cur = owning_root;
+        let mut changed = false;
+        if self.expanded.insert(cur.clone()) {
+            self.load_dir(&cur);
+            changed = true;
+        }
+        let comps: Vec<_> = rel.components().collect();
+        if comps.len() > 1 {
+            for comp in &comps[..comps.len() - 1] {
+                cur = cur.join(comp.as_os_str());
+                if cur.is_dir() && self.expanded.insert(cur.clone()) {
+                    self.load_dir(&cur);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.rebuild_rows();
+        }
+        self.rows.iter().position(|row| {
+            row.path == target
+                || row.path == canon_target
+                || row.path.canonicalize().ok().as_deref() == Some(canon_target.as_path())
+        })
+    }
+
     /// Re-reads all currently expanded directories from disk.
     pub fn refresh(&mut self) {
         self.children.clear();

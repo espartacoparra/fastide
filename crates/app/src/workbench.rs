@@ -1745,6 +1745,15 @@ impl Workbench {
         }
     }
 
+    pub(super) fn reveal_in_explorer(&mut self, path: &Path) {
+        if let Some(tree) = &mut self.file_tree {
+            if let Some(row_idx) = tree.reveal_path(path) {
+                self.selected_tree_path = Some(path.to_path_buf());
+                self.explorer_scroll_row = row_idx.saturating_sub(4);
+            }
+        }
+    }
+
     fn open_or_focus_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let prev_tab = self.active_tab;
         if let Some(idx) = self
@@ -1757,6 +1766,7 @@ impl Workbench {
             }
             self.active_tab = idx;
             self.diff_open = false;
+            self.reveal_in_explorer(&path);
             self.focus_active_editor(window, cx);
             self.refresh_active_editor_decorations(cx);
             self.sync_title(window, cx);
@@ -1764,6 +1774,7 @@ impl Workbench {
             return;
         }
         self.release_inactive_tab_caches(prev_tab, cx);
+        let reveal_path = path.clone();
         let editor = cx.new(|cx| {
             let mut e = EditorView::new(Some(path), window, cx);
             e.font_scale = self.editor_font_scale;
@@ -1773,6 +1784,7 @@ impl Workbench {
         self.track_editor(editor, cx);
         self.active_tab = self.tabs.len() - 1;
         self.diff_open = false;
+        self.reveal_in_explorer(&reveal_path);
         self.focus_active_editor(window, cx);
         self.refresh_active_editor_decorations(cx);
         self.sync_title(window, cx);
@@ -1875,27 +1887,10 @@ impl Workbench {
         let Some(editor) = self.tabs.get(idx).cloned() else {
             return false;
         };
-        if self.settings.format_on_save {
-            let (path_opt, lang_id, text, tab_size, insert_spaces) = {
-                let v = editor.read(cx);
-                (
-                    v.file_path().cloned(),
-                    v.language().lsp_id(),
-                    v.buffer_text(),
-                    v.tab_size,
-                    v.insert_spaces,
-                )
-            };
-            let server_key = server_key_for_language(lang_id);
-            if let (Some(path), Some(client)) = (path_opt, self.lsp_clients.get(server_key)) {
-                client.did_change(&path, &text);
-                let edits = client.format_document(&path, tab_size, insert_spaces);
-                editor.update(cx, |e, cx| {
-                    e.apply_lsp_edits(&edits, window, cx);
-                });
-            }
-        }
         editor.update(cx, |e, cx| e.save_file(window, cx));
+        if self.settings.format_on_save {
+            self.format_tab_async(editor.clone(), true, cx);
+        }
         let (path_opt, lang_id, text, still_dirty) = {
             let v = editor.read(cx);
             (

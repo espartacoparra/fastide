@@ -8,7 +8,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
-use syntax::highlight_line;
+use syntax::{advance_line_state, highlight_line_with_state, LineState};
 
 use crate::app::{
     ConfirmAction, DraggablePanel, ExplorerPromptKind, FocusPane, MouseDrag, PaletteMode,
@@ -822,6 +822,17 @@ fn draw_editor(frame: &mut Frame, app: &TuiApp, area: Rect) {
 
     let mut lines: Vec<Line> = Vec::with_capacity(vp_rows);
 
+    let mut line_state = LineState::default();
+    if ed.scroll_y > 0 {
+        let scan_start = ed.scroll_y.saturating_sub(400);
+        for prev_idx in scan_start..ed.scroll_y {
+            if let Some(prev_raw) = ed.buffer.line_text(prev_idx) {
+                let trimmed = prev_raw.trim_end_matches(&['\r', '\n'][..]);
+                line_state = advance_line_state(trimmed, ed.language, line_state);
+            }
+        }
+    }
+
     for row_idx in 0..vp_rows {
         let line_idx = ed.scroll_y + row_idx;
         if line_idx >= total_lines {
@@ -882,7 +893,8 @@ fn draw_editor(frame: &mut Frame, app: &TuiApp, area: Rect) {
         let line_start = ed.buffer.line_start_offset(line_idx).unwrap_or(0);
         let raw_line = ed.buffer.line_text(line_idx).unwrap_or_default();
         let line_text = raw_line.trim_end_matches(&['\r', '\n'][..]);
-        let tokens = highlight_line(line_text, ed.language);
+        let (tokens, next_state) = highlight_line_with_state(line_text, ed.language, line_state);
+        line_state = next_state;
 
         // Render visible horizontal window [scroll_x .. scroll_x + code_w]
         let mut col_pos = 0usize;
@@ -1831,6 +1843,39 @@ mod tests {
             crossterm::event::KeyModifiers::NONE,
         ));
         assert_eq!(app.file_tree.as_ref().unwrap().roots().len(), 2);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn opening_nested_file_reveals_and_selects_it_in_explorer() {
+        let base = std::env::temp_dir().join(format!(
+            "fastide-tui-reveal-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let deep_dir = base.join("src").join("components").join("forms");
+        std::fs::create_dir_all(&deep_dir).unwrap();
+        let target = deep_dir.join("LoginForm.vue");
+        std::fs::write(&target, "<template><div/></template>\n").unwrap();
+
+        let mut app = TuiApp::new_with_session_path(vec![base.clone()], None);
+        // Initially `src` is collapsed, so LoginForm.vue is not in visible rows.
+        assert!(!app
+            .file_tree
+            .as_ref()
+            .unwrap()
+            .visible_rows()
+            .iter()
+            .any(|r| r.name == "LoginForm.vue"));
+
+        app.open_or_focus_file(target.clone());
+        let rows = app.file_tree.as_ref().unwrap().visible_rows();
+        let idx = rows
+            .iter()
+            .position(|r| r.name == "LoginForm.vue")
+            .expect("LoginForm.vue should be revealed in Explorer");
+        assert_eq!(app.explorer_selected, idx);
 
         let _ = std::fs::remove_dir_all(&base);
     }
