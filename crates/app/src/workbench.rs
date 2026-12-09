@@ -972,7 +972,14 @@ impl Workbench {
         }
         wb.refresh_active_editor_decorations(cx);
         wb.sync_title(window, cx);
+        wb.focus_active_editor(window, cx);
         wb.save_session(cx);
+        cx.observe_window_activation(window, |wb, window, cx| {
+            if window.is_window_active() && !wb.focus_handle.contains_focused(window, cx) {
+                wb.focus_active_editor(window, cx);
+            }
+        })
+        .detach();
         let entity = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
             entity
@@ -3014,8 +3021,9 @@ impl Workbench {
             }
         }
 
-        // Terminal focus: only global terminal/palette shortcuts bypass the PTY so TUIs
-        // (herdr, tmux, vim, lazygit) receive Ctrl+B, Ctrl+P, F1..F12, Alt+keys, etc.
+        // Terminal focus: workbench shortcuts (like VS Code's `commandsToSkipShell`)
+        // bypass the PTY, while shell essentials (Ctrl+C/D/Z/L/R/A/E/U/W/K, Ctrl+Shift+C/V,
+        // typing, arrows, Escape) go straight to the terminal.
         if self.input_focus == InputFocus::Terminal && self.terminal_open {
             let mods = event.keystroke.modifiers;
             let key_lc = event.keystroke.key.to_ascii_lowercase();
@@ -3027,8 +3035,20 @@ impl Workbench {
                     && !mods.alt
                     && matches!(key_lc.as_str(), ":" | ";" | "."))
                 || (mods.control && !mods.alt && event.keystroke.key_char.as_deref() == Some(":"));
+            let is_ctrl_shift_workbench = mods.control
+                && mods.shift
+                && !mods.alt
+                && !matches!(key_lc.as_str(), "c" | "v");
+            let is_ctrl_workbench = mods.control
+                && !mods.shift
+                && !mods.alt
+                && matches!(
+                    key_lc.as_str(),
+                    "p" | "b" | "s" | "n" | "q" | "," | "tab" | "pageup" | "pagedown" | "=" | "+" | "-" | "0"
+                );
+            let is_fn_workbench = !mods.control && !mods.alt && !mods.shift && key_lc == "f1";
             let is_skip_shell =
-                is_toggle_term || (mods.control && mods.shift && !mods.alt && key_lc == "p");
+                is_toggle_term || is_ctrl_shift_workbench || is_ctrl_workbench || is_fn_workbench;
             if !is_skip_shell {
                 self.handle_terminal_key(event, cx);
                 cx.stop_propagation();

@@ -2905,9 +2905,22 @@ impl TuiApp {
     fn handle_terminal_key(&mut self, key: KeyEvent) -> bool {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
         if key.code == KeyCode::F(4) || (ctrl && key.code == KeyCode::Char('`')) {
             self.toggle_terminal();
             return true;
+        }
+        // Let global workbench shortcuts bypass the PTY (keeping shell essentials
+        // like Ctrl+C/D/Z/L/R/A/E/U/W/K routed to the terminal).
+        let is_workbench_shortcut = matches!(
+            (ctrl, shift, alt, key.code),
+            (false, false, false, KeyCode::F(1) | KeyCode::F(6))
+                | (true, true, false, KeyCode::Char('P' | 'p'))
+                | (true, false, false, KeyCode::Char('p' | 'b' | 's' | 'q'))
+                | (false, false, true, KeyCode::Char('e' | 'g' | 's' | 't' | 'p' | 'l' | 'o'))
+        );
+        if is_workbench_shortcut {
+            return false;
         }
         if shift && key.code == KeyCode::PageUp {
             if let Some(t) = &mut self.terminal {
