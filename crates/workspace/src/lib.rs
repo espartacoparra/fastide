@@ -1,11 +1,18 @@
 //! Pure workspace model: virtualizable file tree, file CRUD, icon badges,
 //! Quick Open file search, and filesystem watcher.
 
+mod config;
 mod icons;
+mod settings;
 mod tree;
 mod watcher;
 
+pub use config::{
+    canonicalize_dir, expand_user_path, resolve_startup_workspace_roots, user_config_path,
+    write_text_atomic,
+};
 pub use icons::{icon_for_path, FileIcon};
+pub use settings::Settings;
 pub use tree::{FileTree, SearchMatch, TreeRow};
 pub use watcher::{DirtyBatch, WorkspaceWatcher};
 

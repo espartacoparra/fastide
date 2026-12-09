@@ -1561,8 +1561,10 @@ dependencies = [
 name = "fastide-tui"
 version = "0.1.0"
 dependencies = [
+ "commands",
  "crossterm",
  "git",
+ "keymap",
  "lsp-client",
  "ratatui",
  "syntax",
@@ -6947,6 +6949,7 @@ version = "0.1.0"
 dependencies = [
  "notify",
  "regex",
+ "serde_json",
 ]
 
 [[package]]

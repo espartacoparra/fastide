@@ -182,19 +182,7 @@ impl SessionState {
     }
 
     pub fn save_to(&self, path: &Path) {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let encoded = self.encode();
-        let tmp = path.with_extension(format!("conf.tmp.{}", std::process::id()));
-        if std::fs::write(&tmp, &encoded).is_ok() {
-            if std::fs::rename(&tmp, path).is_err() {
-                let _ = std::fs::remove_file(&tmp);
-                let _ = std::fs::write(path, encoded);
-            }
-        } else {
-            let _ = std::fs::write(path, encoded);
-        }
+        let _ = workspace::write_text_atomic(path, &self.encode());
     }
 }
 
