@@ -3027,33 +3027,18 @@ impl Workbench {
         }
 
         // Terminal focus: workbench shortcuts (like VS Code's `commandsToSkipShell`)
-        // bypass the PTY, while shell essentials (Ctrl+C/D/Z/L/R/A/E/U/W/K, Ctrl+Shift+C/V,
-        // typing, arrows, Escape) go straight to the terminal.
+        // bypass the PTY, while shell essentials (Ctrl+C/D/Z/L/R/A/E/U/W/K, Ctrl+B,
+        // Ctrl+Shift+C/V, typing, arrows, Escape) go straight to the terminal.
         if self.input_focus == InputFocus::Terminal && self.terminal_open {
             let mods = event.keystroke.modifiers;
             let key_lc = event.keystroke.key.to_ascii_lowercase();
-            let is_toggle_term = (mods.control
-                && !mods.alt
-                && matches!(key_lc.as_str(), "`" | ":"))
-                || (mods.control
-                    && mods.shift
-                    && !mods.alt
-                    && matches!(key_lc.as_str(), ":" | ";" | "."))
-                || (mods.control && !mods.alt && event.keystroke.key_char.as_deref() == Some(":"));
-            let is_ctrl_shift_workbench = mods.control
-                && mods.shift
-                && !mods.alt
-                && !matches!(key_lc.as_str(), "c" | "v");
-            let is_ctrl_workbench = mods.control
-                && !mods.shift
-                && !mods.alt
-                && matches!(
-                    key_lc.as_str(),
-                    "p" | "b" | "s" | "n" | "q" | "," | "tab" | "pageup" | "pagedown" | "=" | "+" | "-" | "0"
-                );
-            let is_fn_workbench = !mods.control && !mods.alt && !mods.shift && key_lc == "f1";
-            let is_skip_shell =
-                is_toggle_term || is_ctrl_shift_workbench || is_ctrl_workbench || is_fn_workbench;
+            let is_skip_shell = terminal_skips_shell(
+                mods.control,
+                mods.shift,
+                mods.alt,
+                &key_lc,
+                event.keystroke.key_char.as_deref(),
+            );
             if !is_skip_shell {
                 self.handle_terminal_key(event, cx);
                 cx.stop_propagation();
@@ -5250,6 +5235,28 @@ fn canonicalize_dir(path: PathBuf) -> PathBuf {
     workspace::canonicalize_dir(path)
 }
 
+fn terminal_skips_shell(
+    control: bool,
+    shift: bool,
+    alt: bool,
+    key_lc: &str,
+    key_char: Option<&str>,
+) -> bool {
+    let is_toggle_term = (control && !alt && matches!(key_lc, "`" | ":"))
+        || (control && shift && !alt && matches!(key_lc, ":" | ";" | "."))
+        || (control && !alt && key_char == Some(":"));
+    let is_ctrl_shift_workbench = control && shift && !alt && !matches!(key_lc, "c" | "v");
+    let is_ctrl_workbench = control
+        && !shift
+        && !alt
+        && matches!(
+            key_lc,
+            "p" | "s" | "n" | "q" | "," | "tab" | "pageup" | "pagedown" | "=" | "+" | "-" | "0"
+        );
+    let is_fn_workbench = !control && !alt && !shift && key_lc == "f1";
+    is_toggle_term || is_ctrl_shift_workbench || is_ctrl_workbench || is_fn_workbench
+}
+
 fn resolve_startup_paths(
     cli_paths: Vec<PathBuf>,
     saved_workspace: Option<&Path>,
@@ -5333,5 +5340,15 @@ mod tests {
         let clamped = clamp_terminal_height(450.0, 520.0, true);
         assert!(clamped < 450.0);
         assert!(clamped >= MIN_TERMINAL_HEIGHT);
+    }
+
+    #[test]
+    fn terminal_forwards_ctrl_b_to_pty_while_keeping_workbench_shortcuts() {
+        // Ctrl+B must reach terminal apps (e.g. herdr, tmux, readline) instead of toggling sidebar.
+        assert!(!terminal_skips_shell(true, false, false, "b", None));
+        // Existing workbench shortcuts continue to bypass the shell.
+        assert!(terminal_skips_shell(true, false, false, "p", None));
+        assert!(terminal_skips_shell(true, false, false, ":", Some(":")));
+        assert!(terminal_skips_shell(false, false, false, "f1", None));
     }
 }

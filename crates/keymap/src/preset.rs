@@ -46,7 +46,11 @@ pub(crate) fn preset_bindings(preset: Preset) -> Vec<RawBinding> {
         ("{m}+p", "workbench.action.quickOpen", None),
         ("{m}+g", "workbench.action.gotoLine", None),
         ("{m}+shift+o", "workbench.action.gotoSymbol", None),
-        ("{m}+b", "workbench.action.toggleSidebarVisibility", None),
+        (
+            "{m}+b",
+            "workbench.action.toggleSidebarVisibility",
+            Some("!terminalFocus"),
+        ),
         ("{m}+alt+b", "workbench.action.toggleAuxiliaryBar", None),
         ("ctrl+:", "workbench.action.terminal.toggleTerminal", None),
         (

@@ -17,10 +17,20 @@ A fast, native desktop code editor built with Rust and GPUI.
 ### Prerequisites
 
 - [Rust toolchain (`rustup` / `cargo`)](https://rustup.rs)
+- [Git](https://git-scm.com)
+
+### 1. Clone the repository
+
+First, clone this repository and move into its root directory. **All Linux and Windows installation commands below must be run from inside the cloned repository folder**:
+
+```bash
+git clone https://github.com/espartacoparra/fastide.git
+cd fastide
+```
 
 ### Linux
 
-Clone the repository and run the installer from the project root:
+From inside the cloned `fastide` directory, run the installer:
 
 ```bash
 ./install.sh
@@ -33,7 +43,7 @@ Options:
 - `./install.sh --skip-build` — install an already-built binary without recompiling
 - `PREFIX=/usr/local ./install.sh` — install into a custom prefix
 
-To uninstall:
+To uninstall (from inside the cloned `fastide` directory):
 
 ```bash
 ./uninstall.sh
@@ -41,7 +51,7 @@ To uninstall:
 
 ### Windows (PowerShell)
 
-Run the installer from the project root:
+From inside the cloned `fastide` directory (`cd fastide`), run the installer:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\install.ps1
@@ -54,7 +64,7 @@ Options:
 - `.\install.ps1 -SkipBuild` — install an already-built binary without recompiling
 - `.\install.ps1 -DesktopShortcut` — also create a Desktop shortcut
 
-To uninstall:
+To uninstall (from inside the cloned `fastide` directory):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\uninstall.ps1

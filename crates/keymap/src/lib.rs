@@ -423,4 +423,23 @@ mod tests {
                 && c.commands.contains(&"custom.otherSave".to_string())
         }));
     }
+
+    #[test]
+    fn ctrl_b_toggles_sidebar_only_when_terminal_not_focused() {
+        let km = Keymap::from_preset(Preset::Vscode);
+        let mut resolver = KeymapResolver::new();
+        let chord = KeyChord::parse("ctrl+b").unwrap();
+
+        let in_terminal = ctx_with(&[("terminalFocus", true)], &[]);
+        assert_eq!(
+            resolver.resolve(&km, chord.clone(), &in_terminal),
+            ResolveOutcome::NoMatch
+        );
+
+        let outside_terminal = ctx_with(&[("terminalFocus", false)], &[]);
+        assert_eq!(
+            resolver.resolve(&km, chord, &outside_terminal),
+            ResolveOutcome::Matched("workbench.action.toggleSidebarVisibility".to_string())
+        );
+    }
 }
