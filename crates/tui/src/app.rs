@@ -76,6 +76,7 @@ pub enum PaletteMode {
     LayoutConfig,
     SaveAs,
     OpenFolder,
+    AddFolder,
     GitMenu,
     GitBranches,
     FileHistory,
@@ -218,6 +219,11 @@ pub const COMMANDS: &[CommandEntry] = &[
     CommandEntry {
         id: "workspace.openFolder",
         label: "File: Open Folder...",
+        shortcut: "",
+    },
+    CommandEntry {
+        id: "workspace.addFolder",
+        label: "File: Add Folder to Workspace...",
         shortcut: "",
     },
     CommandEntry {
@@ -467,6 +473,10 @@ pub struct TuiApp {
     pub palette_query: String,
     pub palette_selected: usize,
     pub palette_files: Vec<PathBuf>,
+    pub palette_folders: Vec<PathBuf>,
+    palette_folder_gen: u64,
+    folder_search_tx: Sender<(u64, Vec<PathBuf>)>,
+    folder_search_rx: Receiver<(u64, Vec<PathBuf>)>,
     pub palette_symbols: Vec<DocumentSymbol>,
     pub palette_problems: Vec<(PathBuf, Diagnostic)>,
     pub palette_git_branches: Vec<String>,
@@ -554,6 +564,7 @@ impl TuiApp {
         let (gutter_tx, gutter_rx) = mpsc::channel();
         let (update_tx, update_rx) = mpsc::channel();
         let (lsp_tx, lsp_rx) = mpsc::channel();
+        let (folder_search_tx, folder_search_rx) = mpsc::channel();
 
         let mut tabs: Vec<TuiEditor> = initial_files
             .into_iter()
@@ -624,6 +635,10 @@ impl TuiApp {
             palette_query: String::new(),
             palette_selected: 0,
             palette_files: Vec::new(),
+            palette_folders: Vec::new(),
+            palette_folder_gen: 0,
+            folder_search_tx,
+            folder_search_rx,
             palette_symbols: Vec::new(),
             palette_problems: Vec::new(),
             palette_git_branches: Vec::new(),
@@ -876,6 +891,23 @@ impl TuiApp {
                         changed = true;
                     }
                 }
+            }
+        }
+
+        // Drain async folder-search results for OpenFolder / AddFolder palettes.
+        while let Ok((gen, dirs)) = self.folder_search_rx.try_recv() {
+            if gen == self.palette_folder_gen
+                && self.focus == FocusPane::Palette
+                && matches!(
+                    self.palette_mode,
+                    PaletteMode::OpenFolder | PaletteMode::AddFolder
+                )
+            {
+                self.palette_folders = dirs;
+                if self.palette_selected >= self.palette_folders.len() {
+                    self.palette_selected = 0;
+                }
+                changed = true;
             }
         }
 
@@ -2886,11 +2918,16 @@ impl TuiApp {
         self.palette_query.clear();
         self.palette_selected = 0;
         self.palette_files.clear();
+        self.palette_folders.clear();
+        self.palette_folder_gen = self.palette_folder_gen.wrapping_add(1);
         self.palette_symbols.clear();
         self.palette_problems.clear();
         self.palette_git_branches.clear();
 
         match mode {
+            PaletteMode::OpenFolder | PaletteMode::AddFolder => {
+                self.refresh_palette_folders();
+            }
             PaletteMode::QuickOpen => {
                 if let Some(tree) = &self.file_tree {
                     self.palette_files = tree
@@ -2947,7 +2984,50 @@ impl TuiApp {
         self.focus = FocusPane::Palette;
     }
 
+    fn refresh_palette_folders(&mut self) {
+        self.palette_folder_gen = self.palette_folder_gen.wrapping_add(1);
+        let gen = self.palette_folder_gen;
+        let query = self.palette_query.clone();
+        let workspace_root = self.workspace_dir().map(Path::to_path_buf);
+        let tx = self.folder_search_tx.clone();
+        thread::spawn(move || {
+            let dirs = workspace::search_directories(&query, workspace_root.as_deref(), 12);
+            let _ = tx.send((gen, dirs));
+        });
+    }
+
+    pub fn add_workspace_folder(&mut self, root: PathBuf) {
+        let root = root.canonicalize().unwrap_or(root);
+        if !root.is_dir() {
+            self.notice = Some(format!("Folder not found: {}", root.display()));
+            return;
+        }
+        if let Some(tree) = &mut self.file_tree {
+            match tree.add_root(root.clone()) {
+                Ok(true) => {
+                    if !self.layout.has_any_sidebar() {
+                        self.layout.set_explorer_position(PanelPosition::Left);
+                    }
+                    self.sidebar_open = true;
+                    self.sidebar_tab = SidebarTab::Explorer;
+                    self.notice = Some(format!("Added folder: {}", root.display()));
+                    self.start_git_discovery(self.workspace_dir().map(Path::to_path_buf));
+                }
+                Ok(false) => {
+                    self.notice = Some(format!("Folder already in workspace: {}", root.display()));
+                }
+                Err(err) => {
+                    self.notice = Some(format!("Add folder failed: {err}"));
+                }
+            }
+        } else {
+            self.open_workspace(root);
+        }
+    }
+
     fn close_palette(&mut self) {
+        self.palette_folders.clear();
+        self.palette_folder_gen = self.palette_folder_gen.wrapping_add(1);
         if let Some(prev) = self.theme_before_preview.take() {
             self.theme = prev;
         }
@@ -3149,10 +3229,35 @@ impl TuiApp {
                 format!("Save file as: {}", self.palette_query),
                 "Enter".to_string(),
             )],
-            PaletteMode::OpenFolder => vec![(
-                format!("Open folder: {}", self.palette_query),
-                "Enter".to_string(),
-            )],
+            PaletteMode::OpenFolder | PaletteMode::AddFolder => {
+                if self.palette_folders.is_empty() {
+                    let verb = if self.palette_mode == PaletteMode::AddFolder {
+                        "Add folder"
+                    } else {
+                        "Open folder"
+                    };
+                    vec![(
+                        format!("{verb}: {}", self.palette_query),
+                        "Enter".to_string(),
+                    )]
+                } else {
+                    self.palette_folders
+                        .iter()
+                        .map(|p| {
+                            let name = p
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .map(ToString::to_string)
+                                .unwrap_or_else(|| p.display().to_string());
+                            let parent = p
+                                .parent()
+                                .map(|d| d.display().to_string())
+                                .unwrap_or_default();
+                            (name, parent)
+                        })
+                        .collect()
+                }
+            }
             PaletteMode::GoToSymbol => self
                 .palette_symbols
                 .iter()
@@ -3553,6 +3658,19 @@ impl TuiApp {
                 }
                 self.preview_selected_palette_item();
             }
+            KeyCode::Tab
+                if matches!(
+                    self.palette_mode,
+                    PaletteMode::OpenFolder | PaletteMode::AddFolder
+                ) =>
+            {
+                if let Some(chosen) = self.palette_folders.get(self.palette_selected).cloned() {
+                    self.palette_query =
+                        format!("{}{}", chosen.display(), std::path::MAIN_SEPARATOR);
+                    self.palette_selected = 0;
+                    self.refresh_palette_folders();
+                }
+            }
             KeyCode::Enter => self.confirm_palette(),
             KeyCode::Backspace => {
                 self.palette_query.pop();
@@ -3565,6 +3683,11 @@ impl TuiApp {
                             .map(|(_, p)| p)
                             .collect();
                     }
+                } else if matches!(
+                    self.palette_mode,
+                    PaletteMode::OpenFolder | PaletteMode::AddFolder
+                ) {
+                    self.refresh_palette_folders();
                 }
                 self.preview_selected_palette_item();
             }
@@ -3579,6 +3702,11 @@ impl TuiApp {
                             .map(|(_, p)| p)
                             .collect();
                     }
+                } else if matches!(
+                    self.palette_mode,
+                    PaletteMode::OpenFolder | PaletteMode::AddFolder
+                ) {
+                    self.refresh_palette_folders();
                 }
                 self.preview_selected_palette_item();
             }
@@ -3712,12 +3840,34 @@ impl TuiApp {
             PaletteMode::LayoutConfig => {
                 self.close_palette();
             }
-            PaletteMode::OpenFolder => {
+            PaletteMode::OpenFolder | PaletteMode::AddFolder => {
+                let is_add = mode == PaletteMode::AddFolder;
                 let raw = query.trim().to_string();
+                let expanded = if raw.is_empty() {
+                    None
+                } else {
+                    let p = expand_user_path(&raw, self.workspace_dir());
+                    p.is_dir().then_some(p)
+                };
+                let target = expanded
+                    .or_else(|| self.palette_folders.get(sel).cloned())
+                    .or_else(|| {
+                        if raw.is_empty() {
+                            None
+                        } else {
+                            workspace::search_directories(&raw, self.workspace_dir(), 1)
+                                .into_iter()
+                                .next()
+                        }
+                    });
                 self.close_palette();
-                if !raw.is_empty() {
-                    let target = expand_user_path(&raw, self.workspace_dir());
-                    self.open_workspace(target);
+                match target {
+                    Some(dir) if is_add => self.add_workspace_folder(dir),
+                    Some(dir) => self.open_workspace(dir),
+                    None if !raw.is_empty() => {
+                        self.notice = Some(format!("Folder not found: {raw}"));
+                    }
+                    None => {}
                 }
             }
             PaletteMode::GitMenu => {
@@ -3793,6 +3943,9 @@ impl TuiApp {
             }
             "workspace.openFolder" | "workbench.action.files.openFolder" => {
                 self.open_palette(PaletteMode::OpenFolder)
+            }
+            "workspace.addFolder" | "workbench.action.addRootFolder" => {
+                self.open_palette(PaletteMode::AddFolder)
             }
             "workbench.action.showCommands" => self.open_palette(PaletteMode::Commands),
             "view.explorer" | "workbench.action.toggleSidebarVisibility" => self.toggle_sidebar(),

@@ -1415,6 +1415,7 @@ fn draw_palette(frame: &mut Frame, app: &TuiApp, area: Rect) {
         PaletteMode::LayoutConfig => " Customize Layout ",
         PaletteMode::SaveAs => " Save As ",
         PaletteMode::OpenFolder => " Open Folder ",
+        PaletteMode::AddFolder => " Add Folder to Workspace ",
         PaletteMode::GitMenu => " Git Options ",
         PaletteMode::GitBranches => " Switch Branch ",
         PaletteMode::FileHistory => " Git File History ",
@@ -1781,5 +1782,56 @@ mod tests {
         assert_eq!(pad_or_truncate("abcdef", 4).chars().count(), 4);
         assert_eq!(pad_or_truncate("áéíóú", 3).chars().count(), 3);
         assert_eq!(pad_or_truncate("abc", 0), "");
+    }
+
+    #[test]
+    fn open_folder_and_add_folder_palettes_list_matching_directories_by_name() {
+        let base = std::env::temp_dir().join(format!(
+            "fastide-tui-folder-search-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws_a = base.join("alpha-ws");
+        let ws_b = base.join("beta-service");
+        std::fs::create_dir_all(&ws_a).unwrap();
+        std::fs::create_dir_all(&ws_b).unwrap();
+
+        let mut app = TuiApp::new_with_session_path(vec![ws_a.clone()], None);
+        assert!(app.execute_command("workbench.action.addRootFolder"));
+        assert_eq!(app.palette_mode, PaletteMode::AddFolder);
+        for ch in "beta".chars() {
+            app.handle_key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char(ch),
+                crossterm::event::KeyModifiers::NONE,
+            ));
+        }
+
+        // Wait briefly for the background folder search to deliver results into tick().
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            app.tick(1);
+            if app.palette_folders.iter().any(|p| p.ends_with("beta-service")) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            app.palette_folders.iter().any(|p| p.ends_with("beta-service")),
+            "expected 'beta-service' in matching directories: {:?}",
+            app.palette_folders
+        );
+
+        let frame = render_to_string(&mut app, 120, 36);
+        assert!(frame.contains("Add Folder to Workspace"));
+        assert!(frame.contains("beta-service"));
+
+        // Pressing Enter adds the matched directory to the workspace.
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Enter,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert_eq!(app.file_tree.as_ref().unwrap().roots().len(), 2);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

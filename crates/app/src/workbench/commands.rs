@@ -392,15 +392,6 @@ impl Workbench {
             }
             "workbench.action.openFolderNewWindow" => {
                 self.open_palette(PaletteMode::OpenFolderNewWindow, window, cx);
-                let base = self
-                    .workspace_dir()
-                    .and_then(|path| path.parent())
-                    .map(|path| path.to_path_buf())
-                    .or_else(|| std::env::var("HOME").ok().map(PathBuf::from));
-                if let Some(base) = base {
-                    self.palette_query
-                        .set_text(format!("{}{}", base.display(), std::path::MAIN_SEPARATOR));
-                }
                 self.palette_selected = 0;
                 self.refresh_folder_matches(cx);
                 cx.notify();
@@ -421,29 +412,12 @@ impl Workbench {
             }
             "workbench.action.files.openFolder" => {
                 self.open_palette(PaletteMode::OpenFolder, window, cx);
-                let root = self
-                    .workspace_dir()
-                    .map(|path| path.to_path_buf())
-                    .or_else(|| std::env::var("HOME").ok().map(PathBuf::from));
-                if let Some(root) = root {
-                    self.palette_query
-                        .set_text(format!("{}{}", root.display(), std::path::MAIN_SEPARATOR));
-                }
                 self.palette_selected = 0;
                 self.refresh_folder_matches(cx);
                 cx.notify();
             }
             "workbench.action.addRootFolder" => {
                 self.open_palette(PaletteMode::AddFolder, window, cx);
-                let base = self
-                    .workspace_dir()
-                    .and_then(|path| path.parent())
-                    .map(|path| path.to_path_buf())
-                    .or_else(|| std::env::var("HOME").ok().map(PathBuf::from));
-                if let Some(base) = base {
-                    self.palette_query
-                        .set_text(format!("{}{}", base.display(), std::path::MAIN_SEPARATOR));
-                }
                 self.palette_selected = 0;
                 self.refresh_folder_matches(cx);
                 cx.notify();

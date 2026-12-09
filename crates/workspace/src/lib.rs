@@ -8,8 +8,8 @@ mod tree;
 mod watcher;
 
 pub use config::{
-    canonicalize_dir, expand_user_path, resolve_startup_workspace_roots, user_config_path,
-    write_text_atomic,
+    canonicalize_dir, expand_user_path, resolve_startup_workspace_roots, search_directories,
+    search_directories_in_roots, user_config_path, write_text_atomic,
 };
 pub use icons::{icon_for_path, FileIcon};
 pub use settings::Settings;

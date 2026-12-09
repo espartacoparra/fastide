@@ -232,12 +232,14 @@ impl Workbench {
         self.palette_folder_gen = self.palette_folder_gen.wrapping_add(1);
         let gen = self.palette_folder_gen;
         let query = self.palette_query.as_str().to_string();
+        let workspace_root = self.workspace_dir().map(|p| p.to_path_buf());
         cx.spawn(async move |this, cx| {
             let (dirs, is_dir) = cx
                 .background_executor()
                 .spawn(async move {
-                    let is_dir = expand_folder_query(&query).is_dir();
-                    (scan_folder_matches(&query), is_dir)
+                    let is_dir = !query.trim().is_empty() && expand_folder_query(&query).is_dir();
+                    let dirs = workspace::search_directories(&query, workspace_root.as_deref(), 12);
+                    (dirs, is_dir)
                 })
                 .await;
             let _ = this.update(cx, |wb, cx| {
@@ -1064,10 +1066,30 @@ impl Workbench {
                             )),
                     );
                 }
-                for (idx, dir) in self.open_folder_matches().into_iter().enumerate() {
+                let matches = self.open_folder_matches();
+                if matches.is_empty() && !self.palette_query_is_dir {
+                    list = list.child(
+                        div()
+                            .px(px(12.0))
+                            .py(px(8.0))
+                            .text_size(px(12.0))
+                            .text_color(hsla(t.muted_fg))
+                            .child("No matching directories found."),
+                    );
+                }
+                let palette_mode = self.palette_mode;
+                for (idx, dir) in matches.into_iter().enumerate() {
                     let selected = idx == self.palette_selected;
-                    let display = dir.display().to_string();
-                    let browse_target = display.clone();
+                    let folder_name = dir
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| dir.display().to_string());
+                    let parent_display = dir
+                        .parent()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default();
+                    let target_dir = dir.clone();
                     list = list.child(
                         div()
                             .id(("palette-folder", idx))
@@ -1075,6 +1097,7 @@ impl Workbench {
                             .py(px(6.0))
                             .flex()
                             .items_center()
+                            .justify_between()
                             .gap(px(8.0))
                             .cursor(CursorStyle::PointingHand)
                             .bg(if selected {
@@ -1086,25 +1109,63 @@ impl Workbench {
                             .text_color(hsla(t.editor_fg))
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(move |this, _e, _w, cx| {
-                                    this.palette_query.set_text(format!(
-                                        "{}{}",
-                                        browse_target,
-                                        std::path::MAIN_SEPARATOR
-                                    ));
-                                    this.palette_selected = 0;
-                                    this.refresh_folder_matches(cx);
-                                    cx.notify();
+                                cx.listener(move |this, _e, w, cx| match palette_mode {
+                                    PaletteMode::SaveAs => {
+                                        this.palette_query.set_text(format!(
+                                            "{}{}",
+                                            target_dir.display(),
+                                            std::path::MAIN_SEPARATOR
+                                        ));
+                                        this.palette_selected = 0;
+                                        this.refresh_folder_matches(cx);
+                                        cx.notify();
+                                    }
+                                    PaletteMode::OpenFolderNewWindow => {
+                                        this.close_palette(w, cx);
+                                        if let Err(err) = spawn_new_window(Some(&target_dir)) {
+                                            this.notice = Some(err);
+                                        } else {
+                                            this.notice = Some(format!(
+                                                "Opened {} in new window",
+                                                target_dir.display()
+                                            ));
+                                        }
+                                        cx.notify();
+                                    }
+                                    PaletteMode::AddFolder => {
+                                        this.close_palette(w, cx);
+                                        this.add_workspace_folder(target_dir.clone(), w, cx);
+                                    }
+                                    _ => {
+                                        this.close_palette(w, cx);
+                                        this.open_workspace(target_dir.clone(), w, cx);
+                                    }
                                 }),
                             )
                             .child(
                                 div()
-                                    .w(px(16.0))
-                                    .text_size(px(12.0))
-                                    .text_color(hsla(t.muted_fg))
-                                    .child(icons::icon(icons::CHEVRON_RIGHT, 12.0)),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .flex_shrink_0()
+                                    .child(
+                                        div()
+                                            .w(px(16.0))
+                                            .text_size(px(12.0))
+                                            .text_color(hsla(t.muted_fg))
+                                            .child(icons::icon(icons::CHEVRON_RIGHT, 12.0)),
+                                    )
+                                    .child(folder_name),
                             )
-                            .child(display),
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_size(px(11.0))
+                                    .text_color(hsla(t.muted_fg))
+                                    .child(parent_display),
+                            ),
                     );
                 }
             }
@@ -1645,43 +1706,9 @@ fn split_quick_open_display(rel: &str) -> (&str, Option<&str>) {
     }
 }
 
+#[cfg(test)]
 fn scan_folder_matches(query_str: &str) -> Vec<PathBuf> {
-    let query = expand_folder_query(query_str);
-    let (parent, fragment) = if query.is_dir() {
-        (query, String::new())
-    } else {
-        let parent = query
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| PathBuf::from(std::path::MAIN_SEPARATOR.to_string()));
-        let fragment = query
-            .file_name()
-            .and_then(|name| name.to_str())
-            .map(|name| name.to_lowercase())
-            .unwrap_or_default();
-        (parent, fragment)
-    };
-
-    let Ok(read) = std::fs::read_dir(&parent) else {
-        return Vec::new();
-    };
-    let mut dirs: Vec<PathBuf> = read
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.is_dir())
-        .filter(|path| {
-            if fragment.is_empty() {
-                return true;
-            }
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.to_lowercase().starts_with(&fragment))
-        })
-        .collect();
-    dirs.sort();
-    dirs.truncate(12);
-    dirs
+    workspace::search_directories(query_str, None, 12)
 }
 
 fn parse_line_col(input: &str) -> (Option<usize>, usize) {
