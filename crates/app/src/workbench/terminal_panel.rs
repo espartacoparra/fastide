@@ -422,9 +422,14 @@ impl Workbench {
         }
     }
 
-    pub(super) fn spawn_terminal_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn spawn_terminal_in_dir(
+        &mut self,
+        cwd: Option<&std::path::Path>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let (rows, cols) = self.terminal_grid(window);
-        match TerminalSession::spawn(self.workspace_dir(), rows, cols) {
+        match TerminalSession::spawn(cwd, rows, cols) {
             Ok(session) => {
                 self.terminals.push(session);
                 self.active_terminal = self.terminals.len() - 1;
@@ -436,6 +441,15 @@ impl Workbench {
         }
         self.terminal_open = true;
         self.focus_terminal(window, cx);
+    }
+
+    pub(super) fn spawn_terminal_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.file_tree.as_ref().is_some_and(|t| t.roots().len() > 1) {
+            self.prompt_project_root(super::PendingRootAction::OpenTerminal, window, cx);
+            return;
+        }
+        let cwd = self.workspace_dir().map(std::path::Path::to_path_buf);
+        self.spawn_terminal_in_dir(cwd.as_deref(), window, cx);
     }
 
     pub(super) fn focus_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {

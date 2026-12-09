@@ -89,6 +89,8 @@ enum PaletteMode {
     OpenFolderNewWindow,
     AddFolder,
     RemoveFolder,
+    PickProjectRoot,
+    MoveToFolder,
     SaveAs,
     References,
     ThemePicker,
@@ -110,6 +112,13 @@ enum InputFocus {
     GlobalReplace,
     FindQuery,
     ReplaceQuery,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PendingRootAction {
+    CreateFile,
+    CreateFolder,
+    OpenTerminal,
 }
 
 #[derive(Debug, Clone)]
@@ -434,6 +443,11 @@ pub struct Workbench {
     selected_tree_path: Option<PathBuf>,
     explorer_scroll_row: usize,
     explorer_prompt: Option<ExplorerPrompt>,
+    explorer_context_menu: Option<(PathBuf, bool, bool, gpui::Point<gpui::Pixels>)>,
+    explorer_clipboard: Option<(PathBuf, bool)>,
+    editor_context_menu: Option<gpui::Point<gpui::Pixels>>,
+    pending_root_action: Option<PendingRootAction>,
+    move_source_path: Option<PathBuf>,
     // Phase 5: PTY terminal tabs
     terminals: Vec<TerminalSession>,
     active_terminal: usize,
@@ -835,6 +849,11 @@ impl Workbench {
             selected_tree_path: None,
             explorer_scroll_row: 0,
             explorer_prompt: None,
+            explorer_context_menu: None,
+            explorer_clipboard: None,
+            editor_context_menu: None,
+            pending_root_action: None,
+            move_source_path: None,
             terminals: Vec::new(),
             active_terminal: 0,
             terminal_error: None,
@@ -2194,6 +2213,8 @@ impl Workbench {
         self.branch_items.shrink_to_fit();
         self.history_items.clear();
         self.history_items.shrink_to_fit();
+        self.pending_root_action = None;
+        self.move_source_path = None;
         if let Some(prev) = self.theme_before_preview.take() {
             self.apply_theme(prev, cx);
         }
@@ -2431,6 +2452,522 @@ impl Workbench {
         } else {
             self.open_workspace(root, window, cx);
         }
+    }
+
+    pub(super) fn prompt_project_root(
+        &mut self,
+        action: PendingRootAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_root_action = Some(action);
+        self.open_palette(PaletteMode::PickProjectRoot, window, cx);
+    }
+
+    fn execute_root_action(
+        &mut self,
+        action: PendingRootAction,
+        root: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            PendingRootAction::CreateFile => {
+                self.start_explorer_prompt(
+                    ExplorerPrompt::NewFile {
+                        parent: root,
+                        value: String::new(),
+                    },
+                    window,
+                    cx,
+                );
+            }
+            PendingRootAction::CreateFolder => {
+                self.start_explorer_prompt(
+                    ExplorerPrompt::NewFolder {
+                        parent: root,
+                        value: String::new(),
+                    },
+                    window,
+                    cx,
+                );
+            }
+            PendingRootAction::OpenTerminal => {
+                self.spawn_terminal_in_dir(Some(&root), window, cx);
+            }
+        }
+    }
+
+    fn filtered_move_dirs(&self) -> Vec<(String, PathBuf)> {
+        let Some(tree) = &self.file_tree else {
+            return Vec::new();
+        };
+        let q = self.palette_query.trim().to_ascii_lowercase();
+        tree.list_dirs(200)
+            .into_iter()
+            .filter(|(label, _)| q.is_empty() || label.to_ascii_lowercase().contains(&q))
+            .take(12)
+            .collect()
+    }
+
+    fn update_open_tab_paths(&mut self, old_path: &Path, new_path: &Path, cx: &mut Context<Self>) {
+        for editor in &self.tabs {
+            editor.update(cx, |e, cx| {
+                if let Some(cur) = &e.file_path {
+                    if cur == old_path {
+                        e.file_path = Some(new_path.to_path_buf());
+                        cx.notify();
+                    } else if let Ok(rel) = cur.strip_prefix(old_path) {
+                        e.file_path = Some(new_path.join(rel));
+                        cx.notify();
+                    }
+                }
+            });
+        }
+    }
+
+    fn copy_explorer_entry(&mut self, src: &Path, dest_dir: &Path, cx: &mut Context<Self>) {
+        let Some(tree) = &mut self.file_tree else {
+            return;
+        };
+        match tree.copy_entry(src, dest_dir) {
+            Ok(dest) => {
+                self.selected_tree_path = Some(dest.clone());
+                self.clamp_explorer_scroll();
+                self.refresh_git_for_paths(&[dest], cx);
+                self.notice = Some("Copied successfully".to_string());
+            }
+            Err(err) => self.notice = Some(format!("Copy failed: {err}")),
+        }
+        cx.notify();
+    }
+
+    fn move_explorer_entry(
+        &mut self,
+        src: &Path,
+        dest_dir: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tree) = &mut self.file_tree else {
+            return;
+        };
+        let old = src.to_path_buf();
+        match tree.move_entry(src, dest_dir) {
+            Ok(dest) => {
+                self.update_open_tab_paths(&old, &dest, cx);
+                self.selected_tree_path = Some(dest.clone());
+                self.clamp_explorer_scroll();
+                self.refresh_git_for_paths(&[old, dest], cx);
+                self.sync_title(window, cx);
+                self.save_session(cx);
+                self.notice = Some("Moved successfully".to_string());
+            }
+            Err(err) => self.notice = Some(format!("Move failed: {err}")),
+        }
+        cx.notify();
+    }
+
+    fn delete_explorer_entry(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tree) = &mut self.file_tree else {
+            return;
+        };
+        let old = path.to_path_buf();
+        match tree.delete(path) {
+            Ok(()) => {
+                if self.selected_tree_path.as_ref() == Some(&old) {
+                    self.selected_tree_path = None;
+                }
+                self.clamp_explorer_scroll();
+                self.refresh_git_for_paths(&[old], cx);
+                self.sync_title(window, cx);
+                self.notice = Some("Deleted".to_string());
+            }
+            Err(err) => self.notice = Some(format!("Delete failed: {err}")),
+        }
+        cx.notify();
+    }
+
+    fn render_explorer_context_menu(
+        &self,
+        path: PathBuf,
+        is_dir: bool,
+        is_root: bool,
+        pos: gpui::Point<gpui::Pixels>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let t = &self.theme;
+        let menu_w = 220.0_f32;
+        let left = f32::from(pos.x).max(8.0);
+        let top = f32::from(pos.y).max(36.0);
+        let target_dir = if is_dir {
+            path.clone()
+        } else {
+            path.parent().unwrap_or(&path).to_path_buf()
+        };
+        let has_clipboard = self.explorer_clipboard.is_some();
+        let multi_root = self
+            .file_tree
+            .as_ref()
+            .is_some_and(|ft| ft.roots().len() > 1);
+        let rel_path = self
+            .file_tree
+            .as_ref()
+            .map(|ft| ft.relative_display(&path))
+            .unwrap_or_else(|| path.display().to_string());
+
+        let item = |id: &'static str, label: &'static str, danger: bool| {
+            div()
+                .id(id)
+                .h(px(26.0))
+                .px(px(12.0))
+                .flex()
+                .items_center()
+                .cursor(CursorStyle::PointingHand)
+                .text_size(px(12.0))
+                .text_color(if danger {
+                    gpui::Hsla::from(rgb(0xf48771))
+                } else {
+                    hsla(t.sidebar_fg)
+                })
+                .hover(|s| s.bg(hsla(t.palette_selected_bg)))
+                .child(label)
+        };
+        let sep = || {
+            div()
+                .h(px(1.0))
+                .w_full()
+                .my(px(4.0))
+                .bg(hsla(t.panel_border))
+        };
+
+        let mut menu = div()
+            .id("explorer-ctx-menu")
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .w(px(menu_w))
+            .py(px(4.0))
+            .flex()
+            .flex_col()
+            .bg(hsla(t.palette_bg))
+            .border_1()
+            .border_color(hsla(t.palette_border))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_this, _e, _w, cx| cx.stop_propagation()),
+            );
+
+        if !is_dir {
+            let open_p = path.clone();
+            menu = menu.child(item("exp-ctx-open", "Open File", false).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _e, w, cx| {
+                    this.explorer_context_menu = None;
+                    this.open_or_focus_file(open_p.clone(), w, cx);
+                }),
+            ));
+        }
+        let nf_dir = target_dir.clone();
+        menu = menu.child(item("exp-ctx-newfile", "New File...", false).on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _e, w, cx| {
+                this.explorer_context_menu = None;
+                this.start_explorer_prompt(
+                    ExplorerPrompt::NewFile {
+                        parent: nf_dir.clone(),
+                        value: String::new(),
+                    },
+                    w,
+                    cx,
+                );
+            }),
+        ));
+        let nd_dir = target_dir.clone();
+        menu = menu.child(
+            item("exp-ctx-newfolder", "New Folder...", false).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _e, w, cx| {
+                    this.explorer_context_menu = None;
+                    this.start_explorer_prompt(
+                        ExplorerPrompt::NewFolder {
+                            parent: nd_dir.clone(),
+                            value: String::new(),
+                        },
+                        w,
+                        cx,
+                    );
+                }),
+            ),
+        );
+        let term_dir = target_dir.clone();
+        menu = menu.child(
+            item("exp-ctx-term", "Open in Integrated Terminal", false).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _e, w, cx| {
+                    this.explorer_context_menu = None;
+                    this.spawn_terminal_in_dir(Some(&term_dir), w, cx);
+                }),
+            ),
+        );
+
+        menu = menu.child(sep());
+
+        let cp_src = path.clone();
+        menu = menu.child(item("exp-ctx-copy", "Copy", false).on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _e, _w, cx| {
+                this.explorer_context_menu = None;
+                this.explorer_clipboard = Some((cp_src.clone(), false));
+                this.notice = Some("Copied to explorer clipboard".to_string());
+                cx.notify();
+            }),
+        ));
+        if !is_root {
+            let cut_src = path.clone();
+            menu = menu.child(item("exp-ctx-cut", "Cut (Move)", false).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _e, _w, cx| {
+                    this.explorer_context_menu = None;
+                    this.explorer_clipboard = Some((cut_src.clone(), true));
+                    this.notice = Some("Cut to explorer clipboard (use Paste to move)".to_string());
+                    cx.notify();
+                }),
+            ));
+        }
+        if has_clipboard {
+            let paste_dir = target_dir.clone();
+            menu = menu.child(item("exp-ctx-paste", "Paste", false).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _e, w, cx| {
+                    this.explorer_context_menu = None;
+                    if let Some((src, is_cut)) = this.explorer_clipboard.clone() {
+                        if is_cut {
+                            this.explorer_clipboard = None;
+                            this.move_explorer_entry(&src, &paste_dir, w, cx);
+                        } else {
+                            this.copy_explorer_entry(&src, &paste_dir, cx);
+                        }
+                    }
+                }),
+            ));
+        }
+        if !is_root {
+            let mv_src = path.clone();
+            menu = menu.child(item("exp-ctx-move", "Move to...", false).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _e, w, cx| {
+                    this.explorer_context_menu = None;
+                    this.move_source_path = Some(mv_src.clone());
+                    this.open_palette(PaletteMode::MoveToFolder, w, cx);
+                }),
+            ));
+            let ren_p = path.clone();
+            let ren_name = ren_p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            menu = menu.child(item("exp-ctx-rename", "Rename...", false).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _e, w, cx| {
+                    this.explorer_context_menu = None;
+                    this.start_explorer_prompt(
+                        ExplorerPrompt::Rename {
+                            target: ren_p.clone(),
+                            value: ren_name.clone(),
+                        },
+                        w,
+                        cx,
+                    );
+                }),
+            ));
+        }
+
+        menu = menu.child(sep());
+        let abs_str = path.display().to_string();
+        menu = menu.child(item("exp-ctx-copy-path", "Copy Path", false).on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _e, _w, cx| {
+                this.explorer_context_menu = None;
+                cx.write_to_clipboard(ClipboardItem::new_string(abs_str.clone()));
+                this.notice = Some("Copied path to clipboard".to_string());
+                cx.notify();
+            }),
+        ));
+        menu = menu.child(
+            item("exp-ctx-copy-rel", "Copy Relative Path", false).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _e, _w, cx| {
+                    this.explorer_context_menu = None;
+                    cx.write_to_clipboard(ClipboardItem::new_string(rel_path.clone()));
+                    this.notice = Some("Copied relative path to clipboard".to_string());
+                    cx.notify();
+                }),
+            ),
+        );
+
+        if !is_root {
+            let del_p = path.clone();
+            menu = menu
+                .child(sep())
+                .child(item("exp-ctx-delete", "Delete", true).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _e, w, cx| {
+                        this.explorer_context_menu = None;
+                        this.delete_explorer_entry(&del_p, w, cx);
+                    }),
+                ));
+        } else if multi_root {
+            let rm_p = path.clone();
+            menu = menu.child(sep()).child(
+                item("exp-ctx-rm-root", "Remove Folder from Workspace", true).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _e, w, cx| {
+                        this.explorer_context_menu = None;
+                        this.remove_workspace_folder(&rm_p, w, cx);
+                    }),
+                ),
+            );
+        }
+
+        div()
+            .id("explorer-ctx-backdrop")
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .size_full()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _e, _w, cx| {
+                    this.explorer_context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _e, _w, cx| {
+                    this.explorer_context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .child(menu)
+    }
+
+    fn render_editor_context_menu(
+        &self,
+        pos: gpui::Point<gpui::Pixels>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let t = &self.theme;
+        let menu_w = 210.0_f32;
+        let left = f32::from(pos.x).max(8.0);
+        let top = f32::from(pos.y).max(36.0);
+
+        let item = |id: &'static str, label: &'static str, cmd: &'static str| {
+            div()
+                .id(id)
+                .h(px(26.0))
+                .px(px(12.0))
+                .flex()
+                .items_center()
+                .cursor(CursorStyle::PointingHand)
+                .text_size(px(12.0))
+                .text_color(hsla(t.sidebar_fg))
+                .hover(|s| s.bg(hsla(t.palette_selected_bg)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _e, w, cx| {
+                        this.editor_context_menu = None;
+                        this.execute_command(cmd, w, cx);
+                    }),
+                )
+                .child(label)
+        };
+        let sep = || {
+            div()
+                .h(px(1.0))
+                .w_full()
+                .my(px(4.0))
+                .bg(hsla(t.panel_border))
+        };
+
+        let menu = div()
+            .id("editor-ctx-menu")
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .w(px(menu_w))
+            .py(px(4.0))
+            .flex()
+            .flex_col()
+            .bg(hsla(t.palette_bg))
+            .border_1()
+            .border_color(hsla(t.palette_border))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_this, _e, _w, cx| cx.stop_propagation()),
+            )
+            .child(item(
+                "ed-ctx-cut",
+                "Cut",
+                "editor.action.clipboardCutAction",
+            ))
+            .child(item(
+                "ed-ctx-copy",
+                "Copy",
+                "editor.action.clipboardCopyAction",
+            ))
+            .child(item(
+                "ed-ctx-paste",
+                "Paste",
+                "editor.action.clipboardPasteAction",
+            ))
+            .child(item(
+                "ed-ctx-selall",
+                "Select All",
+                "editor.action.selectAll",
+            ))
+            .child(sep())
+            .child(item(
+                "ed-ctx-def",
+                "Go to Definition",
+                "editor.action.revealDefinition",
+            ))
+            .child(item(
+                "ed-ctx-refs",
+                "Go to References",
+                "editor.action.goToReferences",
+            ))
+            .child(item(
+                "ed-ctx-fmt",
+                "Format Document",
+                "editor.action.formatDocument",
+            ))
+            .child(sep())
+            .child(item("ed-ctx-hist", "Git: File History", "git.fileHistory"));
+
+        div()
+            .id("editor-ctx-backdrop")
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .size_full()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _e, _w, cx| {
+                    this.editor_context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _e, _w, cx| {
+                    this.editor_context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .child(menu)
     }
 
     fn remove_workspace_folder(
@@ -2719,7 +3256,9 @@ impl Workbench {
                 cx.notify();
             }
             "explorer.newFile" => {
-                if let Some(parent) = self.explorer_target_dir() {
+                if self.file_tree.as_ref().is_some_and(|t| t.roots().len() > 1) {
+                    self.prompt_project_root(PendingRootAction::CreateFile, window, cx);
+                } else if let Some(parent) = self.explorer_target_dir() {
                     self.start_explorer_prompt(
                         ExplorerPrompt::NewFile {
                             parent,
@@ -2731,7 +3270,9 @@ impl Workbench {
                 }
             }
             "explorer.newFolder" => {
-                if let Some(parent) = self.explorer_target_dir() {
+                if self.file_tree.as_ref().is_some_and(|t| t.roots().len() > 1) {
+                    self.prompt_project_root(PendingRootAction::CreateFolder, window, cx);
+                } else if let Some(parent) = self.explorer_target_dir() {
                     self.start_explorer_prompt(
                         ExplorerPrompt::NewFolder {
                             parent,
@@ -3787,6 +4328,8 @@ impl Workbench {
             | PaletteMode::AddFolder
             | PaletteMode::SaveAs => self.open_folder_matches().len(),
             PaletteMode::RemoveFolder => self.filtered_workspace_roots().len(),
+            PaletteMode::PickProjectRoot => self.filtered_workspace_roots().len(),
+            PaletteMode::MoveToFolder => self.filtered_move_dirs().len(),
             PaletteMode::References => self.reference_items.len().min(12),
             PaletteMode::ThemePicker => self.filtered_themes().len(),
             PaletteMode::LayoutPicker => LayoutPreset::SELECTABLE.len() + 1,
@@ -3947,6 +4490,28 @@ impl Workbench {
                     self.remove_workspace_folder(&root, window, cx);
                 }
             }
+            PaletteMode::PickProjectRoot => {
+                let chosen = self
+                    .filtered_workspace_roots()
+                    .get(self.palette_selected)
+                    .cloned();
+                let action = self.pending_root_action.take();
+                self.close_palette(window, cx);
+                if let (Some(root), Some(action)) = (chosen, action) {
+                    self.execute_root_action(action, root, window, cx);
+                }
+            }
+            PaletteMode::MoveToFolder => {
+                let chosen = self
+                    .filtered_move_dirs()
+                    .get(self.palette_selected)
+                    .map(|(_, p)| p.clone());
+                let src = self.move_source_path.take();
+                self.close_palette(window, cx);
+                if let (Some(src), Some(dest_dir)) = (src, chosen) {
+                    self.move_explorer_entry(&src, &dest_dir, window, cx);
+                }
+            }
             PaletteMode::SaveAs => {
                 let target = expand_folder_query(&self.palette_query);
                 let typed = self.palette_query.trim().to_string();
@@ -4097,8 +4662,14 @@ impl Workbench {
                 return;
             }
         }
-        if self.git_repo_context_menu.is_some() && event.keystroke.key == "escape" {
+        if (self.git_repo_context_menu.is_some()
+            || self.explorer_context_menu.is_some()
+            || self.editor_context_menu.is_some())
+            && event.keystroke.key == "escape"
+        {
             self.git_repo_context_menu = None;
+            self.explorer_context_menu = None;
+            self.editor_context_menu = None;
             cx.notify();
             cx.stop_propagation();
             return;
@@ -4798,6 +5369,21 @@ impl Workbench {
                                         cx.notify();
                                     } else {
                                         this.open_or_focus_file(path.clone(), w, cx);
+                                    }
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener({
+                                    let ctx_path = row.path.clone();
+                                    move |this, e: &MouseDownEvent, _w, cx| {
+                                        cx.stop_propagation();
+                                        this.selected_tree_path = Some(ctx_path.clone());
+                                        this.git_repo_context_menu = None;
+                                        this.editor_context_menu = None;
+                                        this.explorer_context_menu =
+                                            Some((ctx_path.clone(), is_dir, is_root, e.position));
+                                        cx.notify();
                                     }
                                 }),
                             )
@@ -5702,6 +6288,23 @@ impl Workbench {
                 "Remove Folder → ",
                 "Select workspace folder to remove (Enter to remove)...",
             ),
+            PaletteMode::PickProjectRoot => (
+                "Project → ",
+                match self.pending_root_action {
+                    Some(PendingRootAction::CreateFile) => {
+                        "Select project in which to create the new file..."
+                    }
+                    Some(PendingRootAction::CreateFolder) => {
+                        "Select project in which to create the new folder..."
+                    }
+                    Some(PendingRootAction::OpenTerminal) | None => {
+                        "Select project in which to open the terminal..."
+                    }
+                },
+            ),
+            PaletteMode::MoveToFolder => {
+                ("Move To → ", "Filter destination folder (Enter to move)...")
+            }
             PaletteMode::SaveAs => (
                 "Save As → ",
                 "Type destination file path (Tab to complete folder, Enter to save)...",
@@ -6088,6 +6691,88 @@ impl Workbench {
                                     .text_color(hsla(t.muted_fg))
                                     .child(full_str),
                             ),
+                    );
+                }
+            }
+            PaletteMode::PickProjectRoot => {
+                for (idx, root_path) in self.filtered_workspace_roots().into_iter().enumerate() {
+                    let selected = idx == self.palette_selected;
+                    let name = root_path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("workspace")
+                        .to_string();
+                    let full_str = root_path.display().to_string();
+                    let target = root_path.clone();
+                    list = list.child(
+                        div()
+                            .id(("palette-pick-root", idx))
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .cursor(CursorStyle::PointingHand)
+                            .bg(if selected {
+                                hsla(t.palette_selected_bg)
+                            } else {
+                                hsla(t.palette_bg)
+                            })
+                            .text_size(px(12.0))
+                            .text_color(hsla(t.editor_fg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _e, w, cx| {
+                                    let action = this.pending_root_action.take();
+                                    this.close_palette(w, cx);
+                                    if let Some(act) = action {
+                                        this.execute_root_action(act, target.clone(), w, cx);
+                                    }
+                                }),
+                            )
+                            .child(name)
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(hsla(t.muted_fg))
+                                    .child(full_str),
+                            ),
+                    );
+                }
+            }
+            PaletteMode::MoveToFolder => {
+                for (idx, (rel_label, dest_dir)) in
+                    self.filtered_move_dirs().into_iter().enumerate()
+                {
+                    let selected = idx == self.palette_selected;
+                    let target_dir = dest_dir.clone();
+                    list = list.child(
+                        div()
+                            .id(("palette-move-dir", idx))
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .cursor(CursorStyle::PointingHand)
+                            .bg(if selected {
+                                hsla(t.palette_selected_bg)
+                            } else {
+                                hsla(t.palette_bg)
+                            })
+                            .text_size(px(12.0))
+                            .text_color(hsla(t.editor_fg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _e, w, cx| {
+                                    let src = this.move_source_path.take();
+                                    this.close_palette(w, cx);
+                                    if let Some(s) = src {
+                                        this.move_explorer_entry(&s, &target_dir, w, cx);
+                                    }
+                                }),
+                            )
+                            .child(rel_label),
                     );
                 }
             }
@@ -6565,6 +7250,17 @@ impl Render for Workbench {
                                 this.input_focus = InputFocus::Editor;
                             }),
                         )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|this, e: &MouseDownEvent, _w, cx| {
+                                cx.stop_propagation();
+                                this.input_focus = InputFocus::Editor;
+                                this.git_repo_context_menu = None;
+                                this.explorer_context_menu = None;
+                                this.editor_context_menu = Some(e.position);
+                                cx.notify();
+                            }),
+                        )
                         .child(active_editor),
                 );
 
@@ -6846,6 +7542,14 @@ impl Render for Workbench {
 
         if let Some((repo_idx, pos)) = self.git_repo_context_menu {
             root = root.child(self.render_git_repo_context_menu(repo_idx, pos, cx));
+        }
+
+        if let Some((path, is_dir, is_root, pos)) = self.explorer_context_menu.clone() {
+            root = root.child(self.render_explorer_context_menu(path, is_dir, is_root, pos, cx));
+        }
+
+        if let Some(pos) = self.editor_context_menu {
+            root = root.child(self.render_editor_context_menu(pos, cx));
         }
 
         if self.palette_open {

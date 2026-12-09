@@ -291,6 +291,124 @@ impl FileTree {
         Ok(())
     }
 
+    pub fn copy_entry(&mut self, src: &Path, dest_dir: &Path) -> io::Result<PathBuf> {
+        let canon_src = self.ensure_within_roots(src)?;
+        let canon_dest_dir = self.ensure_within_roots(dest_dir)?;
+        if !canon_dest_dir.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "destination is not a directory",
+            ));
+        }
+        let file_name = canon_src
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid source name"))?;
+        let dest = unique_copy_path(&canon_dest_dir, file_name);
+        if canon_src.is_dir() {
+            if canon_dest_dir.starts_with(&canon_src) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "cannot copy directory into itself",
+                ));
+            }
+            copy_dir_recursive(&canon_src, &dest)?;
+        } else {
+            fs::copy(&canon_src, &dest)?;
+        }
+        self.expanded.insert(dest_dir.to_path_buf());
+        self.refresh();
+        Ok(dest)
+    }
+
+    pub fn move_entry(&mut self, src: &Path, dest_dir: &Path) -> io::Result<PathBuf> {
+        if self.is_root(src) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing to move workspace root",
+            ));
+        }
+        let canon_src = self.ensure_within_roots(src)?;
+        let canon_dest_dir = self.ensure_within_roots(dest_dir)?;
+        if !canon_dest_dir.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "destination is not a directory",
+            ));
+        }
+        if canon_src.is_dir() && canon_dest_dir.starts_with(&canon_src) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot move directory into itself",
+            ));
+        }
+        let file_name = canon_src
+            .file_name()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid source name"))?;
+        let dest = canon_dest_dir.join(file_name);
+        if dest == canon_src {
+            return Ok(dest);
+        }
+        if dest.exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("already exists: {}", dest.display()),
+            ));
+        }
+        if fs::rename(&canon_src, &dest).is_err() {
+            if canon_src.is_dir() {
+                copy_dir_recursive(&canon_src, &dest)?;
+                fs::remove_dir_all(&canon_src)?;
+            } else {
+                fs::copy(&canon_src, &dest)?;
+                fs::remove_file(&canon_src)?;
+            }
+        }
+        if self.expanded.remove(src) {
+            self.expanded.insert(dest.clone());
+        }
+        self.expanded.insert(dest_dir.to_path_buf());
+        self.refresh();
+        Ok(dest)
+    }
+
+    pub fn list_dirs(&self, limit: usize) -> Vec<(String, PathBuf)> {
+        const MAX_VISITED_DIRS: usize = 5_000;
+        let mut out = Vec::new();
+        let mut stack: Vec<PathBuf> = self.roots.iter().rev().cloned().collect();
+        let mut visited = 0usize;
+        while let Some(dir) = stack.pop() {
+            if visited >= MAX_VISITED_DIRS || out.len() >= limit {
+                break;
+            }
+            visited += 1;
+            out.push((self.relative_display(&dir), dir.clone()));
+            let Ok(rd) = fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut subdirs = Vec::new();
+            for entry in rd.flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() || !ft.is_dir() {
+                    continue;
+                }
+                let path = entry.path();
+                if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                    if !IGNORED_DIRS.contains(&name) {
+                        subdirs.push(path);
+                    }
+                }
+            }
+            subdirs.sort();
+            for d in subdirs.into_iter().rev() {
+                stack.push(d);
+            }
+        }
+        out
+    }
+
     /// Recursively collects workspace file paths (skipping ignored build/VCS
     /// folders and directory symlinks) up to `limit`, for `Ctrl+P` Quick Open.
     pub fn list_files(&self, limit: usize) -> Vec<PathBuf> {
@@ -583,6 +701,51 @@ impl FileTree {
     }
 }
 
+fn unique_copy_path(dest_dir: &Path, name: &str) -> PathBuf {
+    let direct = dest_dir.join(name);
+    if !direct.exists() {
+        return direct;
+    }
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s, Some(e)),
+        _ => (name, None),
+    };
+    for idx in 1..1_000u32 {
+        let suffix = if idx == 1 {
+            " copy".to_string()
+        } else {
+            format!(" copy {idx}")
+        };
+        let candidate_name = match ext {
+            Some(e) => format!("{stem}{suffix}.{e}"),
+            None => format!("{stem}{suffix}"),
+        };
+        let cand = dest_dir.join(candidate_name);
+        if !cand.exists() {
+            return cand;
+        }
+    }
+    dest_dir.join(format!("{name}.copy"))
+}
+
+fn copy_dir_recursive(src: &Path, dest: &Path) -> io::Result<()> {
+    fs::create_dir_all(dest)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            continue;
+        }
+        let target = dest.join(entry.file_name());
+        if ft.is_dir() {
+            copy_dir_recursive(&entry.path(), &target)?;
+        } else if ft.is_file() {
+            fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
 fn atomic_write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::io::Write;
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
@@ -749,5 +912,33 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn copy_and_move_entries_work_and_block_self_nesting() {
+        let root = make_temp_dir("copy-move");
+        let dir_a = root.join("a");
+        let dir_b = root.join("b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        let file = dir_a.join("hello.txt");
+        fs::write(&file, "world").unwrap();
+
+        let mut tree = FileTree::open(&root).unwrap();
+        let copied_same = tree.copy_entry(&file, &dir_a).unwrap();
+        assert!(copied_same.ends_with("hello copy.txt"));
+        assert_eq!(fs::read_to_string(&copied_same).unwrap(), "world");
+
+        let moved = tree.move_entry(&copied_same, &dir_b).unwrap();
+        assert!(moved.ends_with("hello copy.txt"));
+        assert!(!copied_same.exists());
+        assert!(moved.exists());
+
+        // Cannot move a directory into itself
+        let sub = dir_a.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        assert!(tree.move_entry(&dir_a, &sub).is_err());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -1,0 +1,65 @@
+ Resumen rápido: el peso neto total del despacho (9305.90 kg) está bien calculado y cierra exacto, pero hay 1 bug real en el saldo
+ restante del ticket parcial (PRO-00634947) y 2 detalles menores de redondeo/visualización.
+
+ ────────────────────────────────────────────────────────────────────────────────
+
+ ### 1. Validación del cálculo principal (Cierra exacto ✓)
+
+ ┌──────────────────────────────────────────────────────────────────────┬─────────────────────────────────────────┬───────────────┐
+ │ Concepto                                                             │ Cálculo                                 │ Total         │
+ ├──────────────────────────────────────────────────────────────────────┼─────────────────────────────────────────┼───────────────┤
+ │ Bruto total descontado de los 15 tickets (sum(peso_bruto_restado))   │ 14 completos + 502 del parcial          │ 11,480.00 kg  │
+ ├──────────────────────────────────────────────────────────────────────┼─────────────────────────────────────────┼───────────────┤
+ │ Cestas de piso / merma (70 cestas, no viajan en el camión)           │ 44×2.2 + 15×1.6 + 5×1.7 + 5×1.8 + 1×2.5 │ -140.80 kg    │
+ ├──────────────────────────────────────────────────────────────────────┼─────────────────────────────────────────┼───────────────┤
+ │ Peso Bruto del despacho (peso_bruto)                                 │ 11,480.00 - 140.80                      │ 11,339.20 kg  │
+ ├──────────────────────────────────────────────────────────────────────┼─────────────────────────────────────────┼───────────────┤
+ │ Tara cestas despachadas (439 × CESTA PBA 2.2)                        │ 439 × 2.2                               │ -965.80 kg    │
+ ├──────────────────────────────────────────────────────────────────────┼─────────────────────────────────────────┼───────────────┤
+ │ Tara de las 14 paletas vacías pesadas (prorrateadas en tickets 1–14) │ 2×30 + 6×27.45833 + 6×21.45833          │ -353.50 kg    │
+ ├──────────────────────────────────────────────────────────────────────┼─────────────────────────────────────────┼───────────────┤
+ │ Tara total calculada (Tara calc en pantalla)                         │ 965.80 + 353.50                         │ 1,319.30 kg   │
+ ├──────────────────────────────────────────────────────────────────────┼─────────────────────────────────────────┼───────────────┤
+ │ Merma registrada (70 cestas × 10.20 kg, 51 kg × 14 tickets)          │ sum(mermas[].peso)                      │ -714.00 kg    │
+ ├──────────────────────────────────────────────────────────────────────┼─────────────────────────────────────────┼───────────────┤
+ │ PESO NETO DESPACHADO (peso_neto)                                     │ 11,339.20 - 1,319.30 - 714.00           │ 9,305.90 kg ✓ │
+ └──────────────────────────────────────────────────────────────────────┴─────────────────────────────────────────┴───────────────┘
+
+ - También coincide con detalles_romana.resultado (9305.9).
+ - La diferencia contra los 9424.2 kg del papel (Tabla Rápida 2) es porque en papel descontaron 1086 kg (293 + 261 + 532) entre merma
+   y paletas de los 14 tickets, mientras que en el sistema real esa suma fue 714.00 (merma) + 140.80 (cestas merma) + 353.50 (paletas
+   vacías) = 1208.30 kg.
+
+ ────────────────────────────────────────────────────────────────────────────────
+
+ ### 2. Problemas encontrados (de mayor a menor)
+
+ #### A. Bug real en el saldo restante del ticket parcial (PRO-00634947, id: 155)
+
+ - Lo despachado de este ticket está bien: 502 kg bruto − 44 kg (20 cestas 2.2) = 458.00 kg neto.
+ - El problema está en lo que quedó guardado como saldo restante en cava del ticket 48483:
+     - Original: peso_bruto: 805.5, peso_neto: 707.5
+     - Tras descontar 502 bruto y 458 neto:
+         - peso_bruto_actualizado: 303.5 (805.5 - 502 ✓)
+         - peso_neto_actualizado: 489 (debería ser 707.5 - 458 = 249.5, NO 489)
+     - Quedó peso_neto_actualizado (489 kg) mayor que peso_bruto_actualizado (303.5 kg), lo cual es físicamente imposible.
+     - La pista está en deduccion_neta: -239.5: al ser negativa, en vez de restar 458 al saldo neto del ticket, terminó restando solo
+       218.5 (458 - 239.5 = 218.5 → 707.5 - 218.5 = 489). Ese ticket quedó con +239.5 kg fantasma de inventario neto en cava.
+
+ #### B. Desfase de 0.02 kg entre el header (9305.90 kg) y "Por Artículos" (9305.88 KG)
+
+ - En los 12 tickets id 143..154, el prorrateo de las paletas vacías genera la fracción periódica 1/24 (...04167):
+     - detalles_productos_despachos[].peso guarda 5 decimales (617.04167) → la suma da 9305.90004 → 9305.90 kg (header y romana).
+     - detalles_despachos[].peso_neto trunca/redondea cada fila a 2 decimales (617.04), perdiendo 0.00167 × 12 = 0.02004 kg → la suma
+       da 9305.88 kg (tarjeta "Por Artículos").
+
+ #### C. Tara calc: 1319.30 kg vs 0 paletas en la UI
+
+ - Los 353.50 kg de las 14 paletas vacías sí se descontaron correctamente y forman parte de Tara calc: 1319.30 kg (965.80 + 353.50),
+   pero como paletas_despachadas es [] (no viajaron en el camión), la tarjeta muestra 0 paletas y la pestaña de Resumen no desglosa
+   esos 353.50 kg.
+
+ ────────────────────────────────────────────────────────────────────────────────
+
+ Si querés, investigo en el backend (segeprod) de dónde sale ese deduccion_neta: -239.5 en tickets parciales (que es el único error
+ grave de datos) y cómo corregir el redondeo de 0.02 kg. ¿Arrancamos por ahí?
