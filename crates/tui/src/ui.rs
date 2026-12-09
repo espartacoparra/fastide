@@ -1687,3 +1687,99 @@ fn pad_or_truncate(s: &str, width: usize) -> String {
         truncated
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    use super::*;
+    use crate::app::{FocusPane, PaletteMode, SidebarTab, TuiApp};
+
+    fn render_to_string(app: &mut TuiApp, width: u16, height: u16) -> String {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..height {
+            for x in 0..width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn renders_wide_and_narrow_viewports_with_chrome() {
+        let mut app = TuiApp::new_with_session_path(Vec::new(), None);
+        let wide = render_to_string(&mut app, 120, 36);
+        assert!(wide.contains("Untitled"));
+        assert!(app.layout_rects.editor.width > 0);
+        assert!(app.layout_rects.editor.height > 0);
+
+        let narrow = render_to_string(&mut app, 50, 18);
+        assert!(!narrow.trim().is_empty());
+        assert!(app.layout_rects.editor.width > 0);
+    }
+
+    #[test]
+    fn renders_sidebar_tabs_and_palette_overlays() {
+        let mut app = TuiApp::new_with_session_path(Vec::new(), None);
+        app.sidebar_open = true;
+
+        for tab in [SidebarTab::Explorer, SidebarTab::Search, SidebarTab::Git] {
+            app.sidebar_tab = tab;
+            let frame = render_to_string(&mut app, 120, 36);
+            assert!(!frame.trim().is_empty());
+        }
+
+        // VS Code canonical command ID opens the Command Palette.
+        assert!(app.execute_command("workbench.action.showCommands"));
+        assert_eq!(app.focus, FocusPane::Palette);
+        assert_eq!(app.palette_mode, PaletteMode::Commands);
+        let palette = render_to_string(&mut app, 120, 36);
+        assert!(palette.contains("Command") || palette.contains("File:"));
+
+        // ThemePicker & LayoutConfig overlays render cleanly.
+        assert!(app.execute_command("workbench.action.selectTheme"));
+        let theme_frame = render_to_string(&mut app, 120, 36);
+        assert!(theme_frame.contains("Dark+"));
+
+        assert!(app.execute_command("view.layout"));
+        let layout_frame = render_to_string(&mut app, 120, 36);
+        assert!(!layout_frame.trim().is_empty());
+    }
+
+    #[test]
+    fn renders_find_replace_hover_and_error_lens() {
+        let mut app = TuiApp::new_with_session_path(Vec::new(), None);
+        assert!(app.execute_command("editor.action.startFindReplaceAction"));
+        assert!(app.find_open);
+        assert!(app.find_with_replace);
+        app.hover_popup = Some("fn demo() -> usize".to_string());
+        app.error_lens_enabled = true;
+        if let Some(ed) = app.active_editor_mut() {
+            ed.diagnostics.push(lsp_client::Diagnostic {
+                line: 0,
+                start_col: 0,
+                end_col: 4,
+                severity: lsp_client::DiagnosticSeverity::Error,
+                message: "type mismatch".to_string(),
+            });
+        }
+        let frame = render_to_string(&mut app, 120, 36);
+        assert!(frame.contains("Find") || frame.contains("Replace"));
+        assert!(frame.contains("fn demo() -> usize"));
+        assert!(frame.contains("type mismatch"));
+    }
+
+    #[test]
+    fn pad_or_truncate_handles_utf8_and_exact_widths() {
+        assert_eq!(pad_or_truncate("hi", 5), "hi   ");
+        assert_eq!(pad_or_truncate("abcdef", 4).chars().count(), 4);
+        assert_eq!(pad_or_truncate("áéíóú", 3).chars().count(), 3);
+        assert_eq!(pad_or_truncate("abc", 0), "");
+    }
+}

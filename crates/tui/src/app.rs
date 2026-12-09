@@ -1,15 +1,18 @@
 //! Core TUI application state and keyboard/mouse event dispatcher.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::thread;
 
+use commands::{CommandMeta, CommandRegistry, ContextMap};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use git::updater::{self, BuildInfo, UpdateCheckOutcome, UpdateInfo, UpdateStatus};
 use git::{side_by_side_diff, DiffRow, GitEntry, GitRepo, GitStatus};
+use keymap::{format_sequence, KeyChord, Keymap, KeymapResolver, Preset, ResolveOutcome};
 use lsp_client::{server_candidates_for_language, server_key_for_language, Diagnostic, LspClient};
 use ratatui::layout::Rect;
 use syntax::{extract_symbols, DocumentSymbol};
@@ -19,7 +22,7 @@ use terminal::{
 };
 use text_core::Motion;
 use theme::Theme;
-use workspace::{FileTree, SearchMatch, WorkspaceWatcher};
+use workspace::{FileTree, SearchMatch, Settings, WorkspaceWatcher};
 
 use crate::editor::TuiEditor;
 use crate::layout::{PanelPosition, TerminalPosition, TuiLayoutConfig, TuiLayoutPreset};
@@ -155,6 +158,28 @@ struct GitStatusResult {
 struct GitDiscoverResult {
     gen: u64,
     repos: Vec<GitRepo>,
+}
+
+enum LspAsyncEvent {
+    Started {
+        gen: u64,
+        server_key: String,
+        client: Option<Arc<LspClient>>,
+    },
+    Diagnostics {
+        gen: u64,
+        path: PathBuf,
+        diagnostics: Vec<Diagnostic>,
+    },
+    Hover {
+        gen: u64,
+        path: PathBuf,
+        info: Option<String>,
+    },
+    Definition {
+        gen: u64,
+        loc: Option<lsp_client::Location>,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -406,8 +431,25 @@ pub struct TuiApp {
     git_status_rx: Receiver<GitStatusResult>,
     git_discover_tx: Sender<GitDiscoverResult>,
     git_discover_rx: Receiver<GitDiscoverResult>,
-    blame_tx: Sender<(PathBuf, HashMap<usize, git::BlameLine>)>,
-    blame_rx: Receiver<(PathBuf, HashMap<usize, git::BlameLine>)>,
+    blame_tx: Sender<(u64, PathBuf, HashMap<usize, git::BlameLine>)>,
+    blame_rx: Receiver<(u64, PathBuf, HashMap<usize, git::BlameLine>)>,
+    gutter_seq: u64,
+    gutter_tx: Sender<(
+        u64,
+        u64,
+        u64,
+        PathBuf,
+        Option<git::GutterBaseline>,
+        HashMap<usize, git::GutterMark>,
+    )>,
+    gutter_rx: Receiver<(
+        u64,
+        u64,
+        u64,
+        PathBuf,
+        Option<git::GutterBaseline>,
+        HashMap<usize, git::GutterMark>,
+    )>,
 
     // In-file Find / Replace
     pub find_open: bool,
@@ -430,11 +472,19 @@ pub struct TuiApp {
     pub palette_git_branches: Vec<String>,
     pub palette_file_history: Vec<git::CommitEntry>,
     pub confirm_action: Option<ConfirmAction>,
+    pub settings: Settings,
+    pub commands: CommandRegistry,
+    pub keymap: Keymap,
+    resolver: KeymapResolver,
     pub error_lens_enabled: bool,
 
-    // LSP
-    pub lsp_clients: HashMap<String, LspClient>,
+    // LSP (non-blocking worker threads + negative cache)
+    pub lsp_clients: HashMap<String, Arc<LspClient>>,
+    pub lsp_attempted: HashSet<String>,
     pub last_lsp_synced_version: u64,
+    lsp_gen: u64,
+    lsp_tx: Sender<LspAsyncEvent>,
+    lsp_rx: Receiver<LspAsyncEvent>,
 
     // Status bar notice / hover popup
     pub notice: Option<String>,
@@ -468,7 +518,28 @@ impl TuiApp {
             saved_session.workspace.as_deref(),
             std::env::current_dir().ok(),
         );
-        let theme = resolve_startup_theme(saved_session.color_theme.as_deref());
+        let (settings, _settings_warning) = Settings::load(
+            workspace::user_config_path("settings.json").as_deref(),
+            root_dir.as_deref(),
+        );
+        let mut commands = CommandRegistry::with_builtins();
+        for entry in COMMANDS {
+            if !commands.contains(entry.id) {
+                commands.register(CommandMeta::new(entry.id, "", entry.label));
+            }
+        }
+        let mut keymap = Keymap::from_preset(Preset::platform_default());
+        if let Some(cfg_path) = workspace::user_config_path("keybindings.json") {
+            let _ = keymap.apply_file(&cfg_path);
+        }
+        let effective_theme = saved_session.color_theme.as_deref().or_else(|| {
+            if settings.color_theme_configured {
+                Some(settings.color_theme.as_str())
+            } else {
+                None
+            }
+        });
+        let theme = resolve_startup_theme(effective_theme);
         let layout = saved_session.layout.clamped();
 
         let file_tree = root_dir.as_deref().and_then(|r| FileTree::open(r).ok());
@@ -480,7 +551,9 @@ impl TuiApp {
         let (git_status_tx, git_status_rx) = mpsc::channel();
         let (git_discover_tx, git_discover_rx) = mpsc::channel();
         let (blame_tx, blame_rx) = mpsc::channel();
+        let (gutter_tx, gutter_rx) = mpsc::channel();
         let (update_tx, update_rx) = mpsc::channel();
+        let (lsp_tx, lsp_rx) = mpsc::channel();
 
         let mut tabs: Vec<TuiEditor> = initial_files
             .into_iter()
@@ -537,6 +610,9 @@ impl TuiApp {
             git_discover_rx,
             blame_tx,
             blame_rx,
+            gutter_seq: 0,
+            gutter_tx,
+            gutter_rx,
             find_open: false,
             find_with_replace: false,
             find_query: String::new(),
@@ -553,9 +629,17 @@ impl TuiApp {
             palette_git_branches: Vec::new(),
             palette_file_history: Vec::new(),
             confirm_action: None,
-            error_lens_enabled: load_error_lens_setting(),
+            error_lens_enabled: settings.error_lens_enabled,
+            settings,
+            commands,
+            keymap,
+            resolver: KeymapResolver::new(),
             lsp_clients: HashMap::new(),
+            lsp_attempted: HashSet::new(),
             last_lsp_synced_version: 0,
+            lsp_gen: 0,
+            lsp_tx,
+            lsp_rx,
             notice: None,
             hover_popup: None,
             update_status: UpdateStatus::Idle,
@@ -681,7 +765,15 @@ impl TuiApp {
         self.terminal = None;
         self.terminal_open = false;
         self.lsp_clients.clear();
+        self.lsp_attempted.clear();
+        self.lsp_gen = self.lsp_gen.wrapping_add(1);
         self.last_lsp_synced_version = 0;
+        let (reloaded_settings, _) = Settings::load(
+            workspace::user_config_path("settings.json").as_deref(),
+            Some(&root),
+        );
+        self.error_lens_enabled = reloaded_settings.error_lens_enabled;
+        self.settings = reloaded_settings;
         self.hover_popup = None;
         self.focus = FocusPane::Editor;
         self.refresh_active_decorations();
@@ -725,12 +817,93 @@ impl TuiApp {
             }
         }
 
+        // Drain async LSP results (server start, diagnostics, hover, definition).
+        while let Ok(ev) = self.lsp_rx.try_recv() {
+            match ev {
+                LspAsyncEvent::Started {
+                    gen,
+                    server_key,
+                    client,
+                } => {
+                    if gen == self.lsp_gen {
+                        if let Some(client) = client {
+                            self.lsp_clients.insert(server_key, client);
+                            changed = true;
+                        }
+                    }
+                }
+                LspAsyncEvent::Diagnostics {
+                    gen,
+                    path,
+                    diagnostics,
+                } => {
+                    if gen == self.lsp_gen {
+                        for ed in &mut self.tabs {
+                            if ed.file_path.as_ref() == Some(&path) {
+                                ed.diagnostics = diagnostics.clone();
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                LspAsyncEvent::Hover { gen, path, info } => {
+                    if gen == self.lsp_gen {
+                        let active_matches = self
+                            .active_editor()
+                            .and_then(|e| e.file_path.as_ref())
+                            == Some(&path);
+                        if active_matches {
+                            if let Some(text) = info {
+                                self.hover_popup = Some(text);
+                            } else {
+                                self.notice = Some("No hover info".to_string());
+                            }
+                            changed = true;
+                        }
+                    }
+                }
+                LspAsyncEvent::Definition { gen, loc } => {
+                    if gen == self.lsp_gen {
+                        if let Some(loc) = loc {
+                            self.open_or_focus_file(loc.path);
+                            if let Some(ed) = self.active_editor_mut() {
+                                ed.goto_line_col(loc.line, loc.col);
+                            }
+                            self.ensure_active_cursor_visible();
+                        } else {
+                            self.notice = Some("No definition found".to_string());
+                        }
+                        changed = true;
+                    }
+                }
+            }
+        }
+
         // Drain async Git blame results without blocking UI.
-        while let Ok((blamed_path, blame)) = self.blame_rx.try_recv() {
-            for ed in &mut self.tabs {
-                if ed.file_path.as_ref() == Some(&blamed_path) {
-                    ed.blame_lines = blame.clone();
-                    changed = true;
+        while let Ok((gen, blamed_path, blame)) = self.blame_rx.try_recv() {
+            if gen == self.git_gen {
+                for ed in &mut self.tabs {
+                    if ed.file_path.as_ref() == Some(&blamed_path) {
+                        ed.blame_lines = blame.clone();
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        // Drain async Git gutter baseline/marker results without blocking UI.
+        while let Ok((gen, seq, edit_version, gutter_path, baseline, markers)) =
+            self.gutter_rx.try_recv()
+        {
+            if gen == self.git_gen && seq == self.gutter_seq {
+                for ed in &mut self.tabs {
+                    if ed.file_path.as_ref() == Some(&gutter_path)
+                        && ed.edit_version == edit_version
+                    {
+                        ed.git_baseline = baseline.clone();
+                        ed.git_markers = markers.clone();
+                        changed = true;
+                    }
                 }
             }
         }
@@ -870,6 +1043,20 @@ impl TuiApp {
                 return;
             }
             _ => {}
+        }
+
+        // Resolve shared keymap bindings (including user `keybindings.json` and `when` clauses).
+        if let Some(chord) = crossterm_key_to_chord(key) {
+            let ctx = self.context_map();
+            match self.resolver.resolve(&self.keymap, chord, &ctx) {
+                ResolveOutcome::Matched(cmd_id) => {
+                    if self.execute_command(&cmd_id) {
+                        return;
+                    }
+                }
+                ResolveOutcome::Pending(_) => return,
+                ResolveOutcome::NoMatch => {}
+            }
         }
 
         // Global shortcuts (work from Editor, Sidebar, Find, Search, Git).
@@ -2886,13 +3073,61 @@ impl TuiApp {
         }
     }
 
+    pub fn context_map(&self) -> ContextMap {
+        let mut ctx = ContextMap::new();
+        ctx.set_bool("editorTextFocus", self.focus == FocusPane::Editor);
+        ctx.set_bool("terminalFocus", self.focus == FocusPane::Terminal);
+        ctx.set_bool(
+            "sideBarFocus",
+            matches!(
+                self.focus,
+                FocusPane::Sidebar | FocusPane::SearchInput | FocusPane::GitCommitInput
+            ),
+        );
+        ctx.set_bool("inQuickOpen", self.focus == FocusPane::Palette);
+        ctx.set_bool(
+            "findInputFocussed",
+            matches!(self.focus, FocusPane::FindInput | FocusPane::ReplaceInput),
+        );
+        ctx.set_bool(
+            "editorHasSelection",
+            self.active_editor()
+                .is_some_and(|ed| !ed.selected_text().is_empty()),
+        );
+        let active_view = match self.sidebar_tab {
+            SidebarTab::Explorer => "explorer",
+            SidebarTab::Search => "search",
+            SidebarTab::Git => "git",
+        };
+        ctx.set_str("activeView", active_view);
+        ctx
+    }
+
+    pub fn shortcut_label_for(&self, id: &str, fallback: &str) -> String {
+        if let Some(binding) = self.keymap.bindings().iter().rev().find(|b| b.command == id) {
+            return format_sequence(&binding.sequence);
+        }
+        fallback.to_string()
+    }
+
     pub fn filtered_palette_items(&self) -> Vec<(String, String)> {
         let q = self.palette_query.to_lowercase();
         match self.palette_mode {
             PaletteMode::Commands => COMMANDS
                 .iter()
-                .filter(|c| q.is_empty() || c.label.to_lowercase().contains(&q))
-                .map(|c| (c.label.to_string(), c.shortcut.to_string()))
+                .filter_map(|c| {
+                    let label = self
+                        .commands
+                        .get(c.id)
+                        .map(|m| m.display_label())
+                        .unwrap_or_else(|| c.label.to_string());
+                    if q.is_empty() || label.to_lowercase().contains(&q) {
+                        let shortcut = self.shortcut_label_for(c.id, c.shortcut);
+                        Some((label, shortcut))
+                    } else {
+                        None
+                    }
+                })
                 .collect(),
             PaletteMode::QuickOpen => self
                 .palette_files
@@ -3541,31 +3776,40 @@ impl TuiApp {
         }
     }
 
-    pub fn execute_command(&mut self, id: &str) {
+    pub fn execute_command(&mut self, id: &str) -> bool {
         match id {
-            "file.new" => self.open_new_untitled(),
-            "file.save" => self.save_active_tab(),
-            "file.saveAs" => self.open_palette(PaletteMode::SaveAs),
-            "file.close" => self.request_close_tab(self.active_tab),
-            "file.reopen" => {
+            "file.new" | "workbench.action.files.newUntitledFile" => self.open_new_untitled(),
+            "file.save" | "workbench.action.files.save" => self.save_active_tab(),
+            "file.saveAs" | "workbench.action.files.saveAs" => {
+                self.open_palette(PaletteMode::SaveAs)
+            }
+            "file.close" | "workbench.action.closeActiveEditor" => {
+                self.request_close_tab(self.active_tab)
+            }
+            "file.reopen" | "workbench.action.reopenClosedEditor" => {
                 if let Some(path) = self.closed_tabs.pop() {
                     self.open_or_focus_file(path);
                 }
             }
-            "workspace.openFolder" => self.open_palette(PaletteMode::OpenFolder),
-            "view.explorer" => self.toggle_sidebar(),
-            "view.focusExplorer" => self.focus_explorer(),
-            "view.search" => {
+            "workspace.openFolder" | "workbench.action.files.openFolder" => {
+                self.open_palette(PaletteMode::OpenFolder)
+            }
+            "workbench.action.showCommands" => self.open_palette(PaletteMode::Commands),
+            "view.explorer" | "workbench.action.toggleSidebarVisibility" => self.toggle_sidebar(),
+            "view.focusExplorer" | "workbench.view.explorer" => self.focus_explorer(),
+            "view.search" | "workbench.view.search" => {
                 self.sidebar_open = true;
                 self.sidebar_tab = SidebarTab::Search;
                 self.focus = FocusPane::SearchInput;
             }
-            "view.git" => self.focus_git_sidebar(),
+            "view.git" | "workbench.view.scm" => self.focus_git_sidebar(),
             "view.cyclePane" => self.cycle_focus_pane(),
-            "view.terminal" => self.toggle_terminal(),
+            "view.terminal" | "workbench.action.terminal.toggleTerminal" => self.toggle_terminal(),
             "view.layoutPreset" => self.open_palette(PaletteMode::LayoutPicker),
             "view.layout" => self.open_palette(PaletteMode::LayoutConfig),
-            "view.theme" => self.open_palette(PaletteMode::ThemePicker),
+            "view.theme" | "workbench.action.selectTheme" => {
+                self.open_palette(PaletteMode::ThemePicker)
+            }
             "errorLens.toggle" => {
                 self.error_lens_enabled = !self.error_lens_enabled;
                 self.notice = Some(if self.error_lens_enabled {
@@ -3581,7 +3825,7 @@ impl TuiApp {
                     .and_then(|e| e.file_path.clone());
                 let Some(path) = path_opt else {
                     self.notice = Some("Open a file first to view its Git history".to_string());
-                    return;
+                    return true;
                 };
                 let owning_repo = GitRepo::find_owning_in(&self.git_repos, &path)
                     .and_then(|i| self.git_repos.get(i))
@@ -3590,7 +3834,7 @@ impl TuiApp {
                     .or_else(|| path.parent().and_then(GitRepo::discover));
                 let Some(repo) = owning_repo else {
                     self.notice = Some("Active file is not inside a Git repository".to_string());
-                    return;
+                    return true;
                 };
                 let history = repo.file_history(&path, 50);
                 if history.is_empty() {
@@ -3600,34 +3844,38 @@ impl TuiApp {
                     self.open_palette(PaletteMode::FileHistory);
                 }
             }
-            "edit.find" => self.open_find(false),
-            "edit.replace" => self.open_find(true),
-            "edit.copy" => self.copy_active_selection(),
-            "edit.cut" => self.cut_active_selection(),
-            "edit.paste" => self.paste_into_active_editor(),
-            "edit.selectAll" => {
+            "edit.find" | "actions.find" => self.open_find(false),
+            "edit.replace" | "editor.action.startFindReplaceAction" => self.open_find(true),
+            "edit.copy" | "editor.action.clipboardCopyAction" => self.copy_active_selection(),
+            "edit.cut" | "editor.action.clipboardCutAction" => self.cut_active_selection(),
+            "edit.paste" | "editor.action.clipboardPasteAction" => self.paste_into_active_editor(),
+            "edit.selectAll" | "editor.action.selectAll" => {
                 if let Some(ed) = self.active_editor_mut() {
                     ed.select_all();
                 }
             }
-            "edit.undo" => {
+            "edit.undo" | "undo" => {
                 if let Some(ed) = self.active_editor_mut() {
                     ed.undo();
                 }
             }
-            "edit.redo" => {
+            "edit.redo" | "redo" => {
                 if let Some(ed) = self.active_editor_mut() {
                     ed.redo();
                 }
             }
             "editor.jumpSegmentUp" => self.jump_code_segment(false, false),
             "editor.jumpSegmentDown" => self.jump_code_segment(true, false),
-            "go.file" => self.open_palette(PaletteMode::QuickOpen),
-            "go.line" => self.open_palette(PaletteMode::GoToLine),
-            "go.symbol" => self.open_palette(PaletteMode::GoToSymbol),
-            "go.problems" => self.open_palette(PaletteMode::Problems),
-            "lsp.definition" => self.lsp_goto_definition(),
-            "lsp.hover" => self.lsp_hover(),
+            "go.file" | "workbench.action.quickOpen" => self.open_palette(PaletteMode::QuickOpen),
+            "go.line" | "workbench.action.gotoLine" => self.open_palette(PaletteMode::GoToLine),
+            "go.symbol" | "workbench.action.gotoSymbol" => {
+                self.open_palette(PaletteMode::GoToSymbol)
+            }
+            "go.problems" | "workbench.actions.view.problems" => {
+                self.open_palette(PaletteMode::Problems)
+            }
+            "lsp.definition" | "editor.action.revealDefinition" => self.lsp_goto_definition(),
+            "lsp.hover" | "editor.action.showHover" => self.lsp_hover(),
             "git.refresh" => {
                 self.refresh_git_status();
                 self.notice = Some("Git status refreshed".to_string());
@@ -3645,9 +3893,10 @@ impl TuiApp {
             }
             "app.checkUpdates" => self.check_for_updates(true),
             "app.installUpdate" => self.trigger_update(),
-            "app.quit" => self.request_quit(),
-            _ => {}
+            "app.quit" | "workbench.action.quit" => self.request_quit(),
+            _ => return false,
         }
+        true
     }
 
     // ────────────────────────── Tabs & Confirmation ──────────────────────────
@@ -3931,22 +4180,55 @@ impl TuiApp {
 
         self.refresh_active_git_gutter();
 
-        // Lazy-start LSP for this language if available.
+        // Lazy-start LSP for this language on a worker thread so the event loop
+        // never blocks, caching failed startups in `lsp_attempted`.
         let server_key = server_key_for_language(lang_id);
-        if let (Some(p), Some(root)) = (&path, self.workspace_dir().map(Path::to_path_buf)) {
-            if !server_key.is_empty() && !self.lsp_clients.contains_key(server_key) {
-                for (bin, args) in server_candidates_for_language(lang_id, Some(&root)) {
-                    if let Ok(client) = LspClient::start(&bin, args, &root) {
-                        self.lsp_clients.insert(server_key.to_string(), client);
-                        break;
+        if let (Some(p), Some(root)) = (path, self.workspace_dir().map(Path::to_path_buf)) {
+            if !server_key.is_empty() {
+                let gen = self.lsp_gen;
+                let tx = self.lsp_tx.clone();
+                if let Some(client) = self.lsp_clients.get(server_key).cloned() {
+                    if let Some(content) = text {
+                        let lang_owned = lang_id.to_string();
+                        thread::spawn(move || {
+                            client.did_open(&p, &lang_owned, &content);
+                            let diagnostics = client.diagnostics_for(&p);
+                            let _ = tx.send(LspAsyncEvent::Diagnostics {
+                                gen,
+                                path: p,
+                                diagnostics,
+                            });
+                        });
                     }
-                }
-            }
-            if let (Some(client), Some(content)) = (self.lsp_clients.get(server_key), text) {
-                client.did_open(p, lang_id, &content);
-                let diags = client.diagnostics_for(p);
-                if let Some(ed_mut) = self.tabs.get_mut(self.active_tab) {
-                    ed_mut.diagnostics = diags;
+                } else if self.lsp_attempted.insert(server_key.to_string()) {
+                    let server_key_owned = server_key.to_string();
+                    let lang_owned = lang_id.to_string();
+                    thread::spawn(move || {
+                        let mut started = None;
+                        for (bin, args) in server_candidates_for_language(&lang_owned, Some(&root))
+                        {
+                            if let Ok(client) = LspClient::start(&bin, args, &root) {
+                                started = Some(Arc::new(client));
+                                break;
+                            }
+                        }
+                        if let Some(ref client) = started {
+                            if let Some(ref content) = text {
+                                client.did_open(&p, &lang_owned, content);
+                                let diagnostics = client.diagnostics_for(&p);
+                                let _ = tx.send(LspAsyncEvent::Diagnostics {
+                                    gen,
+                                    path: p,
+                                    diagnostics,
+                                });
+                            }
+                        }
+                        let _ = tx.send(LspAsyncEvent::Started {
+                            gen,
+                            server_key: server_key_owned,
+                            client: started,
+                        });
+                    });
                 }
             }
         }
@@ -3972,8 +4254,10 @@ impl TuiApp {
             .tabs
             .iter()
             .any(|e| server_key_for_language(e.language.lsp_id()) == server_key);
-        if !any_using {
-            self.lsp_clients.remove(server_key);
+        if !any_using && self.lsp_clients.remove(server_key).is_some() {
+            // Only clear negative-cache entry when a previously running server was
+            // intentionally stopped; failed startups remain cached until workspace change.
+            self.lsp_attempted.remove(server_key);
         }
     }
 
@@ -3982,34 +4266,37 @@ impl TuiApp {
             return;
         };
         let path = ed.file_path.clone();
+        let edit_version = ed.edit_version;
         let len = ed.buffer.len();
         let live_text = if len <= git::MAX_LIVE_DIFF_BYTES {
             Some(ed.buffer.text())
         } else {
             None
         };
-        let owning_repo = path.as_deref().and_then(|p| {
-            GitRepo::find_owning_in(&self.git_repos, p)
+        if let Some(p) = path {
+            let owning_repo = GitRepo::find_owning_in(&self.git_repos, &p)
                 .and_then(|i| self.git_repos.get(i))
                 .or(self.git_repo.as_ref())
-                .cloned()
-                .or_else(|| p.parent().and_then(GitRepo::discover))
-        });
-        if let (Some(p), Some(repo)) = (&path, owning_repo) {
-            let baseline = repo.gutter_baseline(p);
-            let markers = match (&baseline, &live_text) {
-                (Some(base), Some(text)) => git::gutter_markers_from_baseline(base, text),
-                _ => repo.gutter_markers(p),
-            };
-            if let Some(ed_mut) = self.tabs.get_mut(self.active_tab) {
-                ed_mut.git_baseline = baseline;
-                ed_mut.git_markers = markers;
-            }
-            let tx = self.blame_tx.clone();
-            let path_bg = p.clone();
+                .cloned();
+            let gen = self.git_gen;
+            self.gutter_seq = self.gutter_seq.wrapping_add(1);
+            let seq = self.gutter_seq;
+            let gutter_tx = self.gutter_tx.clone();
+            let blame_tx = self.blame_tx.clone();
             thread::spawn(move || {
-                let blame = repo.blame_file(&path_bg);
-                let _ = tx.send((path_bg, blame));
+                let repo = owning_repo.or_else(|| p.parent().and_then(GitRepo::discover));
+                let Some(repo) = repo else {
+                    let _ = gutter_tx.send((gen, seq, edit_version, p, None, HashMap::new()));
+                    return;
+                };
+                let baseline = repo.gutter_baseline(&p);
+                let markers = match (&baseline, &live_text) {
+                    (Some(base), Some(text)) => git::gutter_markers_from_baseline(base, text),
+                    _ => repo.gutter_markers(&p),
+                };
+                let _ = gutter_tx.send((gen, seq, edit_version, p.clone(), baseline, markers));
+                let blame = repo.blame_file(&p);
+                let _ = blame_tx.send((gen, p, blame));
             });
         } else if let Some(ed_mut) = self.tabs.get_mut(self.active_tab) {
             ed_mut.git_baseline = None;
@@ -4019,17 +4306,39 @@ impl TuiApp {
     }
 
     fn recompute_active_live_git_markers(&mut self) -> bool {
-        let needs_baseline = self
-            .tabs
-            .get(self.active_tab)
-            .is_some_and(|ed| ed.git_baseline.is_none() && ed.file_path.is_some());
+        let needs_baseline = self.tabs.get(self.active_tab).is_some_and(|ed| {
+            ed.git_baseline.is_none()
+                && ed.file_path.is_some()
+                && ed.buffer.len() <= git::MAX_LIVE_DIFF_BYTES
+        });
         if needs_baseline {
             let prev = self
                 .tabs
                 .get(self.active_tab)
                 .map(|ed| ed.git_markers.clone())
                 .unwrap_or_default();
-            self.refresh_active_git_gutter();
+            if let Some(ed) = self.tabs.get(self.active_tab) {
+                if let Some(p) = ed.file_path.clone() {
+                    let live_text = Some(ed.buffer.text());
+                    let owning_repo = GitRepo::find_owning_in(&self.git_repos, &p)
+                        .and_then(|i| self.git_repos.get(i))
+                        .or(self.git_repo.as_ref())
+                        .cloned();
+                    if let Some(repo) = owning_repo {
+                        let baseline = repo.gutter_baseline(&p);
+                        let markers = match (&baseline, &live_text) {
+                            (Some(base), Some(text)) => {
+                                git::gutter_markers_from_baseline(base, text)
+                            }
+                            _ => repo.gutter_markers(&p),
+                        };
+                        if let Some(ed_mut) = self.tabs.get_mut(self.active_tab) {
+                            ed_mut.git_baseline = baseline;
+                            ed_mut.git_markers = markers;
+                        }
+                    }
+                }
+            }
             return self
                 .tabs
                 .get(self.active_tab)
@@ -4109,19 +4418,16 @@ impl TuiApp {
         };
         let (line, col) = ed.cursor_line_col();
         let server_key = server_key_for_language(ed.language.lsp_id());
-        let loc = self
-            .lsp_clients
-            .get(server_key)
-            .and_then(|c| c.definition(&path, line, col));
-        if let Some(loc) = loc {
-            self.open_or_focus_file(loc.path);
-            if let Some(ed) = self.active_editor_mut() {
-                ed.goto_line_col(loc.line, loc.col);
-            }
-            self.ensure_active_cursor_visible();
-        } else {
+        let Some(client) = self.lsp_clients.get(server_key).cloned() else {
             self.notice = Some("No definition found".to_string());
-        }
+            return;
+        };
+        let gen = self.lsp_gen;
+        let tx = self.lsp_tx.clone();
+        thread::spawn(move || {
+            let loc = client.definition(&path, line, col);
+            let _ = tx.send(LspAsyncEvent::Definition { gen, loc });
+        });
     }
 
     fn lsp_hover(&mut self) {
@@ -4133,15 +4439,16 @@ impl TuiApp {
         };
         let (line, col) = ed.cursor_line_col();
         let server_key = server_key_for_language(ed.language.lsp_id());
-        let info = self
-            .lsp_clients
-            .get(server_key)
-            .and_then(|c| c.hover(&path, line, col));
-        if let Some(text) = info {
-            self.hover_popup = Some(text);
-        } else {
+        let Some(client) = self.lsp_clients.get(server_key).cloned() else {
             self.notice = Some("No hover info".to_string());
-        }
+            return;
+        };
+        let gen = self.lsp_gen;
+        let tx = self.lsp_tx.clone();
+        thread::spawn(move || {
+            let info = client.hover(&path, line, col);
+            let _ = tx.send(LspAsyncEvent::Hover { gen, path, info });
+        });
     }
 
     pub fn diagnostic_totals(&self) -> (usize, usize) {
@@ -4248,46 +4555,120 @@ impl TuiApp {
     }
 }
 
-fn load_error_lens_setting() -> bool {
-    let Some(path) = tui_session_path().and_then(|p| p.parent().map(|d| d.join("settings.json")))
-    else {
-        return true;
-    };
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return true;
-    };
-    for line in raw.lines() {
-        if let Some((_, rest)) = line.split_once("\"errorLens.enabled\"") {
-            if let Some((_, val)) = rest.split_once(':') {
-                let v = val.trim().trim_end_matches(',');
-                if v == "false" {
-                    return false;
-                }
-                if v == "true" {
-                    return true;
-                }
-            }
-        }
-    }
-    true
-}
-
 fn sanitize_single_line(raw: &str) -> String {
     raw.chars()
         .filter(|&c| c != '\r' && c != '\n' && !c.is_control())
         .collect()
 }
 
-fn write_system_clipboard(text: &str) -> bool {
-    let mut candidates: Vec<(&str, &[&str])> = Vec::new();
-    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-        candidates.push(("wl-copy", &[]));
-    }
-    candidates.push(("xclip", &["-selection", "clipboard"]));
-    candidates.push(("xsel", &["--clipboard", "--input"]));
+fn crossterm_key_to_chord(key: KeyEvent) -> Option<KeyChord> {
+    let key_name = match key.code {
+        KeyCode::Char(c) => {
+            if c == ' ' {
+                "space".to_string()
+            } else {
+                c.to_ascii_lowercase().to_string()
+            }
+        }
+        KeyCode::F(n) => format!("f{n}"),
+        KeyCode::Enter => "enter".to_string(),
+        KeyCode::Esc => "escape".to_string(),
+        KeyCode::Tab | KeyCode::BackTab => "tab".to_string(),
+        KeyCode::Backspace => "backspace".to_string(),
+        KeyCode::Delete => "delete".to_string(),
+        KeyCode::Insert => "insert".to_string(),
+        KeyCode::Home => "home".to_string(),
+        KeyCode::End => "end".to_string(),
+        KeyCode::PageUp => "pageup".to_string(),
+        KeyCode::PageDown => "pagedown".to_string(),
+        KeyCode::Up => "up".to_string(),
+        KeyCode::Down => "down".to_string(),
+        KeyCode::Left => "left".to_string(),
+        KeyCode::Right => "right".to_string(),
+        _ => return None,
+    };
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT)
+        || matches!(key.code, KeyCode::Char(c) if c.is_ascii_uppercase())
+        || matches!(key.code, KeyCode::BackTab);
+    Some(KeyChord {
+        ctrl: key.modifiers.contains(KeyModifiers::CONTROL),
+        alt: key.modifiers.contains(KeyModifiers::ALT),
+        shift,
+        meta: key.modifiers.contains(KeyModifiers::SUPER),
+        key: key_name,
+    })
+}
 
-    for (prog, args) in candidates {
-        if let Ok(mut child) = Command::new(prog)
+fn configure_no_window(_cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        _cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+}
+
+fn clipboard_write_candidates() -> Vec<(&'static str, &'static [&'static str])> {
+    #[cfg(target_os = "windows")]
+    {
+        vec![
+            ("clip", &[]),
+            ("powershell", &["-NoProfile", "-Command", "Set-Clipboard"]),
+        ]
+    }
+    #[cfg(target_os = "macos")]
+    {
+        vec![("pbcopy", &[])]
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let mut candidates: Vec<(&'static str, &'static [&'static str])> = Vec::new();
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            candidates.push(("wl-copy", &[]));
+        }
+        candidates.push(("xclip", &["-selection", "clipboard"]));
+        candidates.push(("xsel", &["--clipboard", "--input"]));
+        candidates
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        Vec::new()
+    }
+}
+
+fn clipboard_read_candidates() -> Vec<(&'static str, &'static [&'static str])> {
+    #[cfg(target_os = "windows")]
+    {
+        vec![(
+            "powershell",
+            &["-NoProfile", "-Command", "Get-Clipboard -Raw"],
+        )]
+    }
+    #[cfg(target_os = "macos")]
+    {
+        vec![("pbpaste", &[])]
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let mut candidates: Vec<(&'static str, &'static [&'static str])> = Vec::new();
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            candidates.push(("wl-paste", &["--no-newline"]));
+        }
+        candidates.push(("xclip", &["-o", "-selection", "clipboard"]));
+        candidates.push(("xsel", &["--clipboard", "--output"]));
+        candidates
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        Vec::new()
+    }
+}
+
+fn write_system_clipboard(text: &str) -> bool {
+    for (prog, args) in clipboard_write_candidates() {
+        let mut cmd = Command::new(prog);
+        configure_no_window(&mut cmd);
+        if let Ok(mut child) = cmd
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -4307,15 +4688,10 @@ fn write_system_clipboard(text: &str) -> bool {
 }
 
 fn read_system_clipboard() -> Option<String> {
-    let mut candidates: Vec<(&str, &[&str])> = Vec::new();
-    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-        candidates.push(("wl-paste", &["--no-newline"]));
-    }
-    candidates.push(("xclip", &["-o", "-selection", "clipboard"]));
-    candidates.push(("xsel", &["--clipboard", "--output"]));
-
-    for (prog, args) in candidates {
-        if let Ok(out) = Command::new(prog)
+    for (prog, args) in clipboard_read_candidates() {
+        let mut cmd = Command::new(prog);
+        configure_no_window(&mut cmd);
+        if let Ok(out) = cmd
             .args(args)
             .stdin(Stdio::null())
             .stderr(Stdio::null())
