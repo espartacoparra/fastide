@@ -164,14 +164,39 @@ impl Workbench {
         {
             self.refresh_quick_open_index(cx);
         }
+        self.scroll_palette_to_selected();
         window.focus(&self.focus_handle, cx);
         cx.notify();
+    }
+
+    fn palette_list_header_rows(&self) -> usize {
+        match self.palette_mode {
+            PaletteMode::OpenFolder
+            | PaletteMode::OpenFolderNewWindow
+            | PaletteMode::AddFolder => 1 + usize::from(self.palette_query_is_dir),
+            PaletteMode::SaveAs => {
+                1 + usize::from(
+                    !self.palette_query.as_str().trim().is_empty() && !self.palette_query_is_dir,
+                )
+            }
+            _ => 0,
+        }
+    }
+
+    fn scroll_palette_to_selected(&self) {
+        let child_idx = if self.palette_selected == 0 {
+            0
+        } else {
+            self.palette_list_header_rows() + self.palette_selected
+        };
+        self.palette_scroll.scroll_to_item(child_idx);
     }
 
     fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.palette_open = false;
         self.palette_query.clear();
         self.palette_selected = 0;
+        self.palette_scroll.scroll_to_item(0);
         self.palette_folder_matches.clear();
         self.palette_query_is_dir = false;
         self.palette_folder_gen = self.palette_folder_gen.wrapping_add(1);
@@ -292,6 +317,7 @@ impl Workbench {
             "escape" => self.close_palette(window, cx),
             "up" => {
                 self.palette_selected = self.palette_selected.saturating_sub(1);
+                self.scroll_palette_to_selected();
                 self.preview_selected_theme(cx);
                 cx.notify();
             }
@@ -300,6 +326,22 @@ impl Workbench {
                 if count > 0 {
                     self.palette_selected = (self.palette_selected + 1).min(count - 1);
                 }
+                self.scroll_palette_to_selected();
+                self.preview_selected_theme(cx);
+                cx.notify();
+            }
+            "pageup" => {
+                self.palette_selected = self.palette_selected.saturating_sub(8);
+                self.scroll_palette_to_selected();
+                self.preview_selected_theme(cx);
+                cx.notify();
+            }
+            "pagedown" => {
+                let count = self.palette_item_count();
+                if count > 0 {
+                    self.palette_selected = (self.palette_selected + 8).min(count - 1);
+                }
+                self.scroll_palette_to_selected();
                 self.preview_selected_theme(cx);
                 cx.notify();
             }
@@ -768,7 +810,8 @@ impl Workbench {
             .flex()
             .flex_col()
             .max_h(px(380.0))
-            .overflow_y_scroll();
+            .overflow_y_scroll()
+            .track_scroll(&self.palette_scroll);
 
         match self.palette_mode {
             PaletteMode::Commands => {
