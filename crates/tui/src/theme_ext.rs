@@ -23,18 +23,7 @@ pub fn rgb_u32(v: u32) -> Color {
 
 pub fn token_color(kind: TokenKind, is_light: bool) -> Color {
     if is_light {
-        let v = match kind {
-            TokenKind::Plain => 0x1e1e1e,
-            TokenKind::Keyword => 0x0000ff,
-            TokenKind::Type => 0x267f99,
-            TokenKind::String => 0xa31515,
-            TokenKind::Comment => 0x008000,
-            TokenKind::Number => 0x098658,
-            TokenKind::Function => 0x795e26,
-            TokenKind::Attribute => 0xaf00db,
-            TokenKind::Heading => 0x0000ff,
-        };
-        rgb_u32(v)
+        rgb_u32(kind.light_plus_rgb())
     } else {
         rgb_u32(kind.dark_plus_rgb())
     }

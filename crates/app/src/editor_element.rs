@@ -10,7 +10,7 @@ use gpui::{
     Window,
 };
 use lsp_client::{Diagnostic, DiagnosticSeverity};
-use syntax::{highlight_line, matching_bracket, Language};
+use syntax::{advance_line_state, highlight_line_with_state, matching_bracket, Language, LineState};
 
 use crate::editor::EditorView;
 use crate::theme::hsla;
@@ -367,21 +367,57 @@ impl Element for EditorElement {
         let mut cur_y =
             bounds.origin.y + px(TOP_PADDING_PX) + line_height * (first_line_idx as f32) - scroll_y;
 
+        let is_light = {
+            let v = theme.editor_bg.0;
+            let r = (v >> 16) & 0xff;
+            let g = (v >> 8) & 0xff;
+            let b = v & 0xff;
+            (r * 299 + g * 587 + b * 114) / 1000 > 128
+        };
+        let mut line_state = LineState::default();
+        if first_line_idx > 0
+            && matches!(
+                language,
+                Language::Vue
+                    | Language::Php
+                    | Language::Html
+                    | Language::Css
+                    | Language::Rust
+                    | Language::TypeScript
+                    | Language::TypeScriptReact
+                    | Language::JavaScript
+                    | Language::JavaScriptReact
+                    | Language::Go
+            )
+        {
+            let scan_start = first_line_idx.saturating_sub(400);
+            let editor = self.editor.read(cx);
+            for prev_idx in scan_start..first_line_idx {
+                if let Some(prev_text) = editor.buffer.line_text(prev_idx) {
+                    let trimmed = prev_text.trim_end_matches(&['\r', '\n'][..]);
+                    line_state = advance_line_state(trimmed, language, line_state);
+                }
+            }
+        }
+
         for (line_idx, byte_range, text) in raw_lines {
             if cur_y > max_y {
                 break;
             }
 
             let diag_sev = diag_lines.get(&line_idx).copied();
-            let runs = build_line_runs(
+            let (runs, next_state) = build_line_runs(
                 &text,
                 &byte_range,
                 language,
+                line_state,
+                is_light,
                 marked_range.as_ref(),
                 diag_sev,
                 &font,
                 hsla(theme.ime_underline),
             );
+            line_state = next_state;
 
             let num_str: SharedString = (line_idx + 1).to_string().into();
             let num_color = if line_idx == primary_line {
@@ -756,16 +792,18 @@ fn build_line_runs(
     text: &str,
     byte_range: &Range<usize>,
     language: Language,
+    state: LineState,
+    is_light: bool,
     marked_range: Option<&Range<usize>>,
     diag_severity: Option<DiagnosticSeverity>,
     font: &gpui::Font,
     ime_underline_color: gpui::Hsla,
-) -> Vec<TextRun> {
+) -> (Vec<TextRun>, LineState) {
     if text.is_empty() {
-        return Vec::new();
+        return (Vec::new(), state);
     }
 
-    let spans = highlight_line(text, language);
+    let (spans, next_state) = highlight_line_with_state(text, language, state);
     let diag_underline = diag_severity.map(|sev| UnderlineStyle {
         thickness: px(1.0),
         color: Some(match sev {
@@ -789,7 +827,12 @@ fn build_line_runs(
 
     let mut runs = Vec::with_capacity(spans.len());
     for span in spans {
-        let color: gpui::Hsla = rgb(span.kind.dark_plus_rgb()).into();
+        let color_rgb = if is_light {
+            span.kind.light_plus_rgb()
+        } else {
+            span.kind.dark_plus_rgb()
+        };
+        let color: gpui::Hsla = rgb(color_rgb).into();
         let is_marked = marked_rel
             .as_ref()
             .is_some_and(|m| span.range.start < m.end && span.range.end > m.start);
@@ -811,7 +854,7 @@ fn build_line_runs(
             strikethrough: None,
         });
     }
-    runs
+    (runs, next_state)
 }
 
 /// Splits a single logical line into byte ranges (UTF-8 safe) that each fit
