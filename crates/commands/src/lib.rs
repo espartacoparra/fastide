@@ -267,6 +267,11 @@ pub const BUILTIN_COMMANDS: &[CommandMeta] = &[
         "Change End of Line Sequence (LF/CRLF)",
     ),
     CommandMeta::new("editor.action.formatDocument", "Editor", "Format Document"),
+    CommandMeta::new(
+        "editor.action.toggleFormatOnSave",
+        "Editor",
+        "Toggle Format on Save",
+    ),
     CommandMeta::new("editor.action.goToReferences", "Go", "Go to References"),
     CommandMeta::new("workbench.action.selectTheme", "Preferences", "Color Theme"),
     CommandMeta::new(

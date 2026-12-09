@@ -2,6 +2,7 @@
 //! Quick Open file search, and filesystem watcher.
 
 mod config;
+mod formatter;
 mod icons;
 mod settings;
 mod tree;
@@ -11,6 +12,7 @@ pub use config::{
     canonicalize_dir, expand_user_path, resolve_startup_workspace_roots, search_directories,
     search_directories_in_roots, user_config_path, write_text_atomic,
 };
+pub use formatter::{format_source, FormatOutcome};
 pub use icons::{icon_for_path, FileIcon};
 pub use settings::Settings;
 pub use tree::{

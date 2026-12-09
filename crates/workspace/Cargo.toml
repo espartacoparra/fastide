@@ -8,6 +8,7 @@ license.workspace = true
 notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
 regex = "1"
 serde_json = "1"
+syntax = { path = "../syntax" }
 
 [lints]
 workspace = true

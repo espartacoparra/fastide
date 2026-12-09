@@ -322,7 +322,72 @@ impl Workbench {
         }
     }
 
-    /// Format the active document through its LSP server (`editor.action.formatDocument`).
+    /// Formats `editor` asynchronously using project-local Prettier/ESLint/rustfmt/gofmt/PHP
+    /// after validating syntax for the file type, with edit-version and workspace-gen guards.
+    pub(super) fn format_tab_async(
+        &mut self,
+        editor: Entity<EditorView>,
+        save_after: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let (path_opt, text, edit_version) = {
+            let v = editor.read(cx);
+            (v.file_path().cloned(), v.buffer_text(), v.edit_version())
+        };
+        let Some(path) = path_opt else {
+            return;
+        };
+        let workspace_root = self.workspace_dir().map(Path::to_path_buf);
+        let gen = self.workspace_gen;
+        cx.spawn(async move |this, cx| {
+            let path_bg = path.clone();
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    workspace::format_source(&path_bg, &text, workspace_root.as_deref())
+                })
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                if wb.workspace_gen != gen {
+                    return;
+                }
+                if editor.read(cx).edit_version() != edit_version {
+                    return;
+                }
+                match outcome {
+                    workspace::FormatOutcome::Formatted {
+                        text: formatted,
+                        formatter,
+                    } => {
+                        if editor.update(cx, |e, cx| {
+                            e.replace_document_text(&formatted, save_after, cx)
+                        }) {
+                            wb.notice = Some(format!("Formatted with {formatter}"));
+                            if save_after {
+                                wb.refresh_git_for_path(&path, cx);
+                            }
+                        }
+                    }
+                    workspace::FormatOutcome::Unchanged { formatter } => {
+                        if !save_after {
+                            wb.notice = Some(format!("Already formatted ({formatter})"));
+                        }
+                    }
+                    workspace::FormatOutcome::SyntaxError(err) => {
+                        wb.notice = Some(format!("Format skipped (syntax): {err}"));
+                    }
+                    workspace::FormatOutcome::ToolError(err) => {
+                        wb.notice = Some(format!("Format error: {err}"));
+                    }
+                    workspace::FormatOutcome::NoFormatter => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Format the active document via project-local formatter or LSP (`editor.action.formatDocument`).
     pub(super) fn format_active_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(editor) = self.tabs.get(self.active_tab).cloned() {
             let (path_opt, lang_id, text, tab_size, insert_spaces) = {
@@ -335,6 +400,10 @@ impl Workbench {
                     v.insert_spaces,
                 )
             };
+            if path_opt.is_some() {
+                self.format_tab_async(editor.clone(), false, cx);
+                return;
+            }
             let server_key = server_key_for_language(lang_id);
             if let (Some(path), Some(client)) = (path_opt, self.lsp_clients.get(server_key)) {
                 client.did_change(&path, &text);
@@ -345,7 +414,7 @@ impl Workbench {
                     self.notice = Some("Document already formatted".to_string());
                 }
             } else {
-                self.notice = Some("No LSP formatter active for this file".to_string());
+                self.notice = Some("No formatter active for this file".to_string());
             }
             cx.notify();
         }

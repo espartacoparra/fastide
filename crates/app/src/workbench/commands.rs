@@ -799,6 +799,18 @@ impl Workbench {
             "editor.action.revealDefinition" => self.goto_definition_at_cursor(window, cx),
             "editor.action.showHover" => self.hover_at_cursor(cx),
             "editor.action.formatDocument" => self.format_active_document(window, cx),
+            "editor.action.toggleFormatOnSave" => {
+                self.settings.format_on_save = !self.settings.format_on_save;
+                if let Some(path) = user_config_path("settings.json") {
+                    Settings::persist_format_on_save(&path, self.settings.format_on_save);
+                }
+                self.notice = Some(if self.settings.format_on_save {
+                    "Format on Save: On".to_string()
+                } else {
+                    "Format on Save: Off".to_string()
+                });
+                cx.notify();
+            }
             "editor.action.goToReferences" => self.find_references_at_cursor(window, cx),
             "editor.action.rename" => {
                 if let Some(editor) = self.tabs.get(self.active_tab) {

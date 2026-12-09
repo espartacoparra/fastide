@@ -137,6 +137,23 @@ impl Settings {
         let _ = std::fs::write(path, updated);
     }
 
+    /// Updates `"editor.formatOnSave"` in `settings.json`, creating the file from
+    /// the default template if it does not yet exist.
+    pub fn persist_format_on_save(path: &Path, enabled: bool) {
+        let raw = std::fs::read_to_string(path)
+            .unwrap_or_else(|_| Self::default_template().to_string());
+        let Ok(mut val) = serde_json::from_str::<Value>(&strip_jsonc(&raw)) else {
+            return;
+        };
+        let Some(obj) = val.as_object_mut() else {
+            return;
+        };
+        obj.insert("editor.formatOnSave".to_string(), Value::Bool(enabled));
+        if let Ok(pretty) = serde_json::to_string_pretty(&val) {
+            let _ = crate::write_text_atomic(path, &format!("{pretty}\n"));
+        }
+    }
+
     pub fn default_template() -> &'static str {
         r#"{
   // fastIde User Settings (changes apply automatically when saved)

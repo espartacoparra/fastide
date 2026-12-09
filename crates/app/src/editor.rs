@@ -228,6 +228,32 @@ impl EditorView {
         self.buffer.revision()
     }
 
+    /// Replaces the entire buffer text (used by async formatters) while clamping
+    /// selections safely and optionally persisting the formatted buffer to disk.
+    pub fn replace_document_text(
+        &mut self,
+        new_text: &str,
+        save_to_disk: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let current = self.buffer.text();
+        if current == new_text {
+            return false;
+        }
+        let old_len = self.buffer.len();
+        if self.buffer.replace(0..old_len, new_text).is_err() {
+            return false;
+        }
+        self.selections.clamp(&self.buffer);
+        if save_to_disk {
+            if let Some(path) = self.file_path.clone() {
+                let _ = self.buffer.save(&path);
+            }
+        }
+        cx.notify();
+        true
+    }
+
     /// Whole-word rename across the current buffer (`F2` fallback when no LSP is active).
     pub fn rename_symbol_in_buffer(
         &mut self,

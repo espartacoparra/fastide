@@ -211,6 +211,26 @@ impl TuiEditor {
         Ok(path)
     }
 
+    /// Replaces the full document buffer (used by async formatters), clamping
+    /// selections safely and optionally persisting the formatted file to disk.
+    pub fn replace_document_text(&mut self, new_text: &str, save_to_disk: bool) -> bool {
+        if self.buffer.text() == new_text {
+            return false;
+        }
+        let old_len = self.buffer.len();
+        if self.buffer.replace(0..old_len, new_text).is_err() {
+            return false;
+        }
+        self.selections.clamp(&self.buffer);
+        self.edit_version = self.edit_version.wrapping_add(1);
+        if save_to_disk {
+            if let Some(path) = self.file_path.clone() {
+                let _ = self.buffer.save(&path);
+            }
+        }
+        true
+    }
+
     pub fn save_as(&mut self, path: PathBuf) -> Result<(), String> {
         self.buffer
             .save(&path)
