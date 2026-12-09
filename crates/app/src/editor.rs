@@ -1,16 +1,15 @@
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::PathBuf;
-use std::sync::OnceLock;
 
 use git::{
     gutter_markers_from_baseline, BlameLine, GutterBaseline, GutterMark, MAX_LIVE_DIFF_BYTES,
 };
 use gpui::{
     actions, div, px, Bounds, ClipboardItem, Context, EntityInputHandler, FocusHandle, Focusable,
-    Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, InteractiveElement, IntoElement,
-    KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
-    Point, Render, ScrollDelta, ScrollEvent, SharedString, Styled, UTF16Selection, Window,
+    InteractiveElement, IntoElement, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollDelta, ScrollEvent, Styled,
+    UTF16Selection, Window,
 };
 use lsp_client::Diagnostic;
 use syntax::Language;
@@ -19,6 +18,10 @@ use text_core::{Buffer, Motion, Selection, SelectionSet};
 use crate::editor_element::{EditorElement, EditorLayout, LINE_HEIGHT_PX, TOP_PADDING_PX};
 use crate::theme::hsla;
 use theme::Theme;
+
+mod completions;
+mod find;
+mod font;
 
 actions!(
     editor,
@@ -337,99 +340,6 @@ impl EditorView {
         cx.notify();
     }
 
-    pub fn set_find_options(
-        &mut self,
-        case_sensitive: bool,
-        whole_word: bool,
-        use_regex: bool,
-        query: &str,
-        cx: &mut Context<Self>,
-    ) {
-        self.find_case_sensitive = case_sensitive;
-        self.find_whole_word = whole_word;
-        self.find_regex = use_regex;
-        self.update_find(query, cx);
-    }
-
-    pub fn update_find(&mut self, query: &str, cx: &mut Context<Self>) -> (usize, usize) {
-        self.find_matches.clear();
-        self.find_index = 0;
-        if !query.is_empty() {
-            let text = self.buffer.text();
-            let bytes = text.as_bytes();
-            let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
-            if self.find_regex {
-                if let Ok(re) = regex::RegexBuilder::new(query)
-                    .case_insensitive(!self.find_case_sensitive)
-                    .build()
-                {
-                    for m in re.find_iter(&text) {
-                        let start = m.start();
-                        let end = m.end();
-                        if end <= start {
-                            continue;
-                        }
-                        let word_ok = !self.find_whole_word
-                            || ((start == 0 || !is_word(bytes[start - 1]))
-                                && (end >= bytes.len() || !is_word(bytes[end])));
-                        if word_ok && self.buffer.slice(start..end).is_ok() {
-                            self.find_matches.push(start..end);
-                        }
-                        if self.find_matches.len() >= 2_000 {
-                            break;
-                        }
-                    }
-                }
-            } else {
-                let (haystack, needle) = if self.find_case_sensitive {
-                    (text.clone(), query.to_string())
-                } else {
-                    (text.to_lowercase(), query.to_lowercase())
-                };
-                let mut pos = 0;
-                while let Some(rel) = haystack[pos..].find(&needle) {
-                    let start = pos + rel;
-                    let end = (start + query.len()).min(text.len());
-                    let word_ok = !self.find_whole_word
-                        || ((start == 0 || !is_word(bytes[start - 1]))
-                            && (end >= bytes.len() || !is_word(bytes[end])));
-                    if word_ok && self.buffer.slice(start..end).is_ok() {
-                        self.find_matches.push(start..end);
-                    }
-                    pos = start + needle.len().max(1);
-                    if self.find_matches.len() >= 2_000 {
-                        break;
-                    }
-                }
-            }
-        }
-        cx.notify();
-        (
-            if self.find_matches.is_empty() { 0 } else { 1 },
-            self.find_matches.len(),
-        )
-    }
-
-    pub fn find_step(&mut self, backward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.find_matches.is_empty() {
-            return;
-        }
-        if backward {
-            self.find_index = if self.find_index == 0 {
-                self.find_matches.len() - 1
-            } else {
-                self.find_index - 1
-            };
-        } else {
-            self.find_index = (self.find_index + 1) % self.find_matches.len();
-        }
-        let range = self.find_matches[self.find_index].clone();
-        self.selections.set_selection(range.start, range.end);
-        self.ensure_cursor_visible();
-        window.notify_text_selection_changed(&self.focus_handle);
-        cx.notify();
-    }
-
     /// Drops transient UI/layout caches when this editor tab becomes inactive
     /// so shaped lines, hover popups, and completions release memory promptly.
     pub fn release_inactive_caches(&mut self, clear_find_matches: bool) {
@@ -459,58 +369,6 @@ impl EditorView {
         self.diagnostics.shrink_to_fit();
         self.status_message = None;
         self.release_inactive_caches(true);
-    }
-
-    pub fn replace_current(
-        &mut self,
-        query: &str,
-        replacement: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.find_matches.is_empty() {
-            return;
-        }
-        let range = self.find_matches[self.find_index % self.find_matches.len()].clone();
-        self.buffer.break_undo_group();
-        if self.buffer.replace(range.clone(), replacement).is_ok() {
-            self.selections.set_cursor(range.start + replacement.len());
-            self.update_find(query, cx);
-            self.ensure_cursor_visible();
-            self.sync_window_title(window);
-            window.notify_text_input_changed(&self.focus_handle);
-            cx.notify();
-        }
-    }
-
-    pub fn replace_all(
-        &mut self,
-        query: &str,
-        replacement: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.find_matches.is_empty() {
-            return;
-        }
-        self.buffer.begin_group();
-        for range in self.find_matches.clone().into_iter().rev() {
-            let _ = self.buffer.replace(range, replacement);
-        }
-        self.buffer.end_group();
-        self.selections.clamp(&self.buffer);
-        self.update_find(query, cx);
-        self.sync_window_title(window);
-        window.notify_text_input_changed(&self.focus_handle);
-        cx.notify();
-    }
-
-    pub fn clear_find(&mut self, cx: &mut Context<Self>) {
-        if !self.find_matches.is_empty() {
-            self.find_matches.clear();
-            self.find_index = 0;
-            cx.notify();
-        }
     }
 
     pub fn title(&self) -> String {
@@ -1201,24 +1059,6 @@ impl EditorView {
         (start..head, text)
     }
 
-    /// Replaces the typed identifier prefix at the cursor with `label`.
-    pub fn accept_completion(&mut self, label: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let (range, _) = self.word_prefix_at_cursor();
-        self.marked_range = None;
-        self.inline_completions.clear();
-        self.inline_selected = 0;
-        self.buffer.break_undo_group();
-        if self.buffer.replace(range.clone(), label).is_ok() {
-            self.selections.set_cursor(range.start + label.len());
-            self.edit_version = self.edit_version.wrapping_add(1);
-            self.status_message = None;
-            self.ensure_cursor_visible();
-            self.sync_window_title(window);
-            window.notify_text_input_changed(&self.focus_handle);
-            cx.notify();
-        }
-    }
-
     pub fn dismiss_inline_completions(&mut self, cx: &mut Context<Self>) -> bool {
         let mut changed = false;
         if !self.inline_completions.is_empty() {
@@ -1237,17 +1077,6 @@ impl EditorView {
 
     pub fn show_hover(&mut self, text: String, cx: &mut Context<Self>) {
         self.hover_text = Some(text);
-        cx.notify();
-    }
-
-    pub fn show_inline_completions(
-        &mut self,
-        mut items: Vec<lsp_client::CompletionItem>,
-        cx: &mut Context<Self>,
-    ) {
-        items.truncate(12);
-        self.inline_completions = items;
-        self.inline_selected = 0;
         cx.notify();
     }
 
@@ -1278,175 +1107,6 @@ impl EditorView {
             return true;
         }
         false
-    }
-
-    fn refresh_inline_completions(&mut self) {
-        if self.selections.len() != 1 || !self.selections.primary().is_empty() {
-            self.inline_completions.clear();
-            self.inline_selected = 0;
-            return;
-        }
-        let (_, prefix) = self.word_prefix_at_cursor();
-        if prefix.len() >= 2 {
-            let mut items = self.local_completions(&prefix);
-            items.truncate(8);
-            self.inline_completions = items;
-            self.inline_selected = 0;
-        } else {
-            self.inline_completions.clear();
-            self.inline_selected = 0;
-        }
-    }
-
-    /// Instant local completions combining buffer identifiers + language-specific
-    /// keywords, React/TS/JS APIs, HTML tags/attributes, and CSS properties.
-    pub fn local_completions(&self, prefix: &str) -> Vec<lsp_client::CompletionItem> {
-        let prefix_lc = prefix.to_ascii_lowercase();
-        let mut seen = std::collections::HashSet::new();
-        let mut items = Vec::new();
-
-        let mut push = |label: &str, detail: &str| {
-            if label.len() <= 1 || label == prefix {
-                return;
-            }
-            if !prefix_lc.is_empty() && !label.to_ascii_lowercase().contains(&prefix_lc) {
-                return;
-            }
-            if seen.insert(label.to_string()) {
-                items.push(lsp_client::CompletionItem {
-                    label: label.to_string(),
-                    detail: Some(detail.to_string()),
-                });
-            }
-        };
-
-        // 1. Buffer words (always relevant in any language)
-        let buf_text = self.buffer.text();
-        let mut word_start: Option<usize> = None;
-        for (idx, ch) in buf_text.char_indices() {
-            let is_word = ch.is_alphanumeric() || matches!(ch, '_' | '$');
-            match (word_start, is_word) {
-                (None, true) if !ch.is_ascii_digit() => word_start = Some(idx),
-                (Some(s), false) => {
-                    push(&buf_text[s..idx], "identifier");
-                    word_start = None;
-                }
-                _ => {}
-            }
-        }
-        if let Some(s) = word_start {
-            push(&buf_text[s..], "identifier");
-        }
-
-        // 2. Language-specific built-ins & snippets
-        match self.language {
-            Language::TypeScript
-            | Language::TypeScriptReact
-            | Language::JavaScript
-            | Language::JavaScriptReact => {
-                for &(kw, det) in TS_JS_COMPLETIONS {
-                    push(kw, det);
-                }
-                if self.language.is_markup_or_jsx() {
-                    for &(tag, det) in JSX_HTML_COMPLETIONS {
-                        push(tag, det);
-                    }
-                }
-            }
-            Language::Html => {
-                for &(tag, det) in JSX_HTML_COMPLETIONS {
-                    push(tag, det);
-                }
-            }
-            Language::Css => {
-                for &(prop, det) in CSS_COMPLETIONS {
-                    push(prop, det);
-                }
-            }
-            Language::Rust => {
-                for &(kw, det) in RUST_COMPLETIONS {
-                    push(kw, det);
-                }
-            }
-            _ => {}
-        }
-
-        // Rank prefix matches ahead of substring matches.
-        items.sort_by(|a, b| {
-            let a_starts = a.label.to_ascii_lowercase().starts_with(&prefix_lc);
-            let b_starts = b.label.to_ascii_lowercase().starts_with(&prefix_lc);
-            b_starts
-                .cmp(&a_starts)
-                .then_with(|| a.label.len().cmp(&b.label.len()))
-                .then_with(|| a.label.cmp(&b.label))
-        });
-        items.truncate(40);
-        items
-    }
-
-    /// Resolves a real installed monospace font family name.
-    ///
-    /// GPUI's `CosmicTextSystem` looks up font faces by exact family name, so the CSS
-    /// generic `"monospace"` fails to match and silently falls back to a proportional UI
-    /// font — which breaks terminal column/cursor alignment and TUI box-drawing.
-    pub fn mono_font_family() -> SharedString {
-        static FAMILY: OnceLock<SharedString> = OnceLock::new();
-        FAMILY
-            .get_or_init(|| {
-                #[cfg(target_os = "linux")]
-                {
-                    if let Ok(out) = std::process::Command::new("fc-match")
-                        .args(["-f", "%{family}", "monospace"])
-                        .output()
-                    {
-                        if out.status.success() {
-                            let raw = String::from_utf8_lossy(&out.stdout);
-                            if let Some(first) = raw
-                                .split(',')
-                                .next()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                            {
-                                return SharedString::from(first.to_string());
-                            }
-                        }
-                    }
-                    SharedString::from("DejaVu Sans Mono")
-                }
-                #[cfg(target_os = "macos")]
-                {
-                    SharedString::from("Menlo")
-                }
-                #[cfg(target_os = "windows")]
-                {
-                    SharedString::from("Consolas")
-                }
-                #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-                {
-                    SharedString::from("DejaVu Sans Mono")
-                }
-            })
-            .clone()
-    }
-
-    pub fn mono_font() -> Font {
-        let primary = Self::mono_font_family();
-        let fallbacks = FontFallbacks::from_fonts(vec![
-            "MesloLGS Nerd Font Mono".to_string(),
-            "JetBrains Mono".to_string(),
-            "Noto Sans Mono".to_string(),
-            "DejaVu Sans Mono".to_string(),
-            "Liberation Mono".to_string(),
-            "PowerlineSymbols".to_string(),
-            "Noto Color Emoji".to_string(),
-        ]);
-        Font {
-            family: primary,
-            features: FontFeatures::default(),
-            fallbacks: Some(fallbacks),
-            weight: FontWeight::NORMAL,
-            style: FontStyle::Normal,
-        }
     }
 
     pub(crate) fn clamped_scroll_y(&self, viewport_height: Pixels) -> Pixels {
@@ -2475,134 +2135,6 @@ fn unclosed_opening_tag(before_cursor: &str) -> Option<String> {
     }
     Some(tag)
 }
-
-const TS_JS_COMPLETIONS: &[(&str, &str)] = &[
-    ("const", "keyword"),
-    ("let", "keyword"),
-    ("function", "keyword"),
-    ("return", "keyword"),
-    ("async", "keyword"),
-    ("await", "keyword"),
-    ("import", "keyword"),
-    ("export", "keyword"),
-    ("export default", "snippet"),
-    ("interface", "typescript"),
-    ("type", "typescript"),
-    ("enum", "typescript"),
-    ("readonly", "typescript"),
-    ("console.log", "method"),
-    ("console.error", "method"),
-    ("console.warn", "method"),
-    ("Promise", "builtin"),
-    ("Array", "builtin"),
-    ("Object", "builtin"),
-    ("Record", "typescript"),
-    ("Partial", "typescript"),
-    ("Required", "typescript"),
-    ("Pick", "typescript"),
-    ("Omit", "typescript"),
-    ("useState", "react hook"),
-    ("useEffect", "react hook"),
-    ("useMemo", "react hook"),
-    ("useCallback", "react hook"),
-    ("useRef", "react hook"),
-    ("useContext", "react hook"),
-    ("useReducer", "react hook"),
-    ("document.querySelector", "dom"),
-    ("window", "global"),
-    ("fetch", "web api"),
-    ("JSON.stringify", "method"),
-    ("JSON.parse", "method"),
-    ("setTimeout", "global"),
-    ("setInterval", "global"),
-    ("addEventListener", "method"),
-    ("preventDefault", "method"),
-    ("stopPropagation", "method"),
-];
-
-const JSX_HTML_COMPLETIONS: &[(&str, &str)] = &[
-    ("div", "html tag"),
-    ("span", "html tag"),
-    ("section", "html tag"),
-    ("main", "html tag"),
-    ("header", "html tag"),
-    ("footer", "html tag"),
-    ("nav", "html tag"),
-    ("article", "html tag"),
-    ("button", "html tag"),
-    ("input", "html tag"),
-    ("form", "html tag"),
-    ("label", "html tag"),
-    ("select", "html tag"),
-    ("option", "html tag"),
-    ("textarea", "html tag"),
-    ("table", "html tag"),
-    ("thead", "html tag"),
-    ("tbody", "html tag"),
-    ("ul", "html tag"),
-    ("ol", "html tag"),
-    ("li", "html tag"),
-    ("img", "html tag"),
-    ("script", "html tag"),
-    ("style", "html tag"),
-    ("link", "html tag"),
-    ("meta", "html tag"),
-    ("className", "jsx prop"),
-    ("onClick", "jsx event"),
-    ("onChange", "jsx event"),
-    ("onSubmit", "jsx event"),
-    ("onKeyDown", "jsx event"),
-    ("placeholder", "attribute"),
-    ("disabled", "attribute"),
-    ("href", "attribute"),
-    ("src", "attribute"),
-    ("alt", "attribute"),
-    ("children", "react prop"),
-];
-
-const CSS_COMPLETIONS: &[(&str, &str)] = &[
-    ("display", "css property"),
-    ("flex-direction", "css property"),
-    ("justify-content", "css property"),
-    ("align-items", "css property"),
-    ("grid-template-columns", "css property"),
-    ("gap", "css property"),
-    ("padding", "css property"),
-    ("margin", "css property"),
-    ("width", "css property"),
-    ("height", "css property"),
-    ("background-color", "css property"),
-    ("color", "css property"),
-    ("border", "css property"),
-    ("border-radius", "css property"),
-    ("font-size", "css property"),
-    ("font-weight", "css property"),
-    ("font-family", "css property"),
-    ("position", "css property"),
-    ("overflow", "css property"),
-    ("cursor", "css property"),
-    ("transition", "css property"),
-    ("box-shadow", "css property"),
-    ("z-index", "css property"),
-];
-
-const RUST_COMPLETIONS: &[(&str, &str)] = &[
-    ("fn", "keyword"),
-    ("pub", "keyword"),
-    ("struct", "keyword"),
-    ("enum", "keyword"),
-    ("impl", "keyword"),
-    ("trait", "keyword"),
-    ("match", "keyword"),
-    ("Option", "std"),
-    ("Result", "std"),
-    ("Vec", "std"),
-    ("String", "std"),
-    ("HashMap", "std"),
-    ("println!", "macro"),
-    ("format!", "macro"),
-    ("unwrap_or_default", "method"),
-];
 
 fn utf16_in_str_to_byte(s: &str, utf16_offset: usize) -> usize {
     let mut byte_idx = 0;

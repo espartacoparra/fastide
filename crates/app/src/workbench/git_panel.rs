@@ -269,27 +269,47 @@ impl Workbench {
         let Some(state) = self.git_repos.get_mut(repo_idx) else {
             return;
         };
-        let repo_root = state.repo.root().to_path_buf();
-        match state.repo.commit(state.commit_msg.text(), true) {
-            Ok(summary) => {
-                state.commit_msg.clear();
-                state.feedback = Some((summary, false));
-                if self
-                    .git_diff
-                    .as_ref()
-                    .is_some_and(|d| d.repo_root == repo_root)
-                {
-                    self.git_diff = None;
-                }
-            }
-            Err(err) => state.feedback = Some((err, true)),
-        }
-        if let Some(state) = self.git_repos.get_mut(repo_idx) {
-            state.confirm_discard = None;
-        }
+        let repo = state.repo.clone();
+        let repo_root = repo.root().to_path_buf();
+        let message = state.commit_msg.text().to_string();
+        state.confirm_discard = None;
+        state.loading = true;
         self.active_git_repo = repo_idx;
-        self.refresh_git_repo(repo_idx, cx);
+        let gen = self.workspace_gen;
         cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { repo.commit(&message, true) })
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                if wb.workspace_gen != gen {
+                    return;
+                }
+                if let Some(idx) = wb.git_repos.iter().position(|r| r.repo.root() == repo_root) {
+                    match result {
+                        Ok(summary) => {
+                            wb.git_repos[idx].commit_msg.clear();
+                            wb.git_repos[idx].feedback = Some((summary, false));
+                            if wb
+                                .git_diff
+                                .as_ref()
+                                .is_some_and(|d| d.repo_root == repo_root)
+                            {
+                                wb.git_diff = None;
+                            }
+                        }
+                        Err(err) => {
+                            wb.git_repos[idx].feedback = Some((err, true));
+                        }
+                    }
+                    wb.refresh_git_repo(idx, cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn handle_commit_input_key(
@@ -404,15 +424,40 @@ impl Workbench {
         &mut self,
         repo_idx: usize,
         cx: &mut Context<Self>,
-        action: impl FnOnce(&GitRepo) -> Result<(), String>,
+        success_msg: Option<&'static str>,
+        action: impl FnOnce(&GitRepo) -> Result<(), String> + Send + 'static,
     ) {
-        if let Some(state) = self.git_repos.get_mut(repo_idx) {
-            state.feedback = action(&state.repo).err().map(|e| (e, true));
-            state.confirm_discard = None;
-        }
+        let Some(state) = self.git_repos.get_mut(repo_idx) else {
+            return;
+        };
+        let repo = state.repo.clone();
+        let repo_root = repo.root().to_path_buf();
+        state.confirm_discard = None;
+        state.loading = true;
         self.active_git_repo = repo_idx;
-        self.refresh_git_repo(repo_idx, cx);
+        let gen = self.workspace_gen;
         cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { action(&repo) })
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                if wb.workspace_gen != gen {
+                    return;
+                }
+                if let Some(idx) = wb.git_repos.iter().position(|r| r.repo.root() == repo_root) {
+                    wb.git_repos[idx].feedback = match result {
+                        Ok(()) => success_msg.map(|msg| (msg.to_string(), false)),
+                        Err(e) => Some((e, true)),
+                    };
+                    wb.refresh_git_repo(idx, cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn git_stage_all(&mut self, cx: &mut Context<Self>) {
@@ -424,21 +469,21 @@ impl Workbench {
     }
 
     fn git_stage_all_repo(&mut self, repo_idx: usize, cx: &mut Context<Self>) {
-        self.git_run(repo_idx, cx, GitRepo::stage_all);
+        self.git_run(repo_idx, cx, None, GitRepo::stage_all);
     }
 
     fn git_unstage_all_repo(&mut self, repo_idx: usize, cx: &mut Context<Self>) {
-        self.git_run(repo_idx, cx, GitRepo::unstage_all);
+        self.git_run(repo_idx, cx, None, GitRepo::unstage_all);
     }
 
     fn git_stage_entry(&mut self, repo_idx: usize, entry: &GitEntry, cx: &mut Context<Self>) {
         let path = entry.path.clone();
-        self.git_run(repo_idx, cx, |repo| repo.stage(&path));
+        self.git_run(repo_idx, cx, None, move |repo| repo.stage(&path));
     }
 
     fn git_unstage_entry(&mut self, repo_idx: usize, entry: &GitEntry, cx: &mut Context<Self>) {
         let path = entry.path.clone();
-        self.git_run(repo_idx, cx, |repo| repo.unstage(&path));
+        self.git_run(repo_idx, cx, None, move |repo| repo.unstage(&path));
     }
 
     /// Two-step discard: first click arms it, second click deletes the changes.
@@ -449,10 +494,12 @@ impl Workbench {
             .is_some_and(|r| r.confirm_discard.as_deref() == Some(entry.path.as_str()));
         if armed {
             let entry = entry.clone();
-            self.git_run(repo_idx, cx, |repo| repo.discard(&entry));
-            if let Some(state) = self.git_repos.get_mut(repo_idx) {
-                state.feedback = Some(("Changes discarded".to_string(), false));
-            }
+            self.git_run(
+                repo_idx,
+                cx,
+                Some("Changes discarded"),
+                move |repo| repo.discard(&entry),
+            );
         } else if let Some(state) = self.git_repos.get_mut(repo_idx) {
             state.confirm_discard = Some(entry.path.clone());
             cx.notify();
@@ -463,16 +510,33 @@ impl Workbench {
         let Some(dir) = self.workspace_dir().map(Path::to_path_buf) else {
             return;
         };
-        match GitRepo::init(&dir) {
-            Ok(_repo) => {
-                self.rediscover_and_refresh_git(cx);
-                if let Some(first) = self.git_repos.first_mut() {
-                    first.feedback = Some(("Repository initialized".to_string(), false));
-                }
-            }
-            Err(err) => self.git_init_feedback = Some((err, true)),
-        }
+        let gen = self.workspace_gen;
+        self.git_loading = true;
         cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { GitRepo::init(&dir).map(|_| ()) })
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                if wb.workspace_gen != gen {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        wb.git_init_feedback = Some(("Repository initialized".to_string(), false));
+                        wb.rediscover_and_refresh_git(cx);
+                    }
+                    Err(err) => {
+                        wb.git_loading = false;
+                        wb.git_init_feedback = Some((err, true));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn show_git_diff(
@@ -484,24 +548,49 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         if let Some(state) = self.git_repos.get_mut(repo_idx) {
-            let text = state.repo.diff_file(entry, staged);
-            let repo_root = state.repo.root().to_path_buf();
+            let repo = state.repo.clone();
+            let repo_root = repo.root().to_path_buf();
+            let entry_owned = entry.clone();
             state.confirm_discard = None;
             self.git_diff = Some(GitDiffView {
-                repo_root,
-                entry: entry.clone(),
+                repo_root: repo_root.clone(),
+                entry: entry_owned.clone(),
                 staged,
-                text,
+                text: String::new(),
             });
             self.diff_open = true;
             self.active_git_repo = repo_idx;
+            self.git_diff_gen = self.git_diff_gen.wrapping_add(1);
+            let diff_gen = self.git_diff_gen;
+            let gen = self.workspace_gen;
+
+            cx.spawn(async move |this, cx| {
+                let entry_bg = entry_owned.clone();
+                let text = cx
+                    .background_executor()
+                    .spawn(async move { repo.diff_file(&entry_bg, staged) })
+                    .await;
+                let _ = this.update(cx, |wb, cx| {
+                    if wb.workspace_gen != gen || wb.git_diff_gen != diff_gen || !wb.diff_open {
+                        return;
+                    }
+                    wb.git_diff = Some(GitDiffView {
+                        repo_root,
+                        entry: entry_owned,
+                        staged,
+                        text,
+                    });
+                    cx.notify();
+                });
+            })
+            .detach();
         }
         window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
     /// Recomputes the open diff only if it belongs to `repo_idx`.
-    pub(super) fn reload_git_diff_for(&mut self, repo_idx: usize) {
+    pub(super) fn reload_git_diff_for(&mut self, repo_idx: usize, cx: &mut Context<Self>) {
         let Some(state) = self.git_repos.get(repo_idx) else {
             return;
         };
@@ -512,15 +601,15 @@ impl Workbench {
         if !belongs {
             return;
         }
-        self.reload_git_diff();
+        self.reload_git_diff(cx);
     }
 
     /// Recomputes the open diff after the working tree changed.
-    pub(super) fn reload_git_diff(&mut self) {
+    pub(super) fn reload_git_diff(&mut self, cx: &mut Context<Self>) {
         if !self.diff_open {
             return;
         }
-        let Some(view) = self.git_diff.take() else {
+        let Some(view) = self.git_diff.as_ref() else {
             return;
         };
         let Some(state) = self
@@ -528,6 +617,7 @@ impl Workbench {
             .iter()
             .find(|r| r.repo.root() == view.repo_root)
         else {
+            self.git_diff = None;
             return;
         };
         let list = if view.staged {
@@ -536,15 +626,36 @@ impl Workbench {
             &state.status.unstaged
         };
         let Some(entry) = list.iter().find(|e| e.path == view.entry.path).cloned() else {
+            self.git_diff = None;
             return;
         };
-        let text = state.repo.diff_file(&entry, view.staged);
-        self.git_diff = Some(GitDiffView {
-            repo_root: view.repo_root,
-            entry,
-            staged: view.staged,
-            text,
-        });
+        let repo = state.repo.clone();
+        let repo_root = view.repo_root.clone();
+        let staged = view.staged;
+        self.git_diff_gen = self.git_diff_gen.wrapping_add(1);
+        let diff_gen = self.git_diff_gen;
+        let gen = self.workspace_gen;
+
+        cx.spawn(async move |this, cx| {
+            let entry_bg = entry.clone();
+            let text = cx
+                .background_executor()
+                .spawn(async move { repo.diff_file(&entry_bg, staged) })
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                if wb.workspace_gen != gen || wb.git_diff_gen != diff_gen || !wb.diff_open {
+                    return;
+                }
+                wb.git_diff = Some(GitDiffView {
+                    repo_root,
+                    entry,
+                    staged,
+                    text,
+                });
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     // ───────────────────────────── rendering ─────────────────────────────
