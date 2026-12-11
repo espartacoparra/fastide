@@ -611,12 +611,8 @@ fn draw_sidebar_pane(frame: &mut Frame, app: &TuiApp, area: Rect, forced_tab: Op
             } else {
                 let accent = rgb(t.tab_active_top_border);
                 let header_bg = rgb(t.current_line_bg);
-                let repo_name = app
-                    .git_repo
-                    .as_ref()
-                    .and_then(|r| r.root().file_name())
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("repo");
+                let border_fg = rgb(t.panel_border);
+                let active_fg = rgb(t.tab_active_fg);
                 let branch = if app.git_status.branch.is_empty() {
                     if app.git_loading {
                         "loading..."
@@ -626,82 +622,123 @@ fn draw_sidebar_pane(frame: &mut Frame, app: &TuiApp, area: Rect, forced_tab: Op
                 } else {
                     &app.git_status.branch
                 };
-                let menu_btn = " [⋯] ";
-                let menu_w = menu_btn.chars().count();
-                let header_budget = w.saturating_sub(menu_w);
 
                 if app.git_repos.len() > 1 {
-                    // Dedicated repo switcher bar: `◀ repo-name (1/3) ▶` + `[⋯]`
-                    let counter = format!(" ({}/{}) ▶", app.active_git_repo + 1, app.git_repos.len());
-                    let left_prefix = "◀ ";
-                    let name_budget = header_budget
-                        .saturating_sub(left_prefix.chars().count() + counter.chars().count());
-                    let short_name = truncate_str(repo_name, name_budget);
-                    let used =
-                        left_prefix.chars().count() + short_name.chars().count() + counter.chars().count();
-                    let pad = header_budget.saturating_sub(used);
+                    // Section header: ` REPOSITORIES (1/N)` + right-aligned `[⋯]`
+                    let menu_btn = " [⋯] ";
+                    let title = format!(
+                        " REPOSITORIES ({}/{})",
+                        app.active_git_repo + 1,
+                        app.git_repos.len()
+                    );
+                    let budget = w.saturating_sub(menu_btn.chars().count());
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            pad_or_truncate(&title, budget),
+                            Style::default()
+                                .fg(muted)
+                                .bg(bg)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            menu_btn,
+                            Style::default()
+                                .fg(accent)
+                                .bg(bg)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                    ]));
+
+                    // Visible repository list (click any row or press 1-9 to switch)
+                    for repo_idx in app.git_visible_repo_indices() {
+                        let is_active = repo_idx == app.active_git_repo;
+                        let rname = app
+                            .git_repos
+                            .get(repo_idx)
+                            .and_then(|r| r.root().file_name())
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("repo");
+                        let row_bg = if is_active { header_bg } else { bg };
+                        let right_label = if is_active {
+                            format!(" ⎇ {branch} ")
+                        } else {
+                            format!(" [{}] ", repo_idx + 1)
+                        };
+                        let right_w = right_label.chars().count().min(w / 2);
+                        let right_txt = truncate_str(&right_label, right_w);
+                        let left_prefix = if is_active { "▎▾ " } else { " ▸ " };
+                        let name_budget =
+                            w.saturating_sub(left_prefix.chars().count() + right_txt.chars().count());
+                        let name_txt = truncate_str(rname, name_budget);
+                        let pad = w.saturating_sub(
+                            left_prefix.chars().count()
+                                + name_txt.chars().count()
+                                + right_txt.chars().count(),
+                        );
+                        lines.push(Line::from(vec![
+                            Span::styled(
+                                left_prefix,
+                                Style::default()
+                                    .fg(if is_active { accent } else { muted })
+                                    .bg(row_bg),
+                            ),
+                            Span::styled(
+                                name_txt,
+                                Style::default()
+                                    .fg(if is_active { active_fg } else { fg })
+                                    .bg(row_bg)
+                                    .add_modifier(if is_active {
+                                        Modifier::BOLD
+                                    } else {
+                                        Modifier::empty()
+                                    }),
+                            ),
+                            Span::styled(" ".repeat(pad), Style::default().bg(row_bg)),
+                            Span::styled(
+                                right_txt,
+                                Style::default()
+                                    .fg(if is_active { accent } else { muted })
+                                    .bg(row_bg),
+                            ),
+                        ]));
+                    }
+                    lines.push(Line::from(Span::styled(
+                        "─".repeat(w),
+                        Style::default().fg(border_fg).bg(bg),
+                    )));
+                } else {
+                    // Single repo: `▎ repo-name` + right-aligned clickable `⎇ branch`
+                    let repo_name = app
+                        .git_repo
+                        .as_ref()
+                        .and_then(|r| r.root().file_name())
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("repo");
+                    let branch_label = format!(" ⎇ {branch} ");
+                    let branch_w = branch_label.chars().count().min(w / 2);
+                    let branch_txt = truncate_str(&branch_label, branch_w);
+                    let left_prefix = "▎ ";
+                    let name_budget = w.saturating_sub(
+                        left_prefix.chars().count() + branch_txt.chars().count(),
+                    );
+                    let name_txt = truncate_str(repo_name, name_budget);
+                    let pad = w.saturating_sub(
+                        left_prefix.chars().count()
+                            + name_txt.chars().count()
+                            + branch_txt.chars().count(),
+                    );
                     lines.push(Line::from(vec![
                         Span::styled(left_prefix, Style::default().fg(accent).bg(header_bg)),
                         Span::styled(
-                            short_name,
+                            name_txt,
                             Style::default()
-                                .fg(rgb(t.tab_active_fg))
+                                .fg(active_fg)
                                 .bg(header_bg)
                                 .add_modifier(Modifier::BOLD),
                         ),
-                        Span::styled(counter, Style::default().fg(muted).bg(header_bg)),
                         Span::styled(" ".repeat(pad), Style::default().bg(header_bg)),
                         Span::styled(
-                            menu_btn,
-                            Style::default()
-                                .fg(accent)
-                                .bg(header_bg)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                    ]));
-
-                    // Dedicated branch & summary counts row: ` ⎇ main    +2 ~5`
-                    let staged_n = app.git_status.staged.len();
-                    let unstaged_n = app.git_status.unstaged.len();
-                    let mut count_spans: Vec<Span> = Vec::new();
-                    let mut counts_w = 0usize;
-                    if staged_n > 0 {
-                        let s = format!(" +{staged_n}");
-                        counts_w += s.chars().count();
-                        count_spans.push(Span::styled(s, Style::default().fg(rgb_u32(0x73c991)).bg(bg)));
-                    }
-                    if unstaged_n > 0 {
-                        let u = format!(" ~{unstaged_n}");
-                        counts_w += u.chars().count();
-                        count_spans.push(Span::styled(u, Style::default().fg(rgb_u32(0xe2c08d)).bg(bg)));
-                    }
-                    if counts_w > 0 {
-                        counts_w += 1;
-                        count_spans.push(Span::styled(" ", Style::default().bg(bg)));
-                    }
-                    let branch_label = format!(" ⎇ {branch}");
-                    let branch_budget = w.saturating_sub(counts_w);
-                    let branch_txt = pad_or_truncate(&branch_label, branch_budget);
-                    let mut row_spans = vec![Span::styled(
-                        branch_txt,
-                        Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD),
-                    )];
-                    row_spans.extend(count_spans);
-                    lines.push(Line::from(row_spans));
-                } else {
-                    // Single repo: ` ⎇ branch · repo` + `[⋯]`
-                    let label = format!(" ⎇ {branch} · {repo_name}");
-                    let header_txt = pad_or_truncate(&label, header_budget);
-                    lines.push(Line::from(vec![
-                        Span::styled(
-                            header_txt,
-                            Style::default()
-                                .fg(rgb(t.tab_active_fg))
-                                .bg(header_bg)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(
-                            menu_btn,
+                            branch_txt,
                             Style::default()
                                 .fg(accent)
                                 .bg(header_bg)
@@ -710,33 +747,75 @@ fn draw_sidebar_pane(frame: &mut Frame, app: &TuiApp, area: Rect, forced_tab: Op
                     ]));
                 }
 
-                let commit_row_idx = lines.len();
-                let commit_prefix = " msg: ";
-                let (commit_text, commit_style) = if app.focus == FocusPane::GitCommitInput {
-                    (
-                        pad_or_truncate(&format!("{commit_prefix}{}", app.git_commit_msg), w),
-                        Style::default()
-                            .fg(rgb(t.tab_active_fg))
-                            .bg(rgb(t.palette_input_bg)),
-                    )
-                } else if app.git_commit_msg.is_empty() {
-                    (
-                        pad_or_truncate(" Commit message (c to edit)", w),
-                        Style::default().fg(muted).bg(rgb(t.palette_input_bg)),
-                    )
+                // Interactive action toolbar: ` [✓ Commit] [↓] [↑] [↻] [⋯]`
+                let commit_ready =
+                    !app.git_commit_msg.trim().is_empty() && !app.git_status.staged.is_empty();
+                let commit_chip_style = if commit_ready {
+                    Style::default()
+                        .fg(rgb(t.status_bar_fg))
+                        .bg(rgb(t.status_bar_bg))
+                        .add_modifier(Modifier::BOLD)
                 } else {
-                    (
-                        pad_or_truncate(&format!("{commit_prefix}{}", app.git_commit_msg), w),
-                        Style::default().fg(fg).bg(rgb(t.palette_input_bg)),
-                    )
+                    Style::default()
+                        .fg(active_fg)
+                        .bg(header_bg)
+                        .add_modifier(Modifier::BOLD)
                 };
-                lines.push(Line::from(Span::styled(commit_text, commit_style)));
-                if app.focus == FocusPane::GitCommitInput {
+                let chip_style = Style::default().fg(fg).bg(header_bg);
+                let mut tb_spans = vec![
+                    Span::styled(" ", Style::default().bg(bg)),
+                    Span::styled("[✓ Commit]", commit_chip_style),
+                ];
+                let mut tb_used = 11usize;
+                for chip in ["[↓]", "[↑]", "[↻]", "[⋯]"] {
+                    let need = 1 + chip.chars().count();
+                    if tb_used + need <= w {
+                        tb_spans.push(Span::styled(" ", Style::default().bg(bg)));
+                        tb_spans.push(Span::styled(chip, chip_style));
+                        tb_used += need;
+                    }
+                }
+                if tb_used < w {
+                    tb_spans.push(Span::styled(
+                        " ".repeat(w - tb_used),
+                        Style::default().bg(bg),
+                    ));
+                }
+                lines.push(Line::from(tb_spans));
+
+                // Framed commit message input row
+                let commit_row_idx = lines.len();
+                let input_bg = rgb(t.palette_input_bg);
+                let commit_focused = app.focus == FocusPane::GitCommitInput;
+                let left_bar = if commit_focused { "▎ " } else { "  " };
+                let (input_text, input_fg) = if commit_focused {
+                    (app.git_commit_msg.as_str(), active_fg)
+                } else if app.git_commit_msg.is_empty() {
+                    ("Commit message (c)", muted)
+                } else {
+                    (app.git_commit_msg.as_str(), fg)
+                };
+                let input_body = pad_or_truncate(input_text, w.saturating_sub(2));
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        left_bar,
+                        Style::default()
+                            .fg(if commit_focused { accent } else { muted })
+                            .bg(input_bg),
+                    ),
+                    Span::styled(input_body, Style::default().fg(input_fg).bg(input_bg)),
+                ]));
+                if commit_focused {
                     let cx = body.x
-                        + (commit_prefix.len() + app.git_commit_msg.chars().count())
-                            .min(w.saturating_sub(1)) as u16;
+                        + (2 + app.git_commit_msg.chars().count()).min(w.saturating_sub(1)) as u16;
                     frame.set_cursor_position(Position::new(cx, body.y + commit_row_idx as u16));
                 }
+
+                // Hairline divider before file changes
+                lines.push(Line::from(Span::styled(
+                    "─".repeat(w),
+                    Style::default().fg(border_fg).bg(bg),
+                )));
 
                 let display_rows = app.git_display_rows();
                 let header_rows = lines.len();
@@ -746,13 +825,13 @@ fn draw_sidebar_pane(frame: &mut Frame, app: &TuiApp, area: Rect, forced_tab: Op
 
                 if app.git_loading && display_rows.is_empty() {
                     lines.push(Line::from(Span::styled(
-                        " Loading changes...",
+                        "  Loading changes...",
                         Style::default().fg(muted).bg(bg),
                     )));
                 } else if display_rows.is_empty() {
                     lines.push(Line::from(Span::styled(
-                        " Working tree clean",
-                        Style::default().fg(muted).bg(bg),
+                        "  ✓ Working tree clean",
+                        Style::default().fg(rgb_u32(0x73c991)).bg(bg),
                     )));
                 } else {
                     for row in display_rows.iter().skip(app.git_scroll).take(max_rows) {
@@ -763,14 +842,28 @@ fn draw_sidebar_pane(frame: &mut Frame, app: &TuiApp, area: Rect, forced_tab: Op
                                 } else {
                                     muted
                                 };
-                                let txt = pad_or_truncate(&format!(" ▾ {title}"), w);
-                                lines.push(Line::from(Span::styled(
-                                    txt,
-                                    Style::default()
-                                        .fg(hdr_fg)
-                                        .bg(bg)
-                                        .add_modifier(Modifier::BOLD),
-                                )));
+                                let action_btn = if *staged { " [-] " } else { " [+] " };
+                                let btn_w = action_btn.chars().count();
+                                let txt = pad_or_truncate(
+                                    &format!(" ▾ {title}"),
+                                    w.saturating_sub(btn_w),
+                                );
+                                lines.push(Line::from(vec![
+                                    Span::styled(
+                                        txt,
+                                        Style::default()
+                                            .fg(hdr_fg)
+                                            .bg(bg)
+                                            .add_modifier(Modifier::BOLD),
+                                    ),
+                                    Span::styled(
+                                        action_btn,
+                                        Style::default()
+                                            .fg(hdr_fg)
+                                            .bg(bg)
+                                            .add_modifier(Modifier::BOLD),
+                                    ),
+                                ]));
                             }
                             crate::app::GitDisplayRow::File {
                                 flat_idx,
@@ -780,16 +873,12 @@ fn draw_sidebar_pane(frame: &mut Frame, app: &TuiApp, area: Rect, forced_tab: Op
                                 let is_sel = *flat_idx == app.git_selected && focused;
                                 let row_bg = if is_sel { sel_bg } else { bg };
                                 let badge_fg = if is_sel {
-                                    rgb(t.tab_active_fg)
+                                    active_fg
                                 } else {
                                     git_status_color(entry.code, *staged)
                                 };
-                                let name_fg = if is_sel {
-                                    rgb(t.tab_active_fg)
-                                } else {
-                                    fg
-                                };
-                                let prefix = "   ";
+                                let name_fg = if is_sel { active_fg } else { fg };
+                                let prefix = if is_sel { "▎ " } else { "  " };
                                 let badge = format!(" {} ", entry.code);
                                 let prefix_w = prefix.chars().count();
                                 let badge_w = badge.chars().count();
@@ -805,7 +894,12 @@ fn draw_sidebar_pane(frame: &mut Frame, app: &TuiApp, area: Rect, forced_tab: Op
                                 let fname_txt = truncate_str(fname, content_budget);
                                 let fname_w = fname_txt.chars().count();
                                 let mut spans = vec![
-                                    Span::styled(prefix, Style::default().bg(row_bg)),
+                                    Span::styled(
+                                        prefix,
+                                        Style::default()
+                                            .fg(if is_sel { accent } else { muted })
+                                            .bg(row_bg),
+                                    ),
                                     Span::styled(fname_txt, Style::default().fg(name_fg).bg(row_bg)),
                                 ];
                                 let mut used = fname_w;
@@ -843,9 +937,9 @@ fn draw_sidebar_pane(frame: &mut Frame, app: &TuiApp, area: Rect, forced_tab: Op
                         lines.push(Line::from(Span::styled("", Style::default().bg(bg))));
                     }
                     let hint = if app.git_repos.len() > 1 {
-                        " ↵:diff Spc:stg m:menu [/]:repo"
+                        " 1-9:repo Spc:stg a/u:all b:br"
                     } else {
-                        " ↵:diff Spc:stg m:menu c:msg r:ref"
+                        " ↵:diff Spc:stg a/u:all b:br d:x"
                     };
                     lines.push(Line::from(Span::styled(
                         pad_or_truncate(hint, w),
