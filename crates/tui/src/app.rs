@@ -4178,7 +4178,13 @@ impl TuiApp {
         if let Some(tree) = &mut self.file_tree {
             if let Some(row_idx) = tree.reveal_path(path) {
                 self.explorer_selected = row_idx;
-                self.explorer_scroll = row_idx.saturating_sub(4);
+                let vis_h = if self.layout_rects.sidebar.height > 2 {
+                    (self.layout_rects.sidebar.height - 2) as usize
+                } else {
+                    24
+                };
+                self.explorer_scroll =
+                    scroll_for_revealed_row(self.explorer_scroll, row_idx, vis_h);
             }
         }
     }
@@ -5158,5 +5164,23 @@ mod update_tests {
         app.update_status = UpdateStatus::UpToDate;
         terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
         assert_eq!(app.layout_rects.update_btn, Rect::default());
+    }
+
+    #[test]
+    fn explorer_reveal_keeps_scroll_when_row_is_already_visible() {
+        assert_eq!(scroll_for_revealed_row(8, 12, 20), 8);
+        assert_eq!(scroll_for_revealed_row(8, 8, 20), 8);
+        assert_eq!(scroll_for_revealed_row(8, 27, 20), 8);
+        assert_eq!(scroll_for_revealed_row(8, 3, 20), 0);
+        assert_eq!(scroll_for_revealed_row(8, 35, 20), 31);
+    }
+}
+
+fn scroll_for_revealed_row(current_scroll: usize, row_idx: usize, visible_rows: usize) -> usize {
+    let vis = visible_rows.max(1);
+    if row_idx >= current_scroll && row_idx < current_scroll.saturating_add(vis) {
+        current_scroll
+    } else {
+        row_idx.saturating_sub(4)
     }
 }

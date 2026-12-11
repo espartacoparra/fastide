@@ -1763,7 +1763,11 @@ impl Workbench {
         if let Some(tree) = &mut self.file_tree {
             if let Some(row_idx) = tree.reveal_path(path) {
                 self.selected_tree_path = Some(path.to_path_buf());
-                self.explorer_scroll_row = row_idx.saturating_sub(4);
+                self.explorer_scroll_row = scroll_for_revealed_row(
+                    self.explorer_scroll_row,
+                    row_idx,
+                    EXPLORER_VISIBLE_ROWS,
+                );
             }
         }
     }
@@ -5498,6 +5502,15 @@ fn canonicalize_dir(path: PathBuf) -> PathBuf {
     workspace::canonicalize_dir(path)
 }
 
+fn scroll_for_revealed_row(current_scroll: usize, row_idx: usize, visible_rows: usize) -> usize {
+    let vis = visible_rows.max(1);
+    if row_idx >= current_scroll && row_idx < current_scroll.saturating_add(vis) {
+        current_scroll
+    } else {
+        row_idx.saturating_sub(4)
+    }
+}
+
 fn terminal_skips_shell(
     control: bool,
     shift: bool,
@@ -5613,5 +5626,16 @@ mod tests {
         assert!(terminal_skips_shell(true, false, false, "p", None));
         assert!(terminal_skips_shell(true, false, false, ":", Some(":")));
         assert!(terminal_skips_shell(false, false, false, "f1", None));
+    }
+
+    #[test]
+    fn explorer_reveal_keeps_scroll_when_row_is_already_visible() {
+        // Selecting a file already in the visible window must not jump the scroll position.
+        assert_eq!(scroll_for_revealed_row(10, 15, 30), 10);
+        assert_eq!(scroll_for_revealed_row(10, 10, 30), 10);
+        assert_eq!(scroll_for_revealed_row(10, 39, 30), 10);
+        // Off-screen files still scroll into view with a small top context.
+        assert_eq!(scroll_for_revealed_row(10, 5, 30), 1);
+        assert_eq!(scroll_for_revealed_row(10, 50, 30), 46);
     }
 }
