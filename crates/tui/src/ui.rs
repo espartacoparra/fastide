@@ -1499,7 +1499,7 @@ fn draw_terminal(frame: &mut Frame, app: &TuiApp, area: Rect) {
         Style::default().fg(rgb(t.muted_fg)).bg(rgb(t.tabs_bg))
     };
     let header = pad_or_truncate(
-        &format!(" TERMINAL · {title}  (Alt+Up: editor  F4: hide)"),
+        &format!(" TERMINAL · {title}  (drag/Shift+drag: copy  Ctrl+Shift+C/V  Alt+Up: editor)"),
         rows[0].width as usize,
     );
     frame.render_widget(
@@ -1514,16 +1514,60 @@ fn draw_terminal(frame: &mut Frame, app: &TuiApp, area: Rect) {
     };
 
     let screen = term.screen(focused);
+    let sel_bounds = app
+        .terminal_selection
+        .filter(|(a, b)| a != b)
+        .map(|(a, b)| crate::app::normalized_terminal_selection(a, b));
+    let sel_style = Style::default()
+        .fg(rgb(t.tab_active_fg))
+        .bg(rgb(t.selection_bg));
+
     let mut lines: Vec<Line> = Vec::with_capacity(body.height as usize);
-    for row_spans in screen.rows.iter().take(body.height as usize) {
+    for (row_idx, row_spans) in screen.rows.iter().take(body.height as usize).enumerate() {
+        let r = row_idx as u16;
+        let row_sel = sel_bounds.and_then(|((r0, c0), (r1, c1))| {
+            if r < r0 || r > r1 {
+                None
+            } else {
+                let start = if r == r0 { c0 } else { 0 };
+                let end = if r == r1 { c1 } else { body.width.saturating_sub(1) };
+                Some((start, end))
+            }
+        });
         let mut out: Vec<Span> = Vec::new();
         let mut cur_col = 0u16;
+        let push_segment = |out: &mut Vec<Span>, start_col: u16, text: &str, base: Style| {
+            let Some((s0, s1)) = row_sel else {
+                out.push(Span::styled(text.to_string(), base));
+                return;
+            };
+            let mut buf = String::new();
+            let mut in_sel = false;
+            let mut first = true;
+            for (i, ch) in text.chars().enumerate() {
+                let c = start_col.saturating_add(i as u16);
+                let ch_sel = c >= s0 && c <= s1;
+                if first {
+                    in_sel = ch_sel;
+                    first = false;
+                } else if ch_sel != in_sel {
+                    out.push(Span::styled(
+                        std::mem::take(&mut buf),
+                        if in_sel { sel_style } else { base },
+                    ));
+                    in_sel = ch_sel;
+                }
+                buf.push(ch);
+            }
+            if !buf.is_empty() {
+                out.push(Span::styled(buf, if in_sel { sel_style } else { base }));
+            }
+        };
+
         for sp in row_spans {
             if sp.col > cur_col {
-                out.push(Span::styled(
-                    " ".repeat((sp.col - cur_col) as usize),
-                    Style::default().bg(bg),
-                ));
+                let gap = " ".repeat((sp.col - cur_col) as usize);
+                push_segment(&mut out, cur_col, &gap, Style::default().bg(bg));
                 cur_col = sp.col;
             }
             let mut st = Style::default()
@@ -1538,8 +1582,15 @@ fn draw_terminal(frame: &mut Frame, app: &TuiApp, area: Rect) {
             if sp.underline {
                 st = st.add_modifier(Modifier::UNDERLINED);
             }
-            out.push(Span::styled(sp.text.clone(), st));
+            push_segment(&mut out, cur_col, &sp.text, st);
             cur_col = cur_col.saturating_add(sp.cols);
+        }
+        if let Some((_, s1)) = row_sel {
+            if cur_col <= s1 && cur_col < body.width {
+                let tail_end = s1.min(body.width.saturating_sub(1));
+                let tail = " ".repeat((tail_end - cur_col + 1) as usize);
+                push_segment(&mut out, cur_col, &tail, Style::default().bg(bg));
+            }
         }
         lines.push(Line::from(out));
     }

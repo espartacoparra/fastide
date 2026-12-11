@@ -57,6 +57,60 @@ pub enum FocusPane {
     ConfirmClose,
 }
 
+pub fn normalized_terminal_selection(
+    start: (u16, u16),
+    end: (u16, u16),
+) -> ((u16, u16), (u16, u16)) {
+    if start <= end {
+        (start, end)
+    } else {
+        (end, start)
+    }
+}
+
+pub fn extract_terminal_selection(
+    screen: &terminal::TermScreen,
+    start: (u16, u16),
+    end: (u16, u16),
+) -> String {
+    let ((r0, c0), (r1, c1)) = normalized_terminal_selection(start, end);
+    let mut lines_out = Vec::new();
+    for r in r0..=r1 {
+        let Some(row_spans) = screen.rows.get(r as usize) else {
+            break;
+        };
+        // Reconstruct sparse cell map for this row.
+        let max_col = row_spans
+            .iter()
+            .map(|sp| sp.col.saturating_add(sp.cols))
+            .max()
+            .unwrap_or(0) as usize;
+        let mut cells = vec![' '; max_col];
+        for sp in row_spans {
+            let mut c = sp.col as usize;
+            for ch in sp.text.chars() {
+                if c < cells.len() {
+                    cells[c] = ch;
+                }
+                c += 1;
+            }
+        }
+        let start_col = if r == r0 { c0 as usize } else { 0 };
+        let end_col = if r == r1 {
+            (c1 as usize).min(cells.len().saturating_sub(1))
+        } else {
+            cells.len().saturating_sub(1)
+        };
+        if cells.is_empty() || start_col > end_col || start_col >= cells.len() {
+            lines_out.push(String::new());
+        } else {
+            let s: String = cells[start_col..=end_col].iter().collect();
+            lines_out.push(s.trim_end().to_string());
+        }
+    }
+    lines_out.join("\n")
+}
+
 fn scroll_for_revealed_row(current_scroll: usize, row_idx: usize, visible_rows: usize) -> usize {
     let vis = visible_rows.max(1);
     if row_idx >= current_scroll && row_idx < current_scroll.saturating_add(vis) {
@@ -162,6 +216,7 @@ pub enum MouseDrag {
     ResizeTerminalRight,
     SelectEditor,
     ScrollEditor,
+    SelectTerminal,
     MovePanel {
         panel: DraggablePanel,
         start_col: u16,
@@ -500,6 +555,7 @@ pub struct TuiApp {
     pub terminal_open: bool,
     pub terminal_height: u16,
     pub terminal: Option<TerminalSession>,
+    pub terminal_selection: Option<((u16, u16), (u16, u16))>,
 
     // Command palette & modals
     pub palette_mode: PaletteMode,
@@ -668,6 +724,7 @@ impl TuiApp {
             terminal_open: false,
             terminal_height,
             terminal: None,
+            terminal_selection: None,
             palette_mode: PaletteMode::Commands,
             palette_query: String::new(),
             palette_selected: 0,
@@ -1401,6 +1458,21 @@ impl TuiApp {
                             }
                         }
                     }
+                    MouseDrag::SelectTerminal => {
+                        if self.terminal_open && rects.terminal.height > 1 && rects.terminal.width > 0
+                        {
+                            let body_top = rects.terminal.y + 1;
+                            let body_bottom =
+                                rects.terminal.y + rects.terminal.height.saturating_sub(1);
+                            let body_right =
+                                rects.terminal.x + rects.terminal.width.saturating_sub(1);
+                            let term_row = row.clamp(body_top, body_bottom) - body_top;
+                            let term_col = col.clamp(rects.terminal.x, body_right) - rects.terminal.x;
+                            if let Some((start, _)) = self.terminal_selection {
+                                self.terminal_selection = Some((start, (term_row, term_col)));
+                            }
+                        }
+                    }
                     MouseDrag::MovePanel {
                         panel,
                         start_col,
@@ -1450,6 +1522,15 @@ impl TuiApp {
                     | MouseDrag::ScrollEditor => {
                         if !matches!(drag, MouseDrag::SelectEditor | MouseDrag::ScrollEditor) {
                             self.save_session();
+                        }
+                    }
+                    MouseDrag::SelectTerminal => {
+                        if let Some((start, end)) = self.terminal_selection {
+                            if start == end {
+                                self.terminal_selection = None;
+                            } else {
+                                self.copy_terminal_selection();
+                            }
                         }
                     }
                     MouseDrag::MovePanel {
@@ -1654,12 +1735,23 @@ impl TuiApp {
                             moved: false,
                         });
                     } else {
-                        self.forward_terminal_mouse(
-                            TermMouseKind::Down(MouseButtonCode::Left),
-                            col,
-                            row,
-                            mouse.modifiers,
-                        );
+                        let force_select = mouse.modifiers.contains(KeyModifiers::SHIFT);
+                        let handled_by_pty = !force_select
+                            && self.forward_terminal_mouse(
+                                TermMouseKind::Down(MouseButtonCode::Left),
+                                col,
+                                row,
+                                mouse.modifiers,
+                            );
+                        if handled_by_pty {
+                            self.terminal_selection = None;
+                        } else {
+                            let term_row = row - (rects.terminal.y + 1);
+                            let term_col = col - rects.terminal.x;
+                            self.terminal_selection =
+                                Some(((term_row, term_col), (term_row, term_col)));
+                            self.mouse_drag = Some(MouseDrag::SelectTerminal);
+                        }
                     }
                 } else if contains(rects.editor, col, row) {
                     self.focus = FocusPane::Editor;
@@ -3171,24 +3263,26 @@ impl TuiApp {
             return true;
         }
         // Let global workbench shortcuts bypass the PTY (keeping shell essentials
-        // like Ctrl+C/D/Z/L/R/A/E/U/W/K routed to the terminal).
+        // like Ctrl+C/D/Z/L/R/A/E/U/W/K and Ctrl+B routed to the terminal).
         let is_workbench_shortcut = matches!(
             (ctrl, shift, alt, key.code),
             (false, false, false, KeyCode::F(1) | KeyCode::F(6))
                 | (true, true, false, KeyCode::Char('P' | 'p'))
-                | (true, false, false, KeyCode::Char('p' | 'b' | 's' | 'q'))
+                | (true, false, false, KeyCode::Char('p' | 's' | 'q'))
                 | (false, false, true, KeyCode::Char('e' | 'g' | 's' | 't' | 'p' | 'l' | 'o'))
         );
         if is_workbench_shortcut {
             return false;
         }
         if shift && key.code == KeyCode::PageUp {
+            self.terminal_selection = None;
             if let Some(t) = &mut self.terminal {
                 t.scroll_by(10);
             }
             return true;
         }
         if shift && key.code == KeyCode::PageDown {
+            self.terminal_selection = None;
             if let Some(t) = &mut self.terminal {
                 t.scroll_by(-10);
             }
@@ -3199,7 +3293,26 @@ impl TuiApp {
             self.focus = FocusPane::Editor;
             return true;
         }
+        if ctrl && shift && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C')) {
+            self.copy_terminal_selection();
+            return true;
+        }
+        if ctrl
+            && !shift
+            && !alt
+            && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
+            && self.terminal_selection.is_some()
+            && self.copy_terminal_selection()
+        {
+            self.terminal_selection = None;
+            return true;
+        }
+        if !ctrl && !shift && !alt && key.code == KeyCode::Esc && self.terminal_selection.is_some() {
+            self.terminal_selection = None;
+            return true;
+        }
         if ctrl && shift && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V')) {
+            self.terminal_selection = None;
             let text = self.paste_from_clipboard();
             if !text.is_empty() {
                 if let Some(term) = &mut self.terminal {
@@ -3208,6 +3321,7 @@ impl TuiApp {
             }
             return true;
         }
+        self.terminal_selection = None;
 
         let Some(term) = &mut self.terminal else {
             return false;
@@ -5062,6 +5176,24 @@ impl TuiApp {
         }
     }
 
+    pub fn copy_terminal_selection(&mut self) -> bool {
+        let Some((start, end)) = self.terminal_selection else {
+            return false;
+        };
+        let Some(term) = &self.terminal else {
+            return false;
+        };
+        let screen = term.screen(false);
+        let text = extract_terminal_selection(&screen, start, end);
+        if text.is_empty() {
+            return false;
+        }
+        let count = text.chars().count();
+        self.copy_to_clipboard(&text);
+        self.notice = Some(format!("Copied {count} chars from terminal"));
+        true
+    }
+
     fn copy_to_clipboard(&mut self, text: &str) {
         self.clipboard = text.to_string();
         let _ = write_system_clipboard(text);
@@ -5460,5 +5592,35 @@ mod update_tests {
             &rows[4],
             GitDisplayRow::File { flat_idx: 2, staged: false, .. }
         ));
+    }
+
+    #[test]
+    fn extract_terminal_selection_reads_single_and_multiline_ranges() {
+        let mk_span = |col: u16, text: &str| terminal::TermSpan {
+            col,
+            cols: text.chars().count() as u16,
+            text: text.to_string(),
+            fg: None,
+            bg: None,
+            bold: false,
+            italic: false,
+            underline: false,
+            is_ascii: true,
+        };
+        let screen = terminal::TermScreen {
+            rows: vec![
+                vec![mk_span(0, "hello world   ")],
+                vec![mk_span(0, "second line")],
+            ],
+            cursor: (0, 0),
+            scrollback: 0,
+        };
+        // Forward single-line selection
+        assert_eq!(extract_terminal_selection(&screen, (0, 6), (0, 10)), "world");
+        // Reversed multi-line selection
+        assert_eq!(
+            extract_terminal_selection(&screen, (1, 5), (0, 6)),
+            "world\nsecond"
+        );
     }
 }
