@@ -25,6 +25,10 @@ pub const TRASH: &str = "\u{ea81}";
 pub const GO_TO_FILE: &str = "\u{ea94}";
 pub const WARNING: &str = "\u{ea6c}";
 pub const CLOUD_DOWNLOAD: &str = "\u{eac2}";
+pub const CHROME_CLOSE: &str = "\u{eab8}";
+pub const CHROME_MAXIMIZE: &str = "\u{eab9}";
+pub const CHROME_MINIMIZE: &str = "\u{eaba}";
+pub const CHROME_RESTORE: &str = "\u{eabb}";
 
 /// Renders a codicon glyph as a `Div` so callers can keep chaining styles
 /// (color, padding, hover) on the result.

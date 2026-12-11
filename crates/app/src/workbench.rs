@@ -8,10 +8,10 @@ use std::time::Duration;
 use ::commands::CommandRegistry;
 use git::GitRepo;
 use gpui::{
-    div, img, px, rgb, AppContext, ClipboardItem, Context, CursorStyle, Entity, FocusHandle,
-    Focusable, Image, ImageFormat, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render, ScrollDelta, ScrollEvent,
-    StatefulInteractiveElement, Styled, Window,
+    div, img, px, rgb, AppContext, ClipboardItem, Context, CursorStyle, Decorations, Entity,
+    FocusHandle, Focusable, Image, ImageFormat, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render, ResizeEdge,
+    ScrollDelta, ScrollEvent, StatefulInteractiveElement, Styled, Window, WindowControlArea,
 };
 use keymap::{KeyChord, Keymap, KeymapResolver, Preset, ResolveOutcome};
 use lsp_client::{
@@ -48,7 +48,7 @@ use settings::Settings;
 use terminal_panel::TerminalLayout;
 
 const ACTIVITY_BAR_WIDTH: f32 = 48.0;
-const MENU_BAR_HEIGHT: f32 = 30.0;
+const MENU_BAR_HEIGHT: f32 = 34.0;
 const STATUS_BAR_HEIGHT: f32 = 24.0;
 const TABS_BAR_HEIGHT: f32 = 35.0;
 const MIN_SIDEBAR_WIDTH: f32 = 150.0;
@@ -3253,13 +3253,43 @@ impl Workbench {
         }
     }
 
-    fn render_menu_bar(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn render_menu_bar(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let t = &self.theme;
+        let is_active = window.is_window_active();
+        let is_maximized = window.is_maximized();
+        let bar_bg = hsla(t.tabs_bg);
+        let item_fg = if is_active {
+            hsla(t.tab_active_fg)
+        } else {
+            hsla(t.muted_fg)
+        };
+        let title_fg = if is_active {
+            hsla(t.tab_inactive_fg)
+        } else {
+            hsla(t.muted_fg)
+        };
         let workspace = self
             .file_tree
             .as_ref()
             .map(|tree| tree.root_name().to_string())
             .unwrap_or_else(|| "fastIde".to_string());
+        let title_text = self
+            .tabs
+            .get(self.active_tab)
+            .map(|ed| {
+                let v = ed.read(cx);
+                let name = v
+                    .file_path()
+                    .and_then(|p| p.file_name())
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Untitled");
+                if v.is_dirty() {
+                    format!("● {name} — {workspace}")
+                } else {
+                    format!("{name} — {workspace}")
+                }
+            })
+            .unwrap_or(workspace);
 
         let mut bar = div()
             .absolute()
@@ -3269,17 +3299,26 @@ impl Workbench {
             .h(px(MENU_BAR_HEIGHT))
             .flex()
             .items_center()
-            .bg(hsla(t.activity_bar_bg))
+            .bg(bar_bg)
             .text_size(px(12.0))
-            .text_color(hsla(t.sidebar_fg))
+            .text_color(item_fg)
             .border_b_1()
             .border_color(hsla(t.panel_border))
             .child(
                 div()
-                    .pl(px(8.0))
-                    .pr(px(4.0))
+                    .pl(px(10.0))
+                    .pr(px(6.0))
+                    .h_full()
                     .flex()
                     .items_center()
+                    .window_control_area(WindowControlArea::Drag)
+                    .on_mouse_down(MouseButton::Left, |e, window, _| {
+                        if e.click_count >= 2 {
+                            window.zoom_window();
+                        } else {
+                            window.start_window_move();
+                        }
+                    })
                     .child(img(Arc::clone(&self.app_logo)).w(px(18.0)).h(px(18.0))),
             );
 
@@ -3288,22 +3327,24 @@ impl Workbench {
             let mut button = div()
                 .id((id.label(), usize::MAX))
                 .relative()
-                .h_full()
-                .px(px(10.0))
+                .h(px(24.0))
+                .px(px(8.0))
+                .mx(px(1.0))
+                .rounded(px(4.0))
                 .flex()
                 .items_center()
                 .cursor(CursorStyle::PointingHand)
                 .bg(if active {
                     hsla(t.palette_selected_bg)
                 } else {
-                    hsla(t.activity_bar_bg)
+                    bar_bg
                 })
                 .text_color(if active {
                     hsla(t.tab_active_fg)
                 } else {
-                    hsla(t.sidebar_fg)
+                    item_fg
                 })
-                .hover(|s| s.bg(hsla(t.palette_selected_bg)))
+                .hover(|s| s.bg(hsla(t.palette_selected_bg)).text_color(hsla(t.tab_active_fg)))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _e, _w, cx| {
@@ -3313,6 +3354,7 @@ impl Workbench {
                             Some(id)
                         };
                         cx.notify();
+                        cx.stop_propagation();
                     }),
                 )
                 .child(id.label());
@@ -3323,18 +3365,31 @@ impl Workbench {
             bar = bar.child(button);
         }
 
-        // Workspace name, centered in the remaining title-bar space like VS Code.
+        // Draggable titlebar spacer with centered file/workspace title.
         let mut bar = bar.child(
             div()
+                .id("window-titlebar-drag")
                 .flex_1()
                 .h_full()
+                .px(px(12.0))
                 .flex()
                 .items_center()
                 .justify_center()
                 .overflow_hidden()
+                .window_control_area(WindowControlArea::Drag)
+                .on_mouse_down(MouseButton::Left, |e, window, _| {
+                    if e.click_count >= 2 {
+                        window.zoom_window();
+                    } else {
+                        window.start_window_move();
+                    }
+                })
+                .on_mouse_down(MouseButton::Right, |e, window, _| {
+                    window.show_window_menu(e.position);
+                })
                 .text_size(px(12.0))
-                .text_color(hsla(t.muted_fg))
-                .child(workspace),
+                .text_color(title_fg)
+                .child(title_text),
         );
 
         match &self.update_status {
@@ -3346,7 +3401,7 @@ impl Workbench {
                         .mr(px(8.0))
                         .px(px(8.0))
                         .py(px(2.0))
-                        .rounded(px(3.0))
+                        .rounded(px(4.0))
                         .flex()
                         .items_center()
                         .gap(px(5.0))
@@ -3373,7 +3428,7 @@ impl Workbench {
                         .mr(px(8.0))
                         .px(px(8.0))
                         .py(px(2.0))
-                        .rounded(px(3.0))
+                        .rounded(px(4.0))
                         .text_size(px(11.0))
                         .text_color(hsla(t.muted_fg))
                         .child("Updating..."),
@@ -3382,7 +3437,211 @@ impl Workbench {
             _ => {}
         }
 
+        // Modern theme-matched window controls (Minimize, Maximize/Restore, Close).
+        let max_icon = if is_maximized {
+            icons::CHROME_RESTORE
+        } else {
+            icons::CHROME_MAXIMIZE
+        };
+        bar = bar
+            .child(
+                div()
+                    .id("window-btn-minimize")
+                    .w(px(44.0))
+                    .h_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor(CursorStyle::PointingHand)
+                    .text_color(item_fg)
+                    .hover(|s| s.bg(hsla(t.palette_selected_bg)).text_color(hsla(t.tab_active_fg)))
+                    .window_control_area(WindowControlArea::Min)
+                    .on_mouse_down(MouseButton::Left, |_e, window, cx| {
+                        window.minimize_window();
+                        cx.stop_propagation();
+                    })
+                    .child(icons::icon(icons::CHROME_MINIMIZE, 14.0)),
+            )
+            .child(
+                div()
+                    .id("window-btn-maximize")
+                    .w(px(44.0))
+                    .h_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor(CursorStyle::PointingHand)
+                    .text_color(item_fg)
+                    .hover(|s| s.bg(hsla(t.palette_selected_bg)).text_color(hsla(t.tab_active_fg)))
+                    .window_control_area(WindowControlArea::Max)
+                    .on_mouse_down(MouseButton::Left, |_e, window, cx| {
+                        window.zoom_window();
+                        cx.stop_propagation();
+                    })
+                    .child(icons::icon(max_icon, 14.0)),
+            )
+            .child(
+                div()
+                    .id("window-btn-close")
+                    .w(px(44.0))
+                    .h_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor(CursorStyle::PointingHand)
+                    .text_color(item_fg)
+                    .hover(|s| s.bg(rgb(0xe81123)).text_color(rgb(0xffffff)))
+                    .window_control_area(WindowControlArea::Close)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _e, window, cx| {
+                            if this.request_close_window(window, cx) {
+                                window.remove_window();
+                            } else {
+                                cx.notify();
+                            }
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(icons::icon(icons::CHROME_CLOSE, 14.0)),
+            );
+
         bar
+    }
+
+    fn attach_window_resize_handles(&self, mut root: gpui::Stateful<gpui::Div>, window: &Window) -> gpui::Stateful<gpui::Div> {
+        if !matches!(window.window_decorations(), Decorations::Client { .. })
+            || window.is_maximized()
+        {
+            return root;
+        }
+        const EDGE: f32 = 5.0;
+        const CORNER: f32 = 10.0;
+        root = root
+            // Top edge
+            .child(
+                div()
+                    .id("win-resize-top")
+                    .absolute()
+                    .top(px(0.0))
+                    .left(px(CORNER))
+                    .right(px(CORNER))
+                    .h(px(EDGE))
+                    .cursor(CursorStyle::ResizeUpDown)
+                    .on_mouse_down(MouseButton::Left, |_e, w, cx| {
+                        w.start_window_resize(ResizeEdge::Top);
+                        cx.stop_propagation();
+                    }),
+            )
+            // Bottom edge
+            .child(
+                div()
+                    .id("win-resize-bottom")
+                    .absolute()
+                    .bottom(px(0.0))
+                    .left(px(CORNER))
+                    .right(px(CORNER))
+                    .h(px(EDGE))
+                    .cursor(CursorStyle::ResizeUpDown)
+                    .on_mouse_down(MouseButton::Left, |_e, w, cx| {
+                        w.start_window_resize(ResizeEdge::Bottom);
+                        cx.stop_propagation();
+                    }),
+            )
+            // Left edge
+            .child(
+                div()
+                    .id("win-resize-left")
+                    .absolute()
+                    .left(px(0.0))
+                    .top(px(CORNER))
+                    .bottom(px(CORNER))
+                    .w(px(EDGE))
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .on_mouse_down(MouseButton::Left, |_e, w, cx| {
+                        w.start_window_resize(ResizeEdge::Left);
+                        cx.stop_propagation();
+                    }),
+            )
+            // Right edge
+            .child(
+                div()
+                    .id("win-resize-right")
+                    .absolute()
+                    .right(px(0.0))
+                    .top(px(CORNER))
+                    .bottom(px(CORNER))
+                    .w(px(EDGE))
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .on_mouse_down(MouseButton::Left, |_e, w, cx| {
+                        w.start_window_resize(ResizeEdge::Right);
+                        cx.stop_propagation();
+                    }),
+            )
+            // Top-left corner
+            .child(
+                div()
+                    .id("win-resize-tl")
+                    .absolute()
+                    .top(px(0.0))
+                    .left(px(0.0))
+                    .w(px(CORNER))
+                    .h(px(CORNER))
+                    .cursor(CursorStyle::ResizeUpLeftDownRight)
+                    .on_mouse_down(MouseButton::Left, |_e, w, cx| {
+                        w.start_window_resize(ResizeEdge::TopLeft);
+                        cx.stop_propagation();
+                    }),
+            )
+            // Top-right corner
+            .child(
+                div()
+                    .id("win-resize-tr")
+                    .absolute()
+                    .top(px(0.0))
+                    .right(px(0.0))
+                    .w(px(CORNER))
+                    .h(px(CORNER))
+                    .cursor(CursorStyle::ResizeUpRightDownLeft)
+                    .on_mouse_down(MouseButton::Left, |_e, w, cx| {
+                        w.start_window_resize(ResizeEdge::TopRight);
+                        cx.stop_propagation();
+                    }),
+            )
+            // Bottom-left corner
+            .child(
+                div()
+                    .id("win-resize-bl")
+                    .absolute()
+                    .bottom(px(0.0))
+                    .left(px(0.0))
+                    .w(px(CORNER))
+                    .h(px(CORNER))
+                    .cursor(CursorStyle::ResizeUpRightDownLeft)
+                    .on_mouse_down(MouseButton::Left, |_e, w, cx| {
+                        w.start_window_resize(ResizeEdge::BottomLeft);
+                        cx.stop_propagation();
+                    }),
+            )
+            // Bottom-right corner
+            .child(
+                div()
+                    .id("win-resize-br")
+                    .absolute()
+                    .bottom(px(0.0))
+                    .right(px(0.0))
+                    .w(px(CORNER))
+                    .h(px(CORNER))
+                    .cursor(CursorStyle::ResizeUpLeftDownRight)
+                    .on_mouse_down(MouseButton::Left, |_e, w, cx| {
+                        w.start_window_resize(ResizeEdge::BottomRight);
+                        cx.stop_propagation();
+                    }),
+            );
+        root
     }
 
     fn render_menu_dropdown(&self, id: MenuId, cx: &Context<Self>) -> impl IntoElement {
@@ -5046,9 +5305,12 @@ impl Render for Workbench {
                     .h(px(MENU_BAR_HEIGHT))
                     .w_full()
                     .flex_shrink_0()
-                    .bg(hsla(t.activity_bar_bg)),
+                    .bg(hsla(t.tabs_bg)),
             )
             .child(body);
+        if !window.is_maximized() {
+            root = root.border_1().border_color(hsla(t.panel_border));
+        }
 
         if self.layout.status_bar {
             root = root.child(self.render_status_bar(cx));
@@ -5071,7 +5333,8 @@ impl Render for Workbench {
             );
         }
 
-        root = root.child(self.render_menu_bar(cx));
+        root = root.child(self.render_menu_bar(window, cx));
+        root = self.attach_window_resize_handles(root, window);
 
         if let Some((repo_idx, pos)) = self.git_repo_context_menu {
             root = root.child(self.render_git_repo_context_menu(repo_idx, pos, cx));

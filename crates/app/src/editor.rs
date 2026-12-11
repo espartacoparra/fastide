@@ -132,6 +132,8 @@ pub struct EditorView {
     pub(crate) find_regex: bool,
     pub(crate) focus_handle: FocusHandle,
     pub(crate) scroll_y: Pixels,
+    scroll_target_y: Pixels,
+    scroll_animating: bool,
     pub(crate) scroll_x: Pixels,
     pub(crate) marked_range: Option<Range<usize>>,
     pub(crate) last_layout: Option<EditorLayout>,
@@ -182,6 +184,8 @@ impl EditorView {
             find_regex: false,
             focus_handle,
             scroll_y: px(0.0),
+            scroll_target_y: px(0.0),
+            scroll_animating: false,
             scroll_x: px(0.0),
             marked_range: None,
             last_layout: None,
@@ -1056,13 +1060,19 @@ impl EditorView {
 
     /// Scrolls the viewport by `delta` lines without moving the cursor (`Ctrl+Up`/`Down`).
     pub fn scroll_lines(&mut self, delta: isize, cx: &mut Context<Self>) {
-        self.scroll_y += px(delta as f32 * LINE_HEIGHT_PX);
-        if let Some(layout) = &self.last_layout {
-            self.scroll_y = self.clamped_scroll_y(layout.bounds.size.height);
+        let line_h = LINE_HEIGHT_PX * self.font_scale;
+        let base = if self.scroll_animating {
+            self.scroll_target_y
         } else {
-            self.scroll_y = self.scroll_y.max(px(0.0));
-        }
-        cx.notify();
+            self.scroll_y
+        };
+        let next = base + px(delta as f32 * line_h);
+        self.scroll_target_y = if let Some(layout) = &self.last_layout {
+            self.clamp_scroll_value(next, layout.bounds.size.height)
+        } else {
+            next.max(px(0.0))
+        };
+        self.start_smooth_scroll(cx);
     }
 
     /// Returns the identifier/tag prefix immediately before the primary cursor.
@@ -1135,12 +1145,63 @@ impl EditorView {
         false
     }
 
-    pub(crate) fn clamped_scroll_y(&self, viewport_height: Pixels) -> Pixels {
+    fn clamp_scroll_value(&self, value: Pixels, viewport_height: Pixels) -> Pixels {
         let line_h = LINE_HEIGHT_PX * self.font_scale;
         let content_height =
             px(TOP_PADDING_PX * 2.0) + px(line_h * self.buffer.line_count() as f32);
         let max_scroll = (content_height - viewport_height).max(px(0.0));
-        self.scroll_y.clamp(px(0.0), max_scroll)
+        value.clamp(px(0.0), max_scroll)
+    }
+
+    pub(crate) fn clamped_scroll_y(&self, viewport_height: Pixels) -> Pixels {
+        self.clamp_scroll_value(self.scroll_y, viewport_height)
+    }
+
+    fn start_smooth_scroll(&mut self, cx: &mut Context<Self>) {
+        if self.scroll_animating {
+            cx.notify();
+            return;
+        }
+        self.scroll_animating = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(16))
+                    .await;
+                let keep_going = this
+                    .update(cx, |ed, cx| {
+                        if !ed.scroll_animating {
+                            return false;
+                        }
+                        if let Some(layout) = &ed.last_layout {
+                            ed.scroll_target_y = ed
+                                .clamp_scroll_value(ed.scroll_target_y, layout.bounds.size.height);
+                        } else {
+                            ed.scroll_target_y = ed.scroll_target_y.max(px(0.0));
+                        }
+                        let (next, done) = step_smooth_scroll(
+                            f32::from(ed.scroll_y),
+                            f32::from(ed.scroll_target_y),
+                        );
+                        ed.scroll_y = px(next);
+                        if let Some(layout) = &ed.last_layout {
+                            ed.scroll_y = ed.clamped_scroll_y(layout.bounds.size.height);
+                        } else {
+                            ed.scroll_y = ed.scroll_y.max(px(0.0));
+                        }
+                        if done {
+                            ed.scroll_animating = false;
+                        }
+                        cx.notify();
+                        !done
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn sync_window_title(&self, window: &mut Window) {
@@ -1159,19 +1220,43 @@ impl EditorView {
             return;
         };
         let viewport_height = layout.bounds.size.height;
-        if viewport_height <= px(0.0) {
+        let viewport_h = f32::from(viewport_height);
+        if viewport_h <= 0.0 {
             return;
         }
-        let primary_line = self.buffer.line_index(self.selections.primary().head);
-        let line_top = px(TOP_PADDING_PX + LINE_HEIGHT_PX * primary_line as f32);
-        let line_bottom = line_top + px(LINE_HEIGHT_PX);
+        let line_h = LINE_HEIGHT_PX * self.font_scale;
+        let content_h = TOP_PADDING_PX * 2.0 + line_h * self.buffer.line_count() as f32;
+        let head = self.selections.primary().head;
+        let primary_line = self.buffer.line_index(head);
+        let current = f32::from(self.scroll_y);
 
-        if line_top < self.scroll_y {
-            self.scroll_y = line_top;
-        } else if line_bottom > self.scroll_y + viewport_height {
-            self.scroll_y = line_bottom - viewport_height;
-        }
-        self.scroll_y = self.clamped_scroll_y(viewport_height);
+        // Prefer the actual painted visual row when the cursor is within the
+        // currently laid-out viewport (accurate even with soft word-wrap).
+        let painted_visual_top = layout
+            .visible_lines
+            .iter()
+            .find(|vl| {
+                vl.line_index == primary_line
+                    && head >= vl.byte_range.start
+                    && head <= vl.byte_range.end
+            })
+            .or_else(|| {
+                layout
+                    .visible_lines
+                    .iter()
+                    .find(|vl| vl.line_index == primary_line)
+            })
+            .map(|vl| f32::from(vl.origin_y - layout.bounds.origin.y));
+
+        let next = match painted_visual_top {
+            Some(visual_top) => {
+                compute_cursor_scroll_y_from_visual_top(current, visual_top, line_h, viewport_h, content_h)
+            }
+            None => compute_cursor_scroll_y(current, primary_line, line_h, viewport_h, content_h),
+        };
+        self.scroll_y = self.clamp_scroll_value(px(next), viewport_height);
+        self.scroll_target_y = self.scroll_y;
+        self.scroll_animating = false;
     }
 
     fn move_cursor(
@@ -1190,10 +1275,11 @@ impl EditorView {
     }
 
     fn page_scroll(&mut self, direction: isize, cx: &mut Context<Self>) {
+        let line_h = LINE_HEIGHT_PX * self.font_scale;
         let step = self
             .last_layout
             .as_ref()
-            .map(|l| (f32::from(l.bounds.size.height) / LINE_HEIGHT_PX).floor() as usize)
+            .map(|l| (f32::from(l.bounds.size.height) / line_h).floor() as usize)
             .unwrap_or(20)
             .max(1);
         let motion = if direction < 0 {
@@ -1657,20 +1743,41 @@ impl EditorView {
     }
 
     fn on_scroll(&mut self, event: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        let delta = match event.delta {
+        let line_h = LINE_HEIGHT_PX * self.font_scale;
+        match event.delta {
             ScrollDelta::Lines(lines) => {
-                gpui::point(px(lines.x * 24.0), px(lines.y * LINE_HEIGHT_PX * 3.0))
+                // Smoothly interpolate discrete mouse-wheel notches so jumps
+                // between sections stay visually easy to follow.
+                let dy = px(lines.y * line_h * 2.5);
+                let dx = px(lines.x * 24.0);
+                let base_y = if self.scroll_animating {
+                    self.scroll_target_y
+                } else {
+                    self.scroll_y
+                };
+                let target_y = base_y - dy;
+                self.scroll_target_y = if let Some(layout) = &self.last_layout {
+                    self.clamp_scroll_value(target_y, layout.bounds.size.height)
+                } else {
+                    target_y.max(px(0.0))
+                };
+                self.scroll_x = (self.scroll_x - dx).max(px(0.0));
+                self.start_smooth_scroll(cx);
             }
-            ScrollDelta::Pixels(pixels) => pixels,
-        };
-        self.scroll_y -= delta.y;
-        self.scroll_x = (self.scroll_x - delta.x).max(px(0.0));
-        if let Some(layout) = &self.last_layout {
-            self.scroll_y = self.clamped_scroll_y(layout.bounds.size.height);
-        } else {
-            self.scroll_y = self.scroll_y.max(px(0.0));
+            ScrollDelta::Pixels(pixels) => {
+                // Precision trackpads already deliver smooth per-frame deltas.
+                self.scroll_animating = false;
+                self.scroll_y -= pixels.y;
+                self.scroll_x = (self.scroll_x - pixels.x).max(px(0.0));
+                if let Some(layout) = &self.last_layout {
+                    self.scroll_y = self.clamped_scroll_y(layout.bounds.size.height);
+                } else {
+                    self.scroll_y = self.scroll_y.max(px(0.0));
+                }
+                self.scroll_target_y = self.scroll_y;
+                cx.notify();
+            }
         }
-        cx.notify();
     }
 }
 
@@ -2179,6 +2286,69 @@ fn utf16_in_str_to_byte(s: &str, utf16_offset: usize) -> usize {
     byte_idx
 }
 
+/// Number of context lines kept visible above/below the cursor while navigating.
+const CURSOR_SCROLLOFF_LINES: f32 = 3.0;
+
+fn cursor_scroll_margin(line_h: f32, viewport_h: f32) -> f32 {
+    let max_margin = ((viewport_h - line_h).max(0.0)) * 0.4;
+    (line_h * CURSOR_SCROLLOFF_LINES).min(max_margin)
+}
+
+fn compute_cursor_scroll_y_from_visual_top(
+    current_scroll_y: f32,
+    visual_top: f32,
+    line_h: f32,
+    viewport_h: f32,
+    content_h: f32,
+) -> f32 {
+    let margin = cursor_scroll_margin(line_h, viewport_h);
+    let top_threshold = TOP_PADDING_PX + margin;
+    let bottom_threshold = viewport_h - margin;
+    let visual_bottom = visual_top + line_h;
+
+    let mut next = current_scroll_y;
+    if visual_top < top_threshold {
+        next -= top_threshold - visual_top;
+    } else if visual_bottom > bottom_threshold {
+        next += visual_bottom - bottom_threshold;
+    }
+    let max_scroll = (content_h - viewport_h).max(0.0);
+    next.clamp(0.0, max_scroll)
+}
+
+fn compute_cursor_scroll_y(
+    current_scroll_y: f32,
+    primary_line: usize,
+    line_h: f32,
+    viewport_h: f32,
+    content_h: f32,
+) -> f32 {
+    let visual_top = TOP_PADDING_PX + line_h * primary_line as f32 - current_scroll_y;
+    compute_cursor_scroll_y_from_visual_top(
+        current_scroll_y,
+        visual_top,
+        line_h,
+        viewport_h,
+        content_h,
+    )
+}
+
+/// Advances smooth wheel scrolling one ~16ms frame toward `target`.
+/// Returns `(next_scroll_y, done)`.
+fn step_smooth_scroll(current: f32, target: f32) -> (f32, bool) {
+    let diff = target - current;
+    if diff.abs() <= 0.5 {
+        return (target, true);
+    }
+    let step = (diff * 0.30).abs().max(0.5).copysign(diff);
+    let next = current + step;
+    if (target - next).abs() <= 0.5 || (target - next).signum() != diff.signum() {
+        (target, true)
+    } else {
+        (next, false)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2200,5 +2370,53 @@ mod tests {
     fn all_editor_keybindings_parse() {
         let bindings = editor_keybindings();
         assert!(!bindings.is_empty());
+    }
+
+    #[test]
+    fn cursor_scroll_reveals_text_early_when_moving_up_and_down() {
+        let line_h = LINE_HEIGHT_PX * 1.25;
+        let viewport_h = line_h * 20.0;
+        let content_h = TOP_PADDING_PX * 2.0 + line_h * 200.0;
+
+        // Scrolled down to line 50; moving cursor to line 52 (within 3-line top margin)
+        // must immediately scroll up so lines above are revealed in time.
+        let current = line_h * 50.0;
+        let up_scroll = compute_cursor_scroll_y(current, 52, line_h, viewport_h, content_h);
+        assert!(up_scroll < current);
+        let visual_top = TOP_PADDING_PX + line_h * 52.0 - up_scroll;
+        assert!(visual_top >= TOP_PADDING_PX + line_h * 3.0 - 0.1);
+
+        // Moving cursor near bottom (line 68) scrolls down with bottom margin.
+        let down_scroll = compute_cursor_scroll_y(current, 68, line_h, viewport_h, content_h);
+        assert!(down_scroll > current);
+        let visual_bottom = TOP_PADDING_PX + line_h * 69.0 - down_scroll;
+        assert!(visual_bottom <= viewport_h - line_h * 3.0 + 0.1);
+    }
+
+    #[test]
+    fn smooth_scroll_converges_monotonically_to_target() {
+        let mut cur = 0.0_f32;
+        let target = 150.0_f32;
+        let mut steps = 0;
+        loop {
+            let (next, done) = step_smooth_scroll(cur, target);
+            assert!(next > cur && next <= target);
+            cur = next;
+            steps += 1;
+            if done {
+                break;
+            }
+            assert!(steps < 60, "smooth scroll did not converge");
+        }
+        assert_eq!(cur, target);
+    }
+
+    #[test]
+    fn smooth_scroll_exits_when_target_is_clamped_to_shrunk_max() {
+        let shrunk_max = 100.0_f32;
+        let target = 250.0_f32.clamp(0.0, shrunk_max);
+        let (next, done) = step_smooth_scroll(100.0, target);
+        assert!(done);
+        assert_eq!(next, shrunk_max);
     }
 }

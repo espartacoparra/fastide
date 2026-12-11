@@ -14,7 +14,10 @@ use std::path::PathBuf;
 #[cfg(unix)]
 use std::process::{Command, Stdio};
 
-use gpui::{prelude::*, px, size, App, Application, Bounds, WindowBounds, WindowOptions};
+use gpui::{
+    prelude::*, px, size, App, Application, Bounds, TitlebarOptions, WindowBounds,
+    WindowDecorations, WindowOptions,
+};
 
 use crate::editor::bind_keys;
 use crate::workbench::Workbench;
@@ -105,6 +108,13 @@ fn main() {
         let bounds = Bounds::centered(None, initial_size, cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some("fastIde".into()),
+                appears_transparent: true,
+                traffic_light_position: None,
+            }),
+            window_decorations: Some(WindowDecorations::Client),
+            app_id: Some("fastide".to_string()),
             ..Default::default()
         };
 
