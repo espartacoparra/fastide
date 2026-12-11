@@ -57,6 +57,28 @@ pub enum FocusPane {
     ConfirmClose,
 }
 
+fn scroll_for_revealed_row(current_scroll: usize, row_idx: usize, visible_rows: usize) -> usize {
+    let vis = visible_rows.max(1);
+    if row_idx >= current_scroll && row_idx < current_scroll.saturating_add(vis) {
+        current_scroll
+    } else {
+        row_idx.saturating_sub(4)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum GitDisplayRow {
+    SectionHeader {
+        title: String,
+        staged: bool,
+    },
+    File {
+        flat_idx: usize,
+        staged: bool,
+        entry: git::GitEntry,
+    },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidebarTab {
     Explorer,
@@ -1862,29 +1884,34 @@ impl TuiApp {
     }
 
     fn handle_git_row_click(&mut self, rel_idx: usize, col: u16, rect: Rect) {
-        // Row 0 is branch/repo header (with `[⋯]` menu button on right), row 1 is commit message input, files start at row 2.
-        match rel_idx {
-            0 => {
-                let menu_start = rect.x.saturating_add(rect.width.saturating_sub(5));
-                if col >= menu_start {
-                    self.open_palette(PaletteMode::GitMenu);
-                } else if self.git_repos.len() > 1 {
-                    self.cycle_git_repo(1);
+        let multi_repo = self.git_repos.len() > 1;
+        let commit_row = if multi_repo { 2 } else { 1 };
+        let list_start = self.git_header_rows();
+
+        if rel_idx == 0 {
+            let menu_start = rect.x.saturating_add(rect.width.saturating_sub(5));
+            if col >= menu_start {
+                self.open_palette(PaletteMode::GitMenu);
+            } else if multi_repo {
+                if col < rect.x.saturating_add(3) {
+                    self.cycle_git_repo(-1);
                 } else {
-                    self.refresh_git_status();
+                    self.cycle_git_repo(1);
                 }
+            } else {
+                self.refresh_git_status();
             }
-            1 => {
-                self.focus = FocusPane::GitCommitInput;
-            }
-            row => {
-                let idx = self.git_scroll + (row - 2);
-                let total = self.git_status.staged.len() + self.git_status.unstaged.len();
-                if idx < total {
-                    self.git_selected = idx;
-                    self.ensure_git_selected_visible();
-                    self.open_selected_git_diff();
-                }
+        } else if multi_repo && rel_idx == 1 {
+            self.refresh_git_status();
+        } else if rel_idx == commit_row {
+            self.focus = FocusPane::GitCommitInput;
+        } else if rel_idx >= list_start {
+            let visual_idx = self.git_scroll + (rel_idx - list_start);
+            let rows = self.git_display_rows();
+            if let Some(GitDisplayRow::File { flat_idx, .. }) = rows.get(visual_idx) {
+                self.git_selected = *flat_idx;
+                self.ensure_git_selected_visible();
+                self.open_selected_git_diff();
             }
         }
     }
@@ -2676,18 +2703,73 @@ impl TuiApp {
         }
     }
 
+    pub fn git_header_rows(&self) -> usize {
+        if self.git_repos.len() > 1 {
+            3
+        } else {
+            2
+        }
+    }
+
+    pub fn git_display_rows(&self) -> Vec<GitDisplayRow> {
+        let mut rows = Vec::new();
+        let mut flat_idx = 0usize;
+        if !self.git_status.staged.is_empty() {
+            rows.push(GitDisplayRow::SectionHeader {
+                title: format!("Staged Changes ({})", self.git_status.staged.len()),
+                staged: true,
+            });
+            for entry in &self.git_status.staged {
+                rows.push(GitDisplayRow::File {
+                    flat_idx,
+                    staged: true,
+                    entry: entry.clone(),
+                });
+                flat_idx += 1;
+            }
+        }
+        if !self.git_status.unstaged.is_empty() {
+            rows.push(GitDisplayRow::SectionHeader {
+                title: format!("Changes ({})", self.git_status.unstaged.len()),
+                staged: false,
+            });
+            for entry in &self.git_status.unstaged {
+                rows.push(GitDisplayRow::File {
+                    flat_idx,
+                    staged: false,
+                    entry: entry.clone(),
+                });
+                flat_idx += 1;
+            }
+        }
+        rows
+    }
+
     fn ensure_git_selected_visible(&mut self) {
         let git_h = if self.layout_rects.git_sidebar.height > 0 {
             self.layout_rects.git_sidebar.height
         } else {
             self.layout_rects.sidebar.height
         };
-        // Header (1) + branch (1) + commit msg (1) + bottom hint (1) = 4 reserved rows.
-        let vis_h = git_h.saturating_sub(4).max(1) as usize;
-        if self.git_selected < self.git_scroll {
-            self.git_scroll = self.git_selected;
-        } else if self.git_selected >= self.git_scroll + vis_h {
-            self.git_scroll = self.git_selected + 1 - vis_h;
+        // Header rows (2 or 3) + bottom hint (1) + tab header (1).
+        let reserved = self.git_header_rows() + 2;
+        let vis_h = (git_h as usize).saturating_sub(reserved).max(1);
+        let rows = self.git_display_rows();
+        let visual_idx = rows
+            .iter()
+            .position(|r| matches!(r, GitDisplayRow::File { flat_idx, .. } if *flat_idx == self.git_selected))
+            .unwrap_or(0);
+        if visual_idx < self.git_scroll {
+            // Keep the section header immediately above the first item visible too.
+            self.git_scroll = if visual_idx > 0
+                && matches!(rows.get(visual_idx - 1), Some(GitDisplayRow::SectionHeader { .. }))
+            {
+                visual_idx - 1
+            } else {
+                visual_idx
+            };
+        } else if visual_idx >= self.git_scroll + vis_h {
+            self.git_scroll = visual_idx + 1 - vis_h;
         }
     }
 
@@ -5174,13 +5256,48 @@ mod update_tests {
         assert_eq!(scroll_for_revealed_row(8, 3, 20), 0);
         assert_eq!(scroll_for_revealed_row(8, 35, 20), 31);
     }
-}
 
-fn scroll_for_revealed_row(current_scroll: usize, row_idx: usize, visible_rows: usize) -> usize {
-    let vis = visible_rows.max(1);
-    if row_idx >= current_scroll && row_idx < current_scroll.saturating_add(vis) {
-        current_scroll
-    } else {
-        row_idx.saturating_sub(4)
+    #[test]
+    fn git_display_rows_groups_staged_and_unstaged_with_section_headers() {
+        let mut app = TuiApp::new(vec![]);
+        app.git_status.staged = vec![git::GitEntry {
+            code: 'M',
+            path: "src/main.rs".to_string(),
+            orig_path: None,
+        }];
+        app.git_status.unstaged = vec![
+            git::GitEntry {
+                code: '?',
+                path: "src/new.rs".to_string(),
+                orig_path: None,
+            },
+            git::GitEntry {
+                code: 'D',
+                path: "src/old.rs".to_string(),
+                orig_path: None,
+            },
+        ];
+        let rows = app.git_display_rows();
+        assert_eq!(rows.len(), 5);
+        assert!(matches!(
+            &rows[0],
+            GitDisplayRow::SectionHeader { title, staged: true } if title == "Staged Changes (1)"
+        ));
+        assert!(matches!(
+            &rows[1],
+            GitDisplayRow::File { flat_idx: 0, staged: true, .. }
+        ));
+        assert!(matches!(
+            &rows[2],
+            GitDisplayRow::SectionHeader { title, staged: false } if title == "Changes (2)"
+        ));
+        assert!(matches!(
+            &rows[3],
+            GitDisplayRow::File { flat_idx: 1, staged: false, .. }
+        ));
+        assert!(matches!(
+            &rows[4],
+            GitDisplayRow::File { flat_idx: 2, staged: false, .. }
+        ));
     }
 }
