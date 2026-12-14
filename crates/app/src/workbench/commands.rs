@@ -426,6 +426,46 @@ impl Workbench {
                 self.refresh_folder_matches(cx);
                 cx.notify();
             }
+            "workbench.action.connectWsl" => {
+                self.wsl_distros.clear();
+                self.wsl_distros_loading = true;
+                self.wsl_distros_error = None;
+                self.open_palette(PaletteMode::WslDistro, window, cx);
+                let gen = self.workspace_gen;
+                cx.spawn(async move |this, cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move { workspace::wsl::list_wsl_distros() })
+                        .await;
+                    let _ = this.update(cx, |wb, cx| {
+                        if wb.workspace_gen != gen
+                            || !wb.palette_open
+                            || wb.palette_mode != PaletteMode::WslDistro
+                        {
+                            return;
+                        }
+                        wb.wsl_distros_loading = false;
+                        match result {
+                            Ok(distros) => {
+                                if distros.is_empty() {
+                                    wb.wsl_distros_error = Some(
+                                        "No WSL distributions installed. Run `wsl --install` first."
+                                            .to_string(),
+                                    );
+                                } else {
+                                    wb.wsl_distros = distros;
+                                }
+                            }
+                            Err(err) => {
+                                wb.wsl_distros_error = Some(err);
+                            }
+                        }
+                        wb.palette_selected = 0;
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
             "workbench.action.files.save" => {
                 let idx = self.active_tab;
                 let has_path = self

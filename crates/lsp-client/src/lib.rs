@@ -13,6 +13,17 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 
 use serde_json::{json, Value};
+use workspace::wsl::{wsl_command, wsl_distro_for_path, WslPath};
+
+/// Converts a local binary path to a Linux path when running inside WSL,
+/// otherwise preserves the native path string.
+fn local_bin_command_path(candidate: &Path) -> String {
+    if let Some(wsl) = WslPath::parse(candidate) {
+        wsl.linux_path
+    } else {
+        candidate.to_string_lossy().into_owned()
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiagnosticSeverity {
@@ -174,7 +185,7 @@ pub fn server_candidates_for_language_trusted(
                 if check_node_modules {
                     let candidate = local_bin.join(bin);
                     if candidate.is_file() {
-                        out.push((candidate.to_string_lossy().into_owned(), args));
+                        out.push((local_bin_command_path(&candidate), args));
                     }
                 }
             }
@@ -207,7 +218,7 @@ pub fn eslint_lsp_candidates(
                 .join(".bin")
                 .join("vscode-eslint-language-server");
             if candidate.is_file() {
-                out.push((candidate.to_string_lossy().into_owned(), &["--stdio"][..]));
+                out.push((local_bin_command_path(&candidate), &["--stdio"][..]));
             }
         }
     }
@@ -310,21 +321,43 @@ pub fn run_eslint_cli(
     }
 
     for (bin, cwd) in candidates {
-        let mut cmd = Command::new(&bin);
-        cmd.args(["--format", "json", "--stdin", "--stdin-filename"])
-            .arg(file_path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if let Some(root) = cwd.as_deref().or(workspace_root) {
-            cmd.current_dir(root);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
+        let effective_root = cwd.as_deref().or(workspace_root).or_else(|| file_path.parent());
+        let mut cmd = if let Some(wsl_cwd) = effective_root.and_then(WslPath::parse) {
+            let bin_linux = WslPath::parse_str(&bin)
+                .map(|w| w.linux_path)
+                .unwrap_or_else(|| bin.clone());
+            let file_arg = WslPath::parse(file_path)
+                .map(|w| w.linux_path)
+                .unwrap_or_else(|| file_path.to_string_lossy().into_owned());
+            let mut c = wsl_command(
+                &wsl_cwd.distro,
+                Some(&wsl_cwd.linux_path),
+                &bin_linux,
+                &["--format", "json", "--stdin", "--stdin-filename", &file_arg],
+                true,
+            );
+            c.stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            c
+        } else {
+            let mut c = Command::new(&bin);
+            c.args(["--format", "json", "--stdin", "--stdin-filename"])
+                .arg(file_path)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            if let Some(root) = cwd.as_deref().or(workspace_root) {
+                c.current_dir(root);
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                c.creation_flags(CREATE_NO_WINDOW);
+            }
+            c
+        };
         let Ok(mut child) = cmd.spawn() else {
             continue;
         };
@@ -370,6 +403,9 @@ pub fn default_server_for_language(
 
 pub fn path_to_uri(path: &Path) -> String {
     let abs = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    if let Some(wsl) = WslPath::parse(&abs) {
+        return wsl.to_file_uri();
+    }
     #[cfg(windows)]
     {
         let raw = abs.to_string_lossy();
@@ -399,6 +435,21 @@ pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
     {
         Some(PathBuf::from(rest))
     }
+}
+
+/// Converts a `file://` URI returned by an LSP server into a host path, mapping
+/// Linux URIs back to `\\wsl.localhost\<distro>\...` when `wsl_distro` is set.
+pub fn uri_to_path_for_distro(uri: &str, wsl_distro: Option<&str>) -> Option<PathBuf> {
+    if let Some(distro) = wsl_distro {
+        return WslPath::from_file_uri(distro, uri).map(|w| w.to_unc_path());
+    }
+    uri_to_path(uri)
+}
+
+/// Converts a `file://` URI into a host path using `root` to detect WSL context.
+pub fn uri_to_path_for_root(uri: &str, root: &Path) -> Option<PathBuf> {
+    let distro = wsl_distro_for_path(root);
+    uri_to_path_for_distro(uri, distro.as_deref())
 }
 
 /// Encodes a JSON-RPC payload with LSP `Content-Length` framing.
@@ -451,6 +502,7 @@ pub struct LspClient {
     diagnostics: Arc<Mutex<HashMap<String, Vec<Diagnostic>>>>,
     diag_dirty: Arc<AtomicBool>,
     doc_versions: Mutex<HashMap<String, i64>>,
+    wsl_distro: Option<String>,
 }
 
 impl Drop for LspClient {
@@ -463,18 +515,28 @@ impl Drop for LspClient {
 impl LspClient {
     /// Spawns and initializes an LSP server for `root_dir`.
     pub fn start(program: &str, args: &[&str], root_dir: &Path) -> Result<Self, String> {
-        let mut cmd = Command::new(program);
-        cmd.args(args)
-            .current_dir(root_dir)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
+        let wsl_root = WslPath::parse(root_dir);
+        let mut cmd = if let Some(ref wsl) = wsl_root {
+            let mut c = wsl_command(&wsl.distro, Some(&wsl.linux_path), program, args, true);
+            c.stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            c
+        } else {
+            let mut c = Command::new(program);
+            c.args(args)
+                .current_dir(root_dir)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                c.creation_flags(CREATE_NO_WINDOW);
+            }
+            c
+        };
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("failed to spawn LSP '{program}': {e}"))?;
@@ -532,6 +594,7 @@ impl LspClient {
             diagnostics,
             diag_dirty,
             doc_versions: Mutex::new(HashMap::new()),
+            wsl_distro: wsl_root.map(|w| w.distro),
         };
 
         // Fire-and-forget initialize + initialized handshake (non-blocking for startup budget)
@@ -648,7 +711,7 @@ impl LspClient {
             .or_else(|| loc.get("targetSelectionRange"))?;
         let start = range.get("start")?;
         Some(Location {
-            path: uri_to_path(uri)?,
+            path: self.resolve_uri(uri)?,
             line: start.get("line")?.as_u64()? as usize,
             col: start.get("character")?.as_u64()? as usize,
         })
@@ -766,7 +829,7 @@ impl LspClient {
                         let uri = loc.get("uri")?.as_str()?;
                         let start = loc.get("range")?.get("start")?;
                         Some(Location {
-                            path: uri_to_path(uri)?,
+                            path: self.resolve_uri(uri)?,
                             line: start.get("line")?.as_u64()? as usize,
                             col: start.get("character")?.as_u64()? as usize,
                         })
@@ -803,7 +866,7 @@ impl LspClient {
         };
         let mut out = Vec::new();
         for (uri, val) in changes {
-            let Some(p) = uri_to_path(uri) else {
+            let Some(p) = self.resolve_uri(uri) else {
                 continue;
             };
             let edits: Vec<TextEdit> = val
@@ -824,13 +887,17 @@ impl LspClient {
         };
         let mut out = Vec::new();
         for (uri, list) in map.iter() {
-            if let Some(path) = uri_to_path(uri) {
+            if let Some(path) = self.resolve_uri(uri) {
                 for d in list {
                     out.push((path.clone(), d.clone()));
                 }
             }
         }
         out
+    }
+
+    fn resolve_uri(&self, uri: &str) -> Option<PathBuf> {
+        uri_to_path_for_distro(uri, self.wsl_distro.as_deref())
     }
 
     pub fn take_diagnostics_dirty(&self) -> bool {
@@ -1054,5 +1121,42 @@ mod tests {
         assert!(trusted.iter().any(|(cmd, _)| cmd.contains("node_modules")));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn path_to_uri_translates_wsl_unc_paths() {
+        let p = Path::new(r"\\wsl.localhost\Ubuntu\home\dev\app\src\main.rs");
+        assert_eq!(path_to_uri(p), "file:///home/dev/app/src/main.rs");
+
+        let verbatim = Path::new(r"\\?\UNC\wsl.localhost\Debian\srv\api\index.ts");
+        assert_eq!(path_to_uri(verbatim), "file:///srv/api/index.ts");
+    }
+
+    #[test]
+    fn uri_to_path_for_root_maps_wsl_linux_uri_back_to_unc() {
+        let root = Path::new(r"\\wsl.localhost\Ubuntu\home\dev\app");
+        let resolved = uri_to_path_for_root("file:///home/dev/app/src/main.rs", root).unwrap();
+        assert_eq!(
+            resolved,
+            PathBuf::from(r"\\wsl.localhost\Ubuntu\home\dev\app\src\main.rs")
+        );
+
+        let native_root = Path::new("/tmp/project");
+        let native_resolved = uri_to_path_for_root("file:///tmp/project/main.rs", native_root);
+        assert!(native_resolved.is_some());
+    }
+
+    #[test]
+    fn local_bin_command_path_uses_linux_path_for_wsl() {
+        let wsl_bin = Path::new(r"\\wsl.localhost\Ubuntu\home\dev\app\node_modules\.bin\vtsls");
+        assert_eq!(
+            local_bin_command_path(wsl_bin),
+            "/home/dev/app/node_modules/.bin/vtsls"
+        );
+        let native_bin = Path::new("/tmp/app/node_modules/.bin/vtsls");
+        assert_eq!(
+            local_bin_command_path(native_bin),
+            "/tmp/app/node_modules/.bin/vtsls"
+        );
     }
 }

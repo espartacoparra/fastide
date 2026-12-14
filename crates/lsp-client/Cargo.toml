@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 serde_json = "1"
+workspace = { path = "../workspace" }
 
 [lints]
 workspace = true

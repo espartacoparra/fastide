@@ -81,6 +81,52 @@ impl Workbench {
             .collect()
     }
 
+    fn filtered_wsl_distros(&self) -> Vec<workspace::wsl::WslDistro> {
+        let q = self.palette_query.as_str().trim().to_ascii_lowercase();
+        self.wsl_distros
+            .iter()
+            .filter(|d| {
+                q.is_empty()
+                    || d.name.to_ascii_lowercase().contains(&q)
+                    || d.state.to_ascii_lowercase().contains(&q)
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn connect_wsl_distro(&mut self, distro: String, cx: &mut Context<Self>) {
+        self.notice = Some(format!("Connecting to WSL ({distro})..."));
+        self.palette_mode = PaletteMode::OpenFolder;
+        self.palette_query.clear();
+        self.palette_folder_matches.clear();
+        self.palette_selected = 0;
+        let gen = self.workspace_gen;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let home_unc = cx
+                .background_executor()
+                .spawn(async move { workspace::wsl::wsl_distro_home(&distro) })
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                if wb.workspace_gen != gen {
+                    return;
+                }
+                let mut text = home_unc.to_string_lossy().into_owned();
+                if !text.ends_with('\\') && !text.ends_with('/') {
+                    text.push('\\');
+                }
+                wb.notice = None;
+                wb.palette_open = true;
+                wb.palette_mode = PaletteMode::OpenFolder;
+                wb.palette_query.set_text(text);
+                wb.palette_selected = 0;
+                wb.refresh_folder_matches(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn filtered_history(&self) -> Vec<git::CommitEntry> {
         let q = self.palette_query.as_str().trim().to_ascii_lowercase();
         self.history_items
@@ -208,6 +254,9 @@ impl Workbench {
         self.reference_items.shrink_to_fit();
         self.branch_items.clear();
         self.branch_items.shrink_to_fit();
+        self.wsl_distros.clear();
+        self.wsl_distros_loading = false;
+        self.wsl_distros_error = None;
         self.history_items.clear();
         self.history_items.shrink_to_fit();
         self.pending_root_action = None;
@@ -449,6 +498,7 @@ impl Workbench {
             PaletteMode::GitCreateBranch => 0,
             PaletteMode::FileHistory => self.filtered_history().len(),
             PaletteMode::KeymapPreset => 2,
+            PaletteMode::WslDistro => self.filtered_wsl_distros().len(),
             PaletteMode::Completion => self.filtered_completions().len(),
         }
     }
@@ -729,6 +779,17 @@ impl Workbench {
                 self.close_palette(window, cx);
                 self.switch_preset(preset, cx);
             }
+            PaletteMode::WslDistro => {
+                if let Some(distro) = self
+                    .filtered_wsl_distros()
+                    .get(self.palette_selected)
+                    .cloned()
+                {
+                    self.connect_wsl_distro(distro.name, cx);
+                } else {
+                    self.close_palette(window, cx);
+                }
+            }
             PaletteMode::Completion => {
                 let chosen = self
                     .filtered_completions()
@@ -803,6 +864,10 @@ impl Workbench {
                 "Filter file commits (commit, author, message)...",
             ),
             PaletteMode::KeymapPreset => ("", "Select Keybinding Map (Enter to apply)..."),
+            PaletteMode::WslDistro => (
+                "WSL → ",
+                "Select a WSL distribution to connect (Enter to browse folders)...",
+            ),
             PaletteMode::Completion => ("", "LSP Completions (Enter to insert)..."),
         };
         let mut list = div()
@@ -1636,6 +1701,80 @@ impl Workbench {
                                     .child(active_mark),
                             ),
                     );
+                }
+            }
+            PaletteMode::WslDistro => {
+                if self.wsl_distros_loading {
+                    list = list.child(
+                        div()
+                            .px(px(12.0))
+                            .py(px(8.0))
+                            .text_size(px(12.0))
+                            .text_color(hsla(t.muted_fg))
+                            .child("Loading WSL distributions..."),
+                    );
+                } else if let Some(err) = &self.wsl_distros_error {
+                    list = list.child(
+                        div()
+                            .px(px(12.0))
+                            .py(px(8.0))
+                            .text_size(px(12.0))
+                            .text_color(hsla(t.muted_fg))
+                            .child(err.clone()),
+                    );
+                } else {
+                    let distros = self.filtered_wsl_distros();
+                    if distros.is_empty() {
+                        list = list.child(
+                            div()
+                                .px(px(12.0))
+                                .py(px(8.0))
+                                .text_size(px(12.0))
+                                .text_color(hsla(t.muted_fg))
+                                .child("No matching WSL distributions"),
+                        );
+                    } else {
+                        for (idx, distro) in distros.into_iter().enumerate() {
+                            let selected = idx == self.palette_selected;
+                            let name = distro.name.clone();
+                            let title = if distro.is_default {
+                                format!("{} (default)", distro.name)
+                            } else {
+                                distro.name.clone()
+                            };
+                            let meta = format!("{} • WSL {}", distro.state, distro.version);
+                            list = list.child(
+                                div()
+                                    .id(("palette-wsl", idx))
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .cursor(CursorStyle::PointingHand)
+                                    .bg(if selected {
+                                        hsla(t.palette_selected_bg)
+                                    } else {
+                                        hsla(t.palette_bg)
+                                    })
+                                    .text_size(px(13.0))
+                                    .text_color(hsla(t.editor_fg))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _e, _w, cx| {
+                                            this.connect_wsl_distro(name.clone(), cx);
+                                        }),
+                                    )
+                                    .child(title)
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(hsla(t.muted_fg))
+                                            .child(meta),
+                                    ),
+                            );
+                        }
+                    }
                 }
             }
             PaletteMode::Completion => {

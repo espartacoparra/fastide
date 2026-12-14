@@ -4,5 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[dependencies]
+workspace = { path = "../workspace" }
+
 [lints]
 workspace = true

@@ -23,17 +23,82 @@ use crate::editor::bind_keys;
 use crate::workbench::Workbench;
 
 fn parse_cli_args(args: impl IntoIterator<Item = OsString>) -> (bool, Vec<PathBuf>) {
+    parse_cli_args_with_home(args, workspace::wsl::wsl_distro_home)
+}
+
+fn parse_cli_args_with_home(
+    args: impl IntoIterator<Item = OsString>,
+    resolve_wsl_home: impl Fn(&str) -> PathBuf,
+) -> (bool, Vec<PathBuf>) {
     let mut foreground = false;
-    let mut paths = Vec::new();
-    for arg in args {
+    let mut wsl_distro: Option<String> = None;
+    let mut raw_paths: Vec<OsString> = Vec::new();
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
         if let Some(s) = arg.to_str() {
             if matches!(s, "--foreground" | "-f" | "--wait") {
                 foreground = true;
                 continue;
             }
+            if s == "--wsl" {
+                if let Some(distro) = iter.next().and_then(|v| v.into_string().ok()) {
+                    let trimmed = distro.trim();
+                    if !trimmed.is_empty() {
+                        wsl_distro = Some(trimmed.to_string());
+                    }
+                }
+                continue;
+            }
+            if let Some(distro) = s.strip_prefix("--wsl=") {
+                let trimmed = distro.trim();
+                if !trimmed.is_empty() {
+                    wsl_distro = Some(trimmed.to_string());
+                }
+                continue;
+            }
         }
-        paths.push(PathBuf::from(arg));
+        raw_paths.push(arg);
     }
+
+    let mut paths = Vec::new();
+    if let Some(distro) = wsl_distro {
+        if raw_paths.is_empty() {
+            paths.push(resolve_wsl_home(&distro));
+        } else {
+            for raw in raw_paths {
+                let s = raw.to_string_lossy();
+                if workspace::wsl::WslPath::parse_str(&s).is_some() {
+                    paths.push(workspace::wsl::normalize_wsl_unc(std::path::Path::new(
+                        s.as_ref(),
+                    )));
+                } else if s == "~" || s == "~/" {
+                    paths.push(resolve_wsl_home(&distro));
+                } else {
+                    paths.push(workspace::wsl::linux_path_to_unc(&distro, &s));
+                }
+            }
+        }
+    } else {
+        for raw in raw_paths {
+            if let Some(s) = raw.to_str() {
+                if let Some(rest) = s.strip_prefix("wsl://") {
+                    let mut parts = rest.splitn(2, '/');
+                    if let Some(distro) = parts.next().filter(|d| !d.is_empty()) {
+                        let tail = parts.next().unwrap_or("");
+                        if tail.is_empty() {
+                            paths.push(resolve_wsl_home(distro));
+                        } else {
+                            let linux_path = format!("/{tail}");
+                            paths.push(workspace::wsl::linux_path_to_unc(distro, &linux_path));
+                        }
+                        continue;
+                    }
+                }
+            }
+            paths.push(PathBuf::from(raw));
+        }
+    }
+
     (foreground, paths)
 }
 
@@ -172,6 +237,41 @@ mod tests {
         let (fg2, paths2) = parse_cli_args([OsString::from("README.md")]);
         assert!(!fg2);
         assert_eq!(paths2, vec![PathBuf::from("README.md")]);
+    }
+
+    #[test]
+    fn parse_cli_args_supports_wsl_flag_and_uri() {
+        let fake_home = |distro: &str| {
+            workspace::wsl::linux_path_to_unc(distro, "/home/dev")
+        };
+
+        let (fg, paths) = parse_cli_args_with_home(
+            [
+                OsString::from("--wsl"),
+                OsString::from("Ubuntu"),
+                OsString::from("/home/dev/project"),
+            ],
+            fake_home,
+        );
+        assert!(!fg);
+        assert_eq!(
+            paths,
+            vec![PathBuf::from(r"\\wsl.localhost\Ubuntu\home\dev\project")]
+        );
+
+        let (_, default_home) =
+            parse_cli_args_with_home([OsString::from("--wsl=Ubuntu-24.04")], fake_home);
+        assert_eq!(
+            default_home,
+            vec![PathBuf::from(r"\\wsl.localhost\Ubuntu-24.04\home\dev")]
+        );
+
+        let (_, uri_paths) =
+            parse_cli_args_with_home([OsString::from("wsl://Debian/srv/app")], fake_home);
+        assert_eq!(
+            uri_paths,
+            vec![PathBuf::from(r"\\wsl.localhost\Debian\srv\app")]
+        );
     }
 
     #[test]

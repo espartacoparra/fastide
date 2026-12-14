@@ -8,6 +8,7 @@ mod icons;
 mod settings;
 mod tree;
 mod watcher;
+pub mod wsl;
 
 pub use agents::{
     classify_agent_command, close_herdr_tab, close_herdr_workspace, create_herdr_tab,
@@ -29,6 +30,11 @@ pub use tree::{
     QUICK_OPEN_FILE_LIMIT,
 };
 pub use watcher::{DirtyBatch, WorkspaceWatcher};
+pub use wsl::{
+    decode_wsl_output, is_wsl_path, linux_path_to_unc, list_wsl_distros, normalize_wsl_unc,
+    parse_wsl_list_verbose, wsl_command, wsl_distro_for_path, wsl_distro_home, wsl_exec_args,
+    wsl_shell_args, WslDistro, WslPath,
+};
 
 #[cfg(test)]
 mod tests {

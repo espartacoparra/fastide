@@ -103,6 +103,7 @@ enum PaletteMode {
     GitCreateBranch,
     FileHistory,
     KeymapPreset,
+    WslDistro,
     #[allow(dead_code)]
     Completion,
 }
@@ -214,6 +215,11 @@ fn menu_entries(id: MenuId) -> &'static [MenuEntry] {
             MenuEntry::Item {
                 label: "Open Folder in New Window...",
                 command: "workbench.action.openFolderNewWindow",
+                accel: "",
+            },
+            MenuEntry::Item {
+                label: "Connect to WSL...",
+                command: "workbench.action.connectWsl",
                 accel: "",
             },
             MenuEntry::Item {
@@ -519,6 +525,9 @@ pub struct Workbench {
     problem_items: Vec<(PathBuf, Diagnostic)>,
     reference_items: Vec<lsp_client::Location>,
     branch_items: Vec<String>,
+    wsl_distros: Vec<workspace::wsl::WslDistro>,
+    wsl_distros_loading: bool,
+    wsl_distros_error: Option<String>,
     history_items: Vec<git::CommitEntry>,
     last_lsp_synced_version: u64,
     editor_font_scale: f32,
@@ -968,6 +977,9 @@ impl Workbench {
             problem_items: Vec::new(),
             reference_items: Vec::new(),
             branch_items: Vec::new(),
+            wsl_distros: Vec::new(),
+            wsl_distros_loading: false,
+            wsl_distros_error: None,
             history_items: Vec::new(),
             last_lsp_synced_version: 0,
             editor_font_scale: saved_session.editor_font_scale,
@@ -2026,7 +2038,7 @@ impl Workbench {
             return;
         }
 
-        let root = root.canonicalize().unwrap_or(root);
+        let root = workspace::wsl::normalize_wsl_unc(&root.canonicalize().unwrap_or(root));
         if !root.is_dir() {
             self.notice = Some(format!("Folder not found: {}", root.display()));
             cx.notify();
@@ -2149,7 +2161,7 @@ impl Workbench {
     }
 
     fn add_workspace_folder(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let root = root.canonicalize().unwrap_or(root);
+        let root = workspace::wsl::normalize_wsl_unc(&root.canonicalize().unwrap_or(root));
         if !root.is_dir() {
             self.notice = Some(format!("Folder not found: {}", root.display()));
             cx.notify();
@@ -5116,6 +5128,57 @@ impl Workbench {
             .trim()
             .to_string();
 
+        let wsl_distro = self
+            .workspace_dir()
+            .and_then(workspace::wsl::wsl_distro_for_path);
+
+        let mut left_group = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .overflow_hidden();
+
+        if let Some(distro) = wsl_distro {
+            left_group = left_group.child(
+                div()
+                    .id("status-wsl-badge")
+                    .px(px(8.0))
+                    .py(px(1.0))
+                    .rounded(px(3.0))
+                    .bg(hsla(t.status_bar_chord_bg))
+                    .text_color(hsla(t.status_bar_fg))
+                    .text_size(px(11.0))
+                    .flex_shrink_0()
+                    .cursor(CursorStyle::PointingHand)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _e, w, cx| {
+                            this.execute_command("workbench.action.connectWsl", w, cx);
+                        }),
+                    )
+                    .child(format!("WSL: {distro}")),
+            );
+        }
+
+        left_group = left_group.child(
+            div()
+                .id("status-left")
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .cursor(CursorStyle::PointingHand)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _e, w, cx| {
+                        this.execute_command("workbench.actions.view.problems", w, cx);
+                    }),
+                )
+                .child(left_single_line),
+        );
+
         div()
             .h(px(STATUS_BAR_HEIGHT))
             .w_full()
@@ -5129,22 +5192,7 @@ impl Workbench {
             .bg(bg)
             .text_color(hsla(t.status_bar_fg))
             .text_size(px(12.0))
-            .child(
-                div()
-                    .id("status-left")
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .cursor(CursorStyle::PointingHand)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _e, w, cx| {
-                            this.execute_command("workbench.actions.view.problems", w, cx);
-                        }),
-                    )
-                    .child(left_single_line),
-            )
+            .child(left_group)
             .child(right_bar)
     }
 }
@@ -5785,7 +5833,17 @@ fn resolve_startup_paths(
     saved_workspace: Option<&Path>,
     cwd: Option<PathBuf>,
 ) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    workspace::resolve_startup_workspace_roots(cli_paths, saved_workspace, cwd, true, false)
+    let (roots, files) =
+        workspace::resolve_startup_workspace_roots(cli_paths, saved_workspace, cwd, true, false);
+    let roots = roots
+        .into_iter()
+        .map(|p| workspace::wsl::normalize_wsl_unc(&p))
+        .collect();
+    let files = files
+        .into_iter()
+        .map(|p| workspace::wsl::normalize_wsl_unc(&p))
+        .collect();
+    (roots, files)
 }
 
 #[cfg(test)]

@@ -1,7 +1,7 @@
 //! Pure PTY + VT100 terminal session (zero UI framework dependencies).
 
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -308,11 +308,44 @@ impl Drop for TerminalSession {
     }
 }
 
+/// Resolves the shell executable, arguments, and native working directory for
+/// `TerminalSession::spawn`.
+///
+/// When `cwd` points inside a WSL UNC share (`\\wsl.localhost\<distro>\...` or
+/// `\\wsl$\<distro>\...`), launches `wsl.exe -d <distro> --cd <linux_path>`
+/// instead of PowerShell/cmd and clears native `cwd` so ConPTY does not fail on
+/// UNC working directories.
+pub fn resolve_shell_invocation(cwd: Option<&Path>) -> (String, Vec<String>, Option<PathBuf>) {
+    if let Some(dir) = cwd {
+        if let Some(wsl) = workspace::WslPath::parse(dir) {
+            return (
+                "wsl.exe".to_string(),
+                workspace::wsl_shell_args(&wsl.distro, Some(&wsl.linux_path)),
+                None,
+            );
+        }
+    }
+    (detect_shell(), Vec::new(), cwd.map(Path::to_path_buf))
+}
+
 impl TerminalSession {
     /// Spawns a new interactive shell inside a native PTY.
     pub fn spawn(cwd: Option<&Path>, rows: u16, cols: u16) -> Result<Self, String> {
-        let shell = detect_shell();
-        Self::spawn_program(&shell, &[], cwd, rows, cols)
+        let (program, args, native_cwd) = resolve_shell_invocation(cwd);
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        Self::spawn_program(&program, &arg_refs, native_cwd.as_deref(), rows, cols)
+    }
+
+    /// Spawns an interactive shell inside a specific WSL distribution.
+    pub fn spawn_wsl(
+        distro: &str,
+        linux_cwd: Option<&str>,
+        rows: u16,
+        cols: u16,
+    ) -> Result<Self, String> {
+        let args = workspace::wsl_shell_args(distro, linux_cwd);
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        Self::spawn_program("wsl.exe", &arg_refs, None, rows, cols)
     }
 
     /// Spawns `program` with `args` inside a native PTY.
@@ -761,6 +794,27 @@ mod tests {
     #[test]
     fn detects_a_shell() {
         assert!(!detect_shell().is_empty());
+    }
+
+    #[test]
+    fn resolves_wsl_shell_invocation_for_unc_paths() {
+        let (prog, args, native_cwd) =
+            resolve_shell_invocation(Some(Path::new(r"\\wsl.localhost\Ubuntu\home\dev\proj")));
+        assert_eq!(prog, "wsl.exe");
+        assert_eq!(args, vec!["-d", "Ubuntu", "--cd", "/home/dev/proj"]);
+        assert!(native_cwd.is_none());
+
+        let (prog2, args2, native_cwd2) =
+            resolve_shell_invocation(Some(Path::new(r"\\?\UNC\wsl$\Debian\srv")));
+        assert_eq!(prog2, "wsl.exe");
+        assert_eq!(args2, vec!["-d", "Debian", "--cd", "/srv"]);
+        assert!(native_cwd2.is_none());
+
+        let local = Path::new("/tmp");
+        let (prog3, args3, native_cwd3) = resolve_shell_invocation(Some(local));
+        assert_eq!(prog3, detect_shell());
+        assert!(args3.is_empty());
+        assert_eq!(native_cwd3.as_deref(), Some(local));
     }
 
     #[test]

@@ -24,6 +24,29 @@ fn git_command() -> Command {
     cmd
 }
 
+/// Builds a `git` command targeting `dir`, transparently delegating to
+/// `wsl.exe -d <distro> --cd <linux_path> -- git ...` when `dir` is a WSL UNC
+/// path.
+fn git_command_in(dir: &Path, args: &[&str]) -> Command {
+    if let Some(wsl) = workspace::WslPath::parse(dir) {
+        return workspace::wsl_command(&wsl.distro, Some(&wsl.linux_path), "git", args, false);
+    }
+    let mut cmd = git_command();
+    cmd.args(args).current_dir(dir);
+    cmd
+}
+
+/// Translates `git rev-parse --show-toplevel` stdout back to a host `PathBuf`.
+/// For WSL UNC directories, converts the Linux toplevel back to
+/// `\\wsl.localhost\<distro>\...`.
+fn resolve_discover_root(dir: &Path, git_toplevel_stdout: &str) -> PathBuf {
+    if let Some(wsl) = workspace::WslPath::parse(dir) {
+        return workspace::linux_path_to_unc(&wsl.distro, git_toplevel_stdout);
+    }
+    let root = PathBuf::from(git_toplevel_stdout);
+    workspace::normalize_wsl_unc(&root.canonicalize().unwrap_or(root))
+}
+
 /// Maximum directory depth to scan below the workspace root when discovering
 /// nested Git repositories (subprojects / submodules).
 const MAX_DISCOVER_DEPTH: usize = 5;
@@ -53,7 +76,7 @@ fn should_skip_scan_dir(name: &str) -> bool {
 /// ancestor and re-appending the remaining suffix (handles deleted files).
 fn canonicalize_best_effort(path: &Path) -> PathBuf {
     if let Ok(canon) = path.canonicalize() {
-        return canon;
+        return workspace::normalize_wsl_unc(&canon);
     }
     let mut suffix = Vec::new();
     let mut cur = path;
@@ -63,15 +86,15 @@ fn canonicalize_best_effort(path: &Path) -> PathBuf {
             break;
         };
         if let Ok(canon_parent) = parent.canonicalize() {
-            let mut out = canon_parent;
+            let mut out = workspace::normalize_wsl_unc(&canon_parent);
             for part in suffix.into_iter().rev() {
                 out.push(part);
             }
-            return out;
+            return workspace::normalize_wsl_unc(&out);
         }
         cur = parent;
     }
-    path.to_path_buf()
+    workspace::normalize_wsl_unc(path)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -175,9 +198,7 @@ pub struct GitRepo {
 impl GitRepo {
     /// Discovers the enclosing Git repository root for `dir`, if any.
     pub fn discover(dir: &Path) -> Option<Self> {
-        let out = git_command()
-            .args(["rev-parse", "--show-toplevel"])
-            .current_dir(dir)
+        let out = git_command_in(dir, &["rev-parse", "--show-toplevel"])
             .output()
             .ok()?;
         if !out.status.success() {
@@ -187,8 +208,7 @@ impl GitRepo {
         if root.is_empty() {
             return None;
         }
-        let root = PathBuf::from(root);
-        let root = root.canonicalize().unwrap_or(root);
+        let root = resolve_discover_root(dir, &root);
         Some(Self { root })
     }
 
@@ -198,7 +218,9 @@ impl GitRepo {
     /// Returns repositories deduplicated and sorted with the enclosing/root
     /// repository first, followed by nested repositories sorted by path.
     pub fn discover_all(dir: &Path) -> Vec<Self> {
-        let base = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        let base = workspace::normalize_wsl_unc(
+            &dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()),
+        );
         let mut seen = HashSet::new();
         let mut repos = Vec::new();
 
@@ -238,7 +260,9 @@ impl GitRepo {
             }
             let sub_path = entry.path();
             if sub_path.join(".git").exists() {
-                let canon = sub_path.canonicalize().unwrap_or_else(|_| sub_path.clone());
+                let canon = workspace::normalize_wsl_unc(
+                    &sub_path.canonicalize().unwrap_or_else(|_| sub_path.clone()),
+                );
                 if seen.insert(canon.clone()) {
                     out.push(Self { root: canon });
                 }
@@ -273,7 +297,9 @@ impl GitRepo {
     /// when it is a nested subproject, or its directory name otherwise.
     pub fn display_name(&self, workspace_root: Option<&Path>) -> String {
         if let Some(ws) = workspace_root {
-            let ws_canon = ws.canonicalize().unwrap_or_else(|_| ws.to_path_buf());
+            let ws_canon = workspace::normalize_wsl_unc(
+                &ws.canonicalize().unwrap_or_else(|_| ws.to_path_buf()),
+            );
             if let Ok(rel) = self.root.strip_prefix(&ws_canon) {
                 if !rel.as_os_str().is_empty() {
                     return rel.to_string_lossy().into_owned();
@@ -293,9 +319,7 @@ impl GitRepo {
 
     /// Runs `git init` in `dir` and returns the new repository.
     pub fn init(dir: &Path) -> Result<Self, String> {
-        let out = git_command()
-            .args(["init", "-q"])
-            .current_dir(dir)
+        let out = git_command_in(dir, &["init", "-q"])
             .output()
             .map_err(|e| format!("failed to run git: {e}"))?;
         if !out.status.success() {
@@ -306,7 +330,25 @@ impl GitRepo {
 
     /// Repo-relative path for `abs` (canonicalizing symlinks), if inside the repo.
     pub fn relative_path(&self, abs: &Path) -> Option<String> {
-        let abs = abs.canonicalize().unwrap_or_else(|_| abs.to_path_buf());
+        let abs = workspace::normalize_wsl_unc(
+            &abs.canonicalize().unwrap_or_else(|_| abs.to_path_buf()),
+        );
+        if let (Some(root_wsl), Some(abs_wsl)) = (
+            workspace::WslPath::parse(&self.root),
+            workspace::WslPath::parse(&abs),
+        ) {
+            if !root_wsl.distro.eq_ignore_ascii_case(&abs_wsl.distro) {
+                return None;
+            }
+            if root_wsl.linux_path == "/" {
+                return Some(abs_wsl.linux_path.trim_start_matches('/').to_string());
+            }
+            let prefix = format!("{}/", root_wsl.linux_path.trim_end_matches('/'));
+            return abs_wsl
+                .linux_path
+                .strip_prefix(&prefix)
+                .map(ToString::to_string);
+        }
         abs.strip_prefix(&self.root)
             .ok()
             .and_then(|p| p.to_str())
@@ -737,9 +779,7 @@ impl GitRepo {
     }
 
     fn run(&self, args: &[&str]) -> Option<Output> {
-        git_command()
-            .args(args)
-            .current_dir(&self.root)
+        git_command_in(&self.root, args)
             .env("GIT_OPTIONAL_LOCKS", "0")
             .env("LC_ALL", "C")
             .output()
@@ -1645,5 +1685,37 @@ mod tests {
         assert_eq!(history[0].summary, "first commit");
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn wsl_git_command_discover_root_and_relative_path() {
+        let wsl_dir = Path::new(r"\\wsl.localhost\Ubuntu\home\dev\repo\sub");
+        let cmd = git_command_in(wsl_dir, &["status", "--porcelain"]);
+        assert_eq!(cmd.get_program(), "wsl.exe");
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(
+            args,
+            vec![
+                "-d",
+                "Ubuntu",
+                "--cd",
+                "/home/dev/repo/sub",
+                "--",
+                "git",
+                "status",
+                "--porcelain"
+            ]
+        );
+
+        let root = resolve_discover_root(wsl_dir, "/home/dev/repo");
+        assert_eq!(root, PathBuf::from(r"\\wsl.localhost\Ubuntu\home\dev\repo"));
+
+        let repo = GitRepo { root };
+        let rel = repo
+            .relative_path(Path::new(
+                r"\\?\UNC\wsl.localhost\Ubuntu\home\dev\repo\src\main.rs",
+            ))
+            .unwrap();
+        assert_eq!(rel, "src/main.rs");
     }
 }

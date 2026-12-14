@@ -249,6 +249,11 @@ pub const BUILTIN_COMMANDS: &[CommandMeta] = &[
         "Open Folder in New Window...",
     ),
     CommandMeta::new(
+        "workbench.action.connectWsl",
+        "Remote",
+        "Connect to WSL...",
+    ),
+    CommandMeta::new(
         "workbench.action.removeRootFolder",
         "Workspace",
         "Remove Folder from Workspace...",
