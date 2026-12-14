@@ -3,6 +3,7 @@ mod editor;
 mod layout;
 mod memory;
 mod session;
+mod text_input;
 mod theme_ext;
 mod ui;
 

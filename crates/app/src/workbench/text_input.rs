@@ -254,7 +254,7 @@ impl TextInputState {
                     self.select_all();
                     return TextInputOutcome::Handled;
                 }
-                "c" => {
+                "c" | "insert" => {
                     self.copy_selected(cx);
                     return TextInputOutcome::Handled;
                 }
@@ -267,6 +267,14 @@ impl TextInputState {
                 }
                 "v" => {
                     return if self.paste(cx) {
+                        TextInputOutcome::Changed
+                    } else {
+                        TextInputOutcome::Handled
+                    };
+                }
+                "u" => {
+                    return if !self.text.is_empty() {
+                        self.clear();
                         TextInputOutcome::Changed
                     } else {
                         TextInputOutcome::Handled
@@ -300,6 +308,21 @@ impl TextInputState {
 
         if alt {
             return TextInputOutcome::Ignored;
+        }
+
+        if shift && key == "insert" {
+            return if self.paste(cx) {
+                TextInputOutcome::Changed
+            } else {
+                TextInputOutcome::Handled
+            };
+        }
+        if shift && key == "delete" {
+            return if self.cut_selected(cx) {
+                TextInputOutcome::Changed
+            } else {
+                TextInputOutcome::Handled
+            };
         }
 
         match key {

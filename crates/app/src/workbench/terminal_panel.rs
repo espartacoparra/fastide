@@ -14,6 +14,9 @@ use gpui::{
 };
 use terminal::{MouseButtonCode, MouseEventKind, MouseModifiers, TermScreen, TerminalSession};
 
+use super::agents_panel::{
+    shift_agent_terminals_after_removal, shift_herdr_terminals_after_removal,
+};
 use super::{InputFocus, Workbench, ACTIVITY_BAR_WIDTH};
 use crate::editor::EditorView;
 use crate::icons;
@@ -491,6 +494,17 @@ impl Workbench {
             return;
         }
         self.terminals.remove(idx);
+        shift_agent_terminals_after_removal(&mut self.agent_terminals, idx);
+        shift_herdr_terminals_after_removal(
+            &mut self.herdr_pane_terminals,
+            &mut self.herdr_tui_terminal,
+            idx,
+        );
+        shift_herdr_terminals_after_removal(
+            &mut self.herdr_pane_terminals,
+            &mut self.herdr_tui_terminal,
+            idx,
+        );
         crate::memory::reclaim_memory();
         if self.terminals.is_empty() {
             self.active_terminal = 0;
@@ -694,6 +708,21 @@ impl Workbench {
         height: Option<f32>,
         cx: &Context<Self>,
     ) -> impl IntoElement {
+        self.render_terminal_panel_inner(height, true, cx)
+    }
+
+    /// Renders ONLY the pure terminal surface without the internal `TERMINAL | bash 1 ×` header bar.
+    /// Used in Agents mode so the Herdr workspace tabs sit directly over the terminal.
+    pub(super) fn render_terminal_body_only(&self, cx: &Context<Self>) -> impl IntoElement {
+        self.render_terminal_panel_inner(None, false, cx)
+    }
+
+    fn render_terminal_panel_inner(
+        &self,
+        height: Option<f32>,
+        show_header: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let t = &self.theme;
         let focused = self.input_focus == InputFocus::Terminal;
 
@@ -838,8 +867,8 @@ impl Workbench {
             None => panel.flex_1().h_full().min_h_0(),
         };
 
-        panel
-            .child(
+        let panel = if show_header {
+            panel.child(
                 div()
                     .h(px(TERM_HEADER_PX))
                     .px(px(12.0))
@@ -879,13 +908,45 @@ impl Workbench {
                                 MouseButton::Left,
                                 cx.listener(|this, _e, w, cx| this.spawn_terminal_tab(w, cx)),
                             ))
+                            .child(
+                                div()
+                                    .id("terminal-maximize")
+                                    .h(px(22.0))
+                                    .px(px(8.0))
+                                    .flex()
+                                    .items_center()
+                                    .cursor(CursorStyle::PointingHand)
+                                    .text_size(px(12.0))
+                                    .text_color(if self.terminal_maximized {
+                                        hsla(t.tab_active_fg)
+                                    } else {
+                                        hsla(t.sidebar_fg)
+                                    })
+                                    .hover(|s| s.bg(hsla(t.current_line_bg)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _e, w, cx| {
+                                            this.terminal_maximized = !this.terminal_maximized;
+                                            this.sync_terminal_sizes(w);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(if self.terminal_maximized { "⤓" } else { "⤢" }),
+                            )
                             .child(header_button("terminal-hide", icons::CLOSE).on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|this, _e, w, cx| this.hide_terminal(w, cx)),
+                                cx.listener(|this, _e, w, cx| {
+                                    this.terminal_maximized = false;
+                                    this.hide_terminal(w, cx);
+                                }),
                             )),
                     ),
             )
-            .child(body)
+        } else {
+            panel
+        };
+
+        panel.child(body)
     }
 }
 

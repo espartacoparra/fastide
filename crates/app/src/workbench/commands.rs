@@ -42,6 +42,7 @@ impl Workbench {
             match self.left_panel {
                 LeftPanel::Explorer => "explorer",
                 LeftPanel::Search => "search",
+                LeftPanel::Agents => "agents",
             },
         );
         ctx
@@ -191,6 +192,9 @@ impl Workbench {
                 self.input_focus = InputFocus::GlobalSearch;
                 window.focus(&self.focus_handle, cx);
                 cx.notify();
+            }
+            "workbench.view.agents" => {
+                self.show_agents_panel(cx);
             }
             "workbench.view.scm" => {
                 self.right_open = true;
@@ -619,6 +623,9 @@ impl Workbench {
                     });
                 })
                 .detach();
+            }
+            "git.openGraph" => {
+                self.open_git_graph(window, cx);
             }
             "git.fetch" | "git.pull" | "git.push" | "git.stash" | "git.stashPop" => {
                 self.run_git_remote_op(cmd_id, cx);

@@ -8,10 +8,11 @@ use std::time::Duration;
 use ::commands::CommandRegistry;
 use git::GitRepo;
 use gpui::{
-    div, img, px, rgb, AppContext, ClipboardItem, Context, CursorStyle, Decorations, Entity,
-    FocusHandle, Focusable, Image, ImageFormat, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render, ResizeEdge,
-    ScrollDelta, ScrollEvent, StatefulInteractiveElement, Styled, Window, WindowControlArea,
+    div, img, px, rgb, AnyElement, AppContext, ClipboardItem, Context, CursorStyle, Decorations,
+    Entity, FocusHandle, Focusable, Image, ImageFormat, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render,
+    ResizeEdge, ScrollDelta, ScrollEvent, StatefulInteractiveElement, Styled, Window,
+    WindowControlArea,
 };
 use keymap::{KeyChord, Keymap, KeymapResolver, Preset, ResolveOutcome};
 use lsp_client::{
@@ -21,13 +22,14 @@ use lsp_client::{
 use syntax::DocumentSymbol;
 use terminal::TerminalSession;
 use theme::Theme;
-use workspace::{FileTree, SearchMatch, WorkspaceWatcher};
+use workspace::{AgentHarness, FileTree, RunningAgent, SearchMatch, WorkspaceWatcher};
 
 use crate::editor::{EditorEvent, EditorView};
 use crate::icons;
 use crate::theme::hsla;
 use crate::updater::{self, UpdateCheckOutcome, UpdateInfo, UpdateStatus};
 
+mod agents_panel;
 mod close_confirm;
 mod commands;
 mod lsp;
@@ -54,7 +56,6 @@ const TABS_BAR_HEIGHT: f32 = 35.0;
 const MIN_SIDEBAR_WIDTH: f32 = 150.0;
 const MAX_SIDEBAR_WIDTH: f32 = 520.0;
 const MIN_TERMINAL_HEIGHT: f32 = 112.0;
-const MAX_TERMINAL_HEIGHT: f32 = 520.0;
 const EXPLORER_VISIBLE_ROWS: usize = 45;
 const MAX_LSP_SYNC_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CLOSED_TABS: usize = 50;
@@ -63,6 +64,7 @@ const MAX_CLOSED_TABS: usize = 50;
 enum LeftPanel {
     Explorer,
     Search,
+    Agents,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -475,9 +477,38 @@ pub struct Workbench {
     git_diff: Option<GitDiffView>,
     git_diff_gen: u64,
     diff_open: bool,
+    // Git Graph central view: commit log, selected commit's files, and the selected file's diff
+    git_graph_open: bool,
+    git_graph_loading: bool,
+    git_graph_repo_root: Option<PathBuf>,
+    git_graph_gen: u64,
+    git_graph_commits: Vec<git::GitGraphCommit>,
+    git_graph_selected: Option<usize>,
+    git_graph_detail_gen: u64,
+    git_graph_detail_loading: bool,
+    git_graph_files: Vec<git::CommitFileChange>,
+    git_graph_selected_file: Option<String>,
+    git_graph_diff_rows: Vec<git::DiffRow>,
     git_init_feedback: Option<(String, bool)>,
     git_repo_context_menu: Option<(usize, gpui::Point<gpui::Pixels>)>,
     ignored_git_repos: HashSet<PathBuf>,
+    // Agents sidebar: herdr live workspaces/tabs/agents + fallback local process detection
+    herdr_snapshot: workspace::HerdrSnapshot,
+    selected_herdr_workspace: Option<String>,
+    selected_herdr_pane: Option<String>,
+    herdr_pane_terminals: HashMap<String, usize>,
+    herdr_tui_terminal: Option<usize>,
+    herdr_ws_prompt: Option<TextInputState>,
+    herdr_tab_prompt: Option<(String, TextInputState)>,
+    running_agents: Vec<RunningAgent>,
+    agents_loading: bool,
+    agents_refresh_gen: u64,
+    selected_agent_pid: Option<u32>,
+    preferred_agent_harness: AgentHarness,
+    agent_terminals: HashMap<usize, AgentHarness>,
+    terminal_maximized: bool,
+    left_maximized: bool,
+    right_maximized: bool,
     // Phase 7: LSP clients by language ID
     lsp_clients: HashMap<String, LspClient>,
     lsp_attempted: HashSet<String>,
@@ -898,9 +929,36 @@ impl Workbench {
             git_diff: None,
             git_diff_gen: 0,
             diff_open: false,
+            git_graph_open: false,
+            git_graph_loading: false,
+            git_graph_repo_root: None,
+            git_graph_gen: 0,
+            git_graph_commits: Vec::new(),
+            git_graph_selected: None,
+            git_graph_detail_gen: 0,
+            git_graph_detail_loading: false,
+            git_graph_files: Vec::new(),
+            git_graph_selected_file: None,
+            git_graph_diff_rows: Vec::new(),
             git_init_feedback: None,
             git_repo_context_menu: None,
             ignored_git_repos: saved_session.ignored_git_repos.iter().cloned().collect(),
+            herdr_snapshot: workspace::HerdrSnapshot::default(),
+            selected_herdr_workspace: None,
+            selected_herdr_pane: None,
+            herdr_pane_terminals: HashMap::new(),
+            herdr_tui_terminal: None,
+            herdr_ws_prompt: None,
+            herdr_tab_prompt: None,
+            running_agents: Vec::new(),
+            agents_loading: false,
+            agents_refresh_gen: 0,
+            selected_agent_pid: None,
+            preferred_agent_harness: AgentHarness::Pi,
+            agent_terminals: HashMap::new(),
+            terminal_maximized: false,
+            left_maximized: false,
+            right_maximized: false,
             lsp_clients: HashMap::new(),
             lsp_attempted: HashSet::new(),
             trusted_workspaces: load_trusted_workspaces(),
@@ -1486,6 +1544,7 @@ impl Workbench {
                         staged: false,
                         text,
                     });
+                    wb.close_git_graph();
                     wb.diff_open = true;
                 }
                 cx.notify();
@@ -1784,6 +1843,7 @@ impl Workbench {
             }
             self.active_tab = idx;
             self.diff_open = false;
+            self.close_git_graph();
             self.reveal_in_explorer(&path);
             self.focus_active_editor(window, cx);
             self.refresh_active_editor_decorations(cx);
@@ -1802,6 +1862,7 @@ impl Workbench {
         self.track_editor(editor, cx);
         self.active_tab = self.tabs.len() - 1;
         self.diff_open = false;
+        self.close_git_graph();
         self.reveal_in_explorer(&reveal_path);
         self.focus_active_editor(window, cx);
         self.refresh_active_editor_decorations(cx);
@@ -1817,6 +1878,7 @@ impl Workbench {
         self.track_editor(editor, cx);
         self.active_tab = self.tabs.len() - 1;
         self.diff_open = false;
+        self.close_git_graph();
         self.focus_active_editor(window, cx);
         self.sync_title(window, cx);
         cx.notify();
@@ -1934,6 +1996,7 @@ impl Workbench {
             }
             self.active_tab = idx;
             self.diff_open = false;
+            self.close_git_graph();
             self.focus_active_editor(window, cx);
             self.refresh_active_editor_decorations(cx);
             self.sync_title(window, cx);
@@ -2004,6 +2067,7 @@ impl Workbench {
         self.active_git_repo = 0;
         self.git_diff = None;
         self.diff_open = false;
+        self.close_git_graph();
         self.git_init_feedback = None;
         self.git_repo_context_menu = None;
         self.selected_tree_path = None;
@@ -2015,6 +2079,21 @@ impl Workbench {
         self.active_terminal = 0;
         self.terminal_open = false;
         self.terminal_error = None;
+        self.agent_terminals.clear();
+        self.herdr_snapshot = workspace::HerdrSnapshot::default();
+        self.selected_herdr_workspace = None;
+        self.selected_herdr_pane = None;
+        self.herdr_pane_terminals.clear();
+        self.herdr_tui_terminal = None;
+        self.herdr_ws_prompt = None;
+        self.herdr_tab_prompt = None;
+        self.running_agents.clear();
+        self.selected_agent_pid = None;
+        self.agents_loading = false;
+        self.agents_refresh_gen = self.agents_refresh_gen.wrapping_add(1);
+        self.terminal_maximized = false;
+        self.left_maximized = false;
+        self.right_maximized = false;
 
         self.global_search_query.clear();
         self.global_replace_query.clear();
@@ -2063,6 +2142,9 @@ impl Workbench {
         self.focus_active_editor(window, cx);
         self.sync_title(window, cx);
         self.save_session(cx);
+        if self.left_open && self.left_panel == LeftPanel::Agents {
+            self.refresh_agents(cx);
+        }
         cx.notify();
     }
 
@@ -3000,6 +3082,11 @@ impl Workbench {
             cx.stop_propagation();
             return;
         }
+        if self.herdr_ws_prompt.is_some() || self.herdr_tab_prompt.is_some() {
+            self.handle_herdr_prompt_key(event, window, cx);
+            cx.stop_propagation();
+            return;
+        }
         if self.palette_open {
             self.handle_palette_key(event, window, cx);
             cx.stop_propagation();
@@ -3015,6 +3102,17 @@ impl Workbench {
 
         if self.diff_open && event.keystroke.key == "escape" {
             self.close_git_diff();
+            self.focus_active_editor(window, cx);
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+
+        if self.git_graph_open
+            && event.keystroke.key == "escape"
+            && self.input_focus != InputFocus::Terminal
+        {
+            self.close_git_graph();
             self.focus_active_editor(window, cx);
             cx.notify();
             cx.stop_propagation();
@@ -3063,7 +3161,10 @@ impl Workbench {
         }
 
         // Global Search input focus
-        if self.input_focus == InputFocus::GlobalSearch {
+        if self.left_open
+            && self.left_panel == LeftPanel::Search
+            && self.input_focus == InputFocus::GlobalSearch
+        {
             let outcome = self.global_search_query.handle_key(event, cx);
             match outcome {
                 TextInputOutcome::Escape => {
@@ -3096,7 +3197,10 @@ impl Workbench {
         }
 
         // Global Replace input focus
-        if self.input_focus == InputFocus::GlobalReplace {
+        if self.left_open
+            && self.left_panel == LeftPanel::Search
+            && self.input_focus == InputFocus::GlobalReplace
+        {
             let outcome = self.global_replace_query.handle_key(event, cx);
             match outcome {
                 TextInputOutcome::Escape => {
@@ -3230,21 +3334,35 @@ impl Workbench {
             self.resizing = None;
             return;
         }
+        let vp = window.viewport_size();
+        let max_sidebar_w = (f32::from(vp.width) - 120.0).max(MAX_SIDEBAR_WIDTH);
+        let chrome_h = MENU_BAR_HEIGHT
+            + if self.layout.status_bar {
+                STATUS_BAR_HEIGHT
+            } else {
+                0.0
+            }
+            + 4.0;
+        let max_term_h = (f32::from(vp.height) - chrome_h).max(MIN_TERMINAL_HEIGHT);
         match drag.target {
             ResizeTarget::LeftSidebar => {
                 let delta = f32::from(event.position.x) - drag.start_pos;
-                self.left_width =
-                    (drag.start_size + delta).clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
+                self.left_width = (drag.start_size + delta).clamp(MIN_SIDEBAR_WIDTH, max_sidebar_w);
             }
             ResizeTarget::RightSidebar => {
                 let delta = drag.start_pos - f32::from(event.position.x);
                 self.right_width =
-                    (drag.start_size + delta).clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
+                    (drag.start_size + delta).clamp(MIN_SIDEBAR_WIDTH, max_sidebar_w);
             }
             ResizeTarget::Terminal => {
                 let delta = drag.start_pos - f32::from(event.position.y);
-                self.terminal_height =
-                    (drag.start_size + delta).clamp(MIN_TERMINAL_HEIGHT, MAX_TERMINAL_HEIGHT);
+                let next_h = (drag.start_size + delta).clamp(MIN_TERMINAL_HEIGHT, max_term_h);
+                self.terminal_height = next_h;
+                if next_h >= max_term_h - TABS_BAR_HEIGHT {
+                    self.terminal_maximized = true;
+                } else {
+                    self.terminal_maximized = false;
+                }
                 self.sync_terminal_sizes(window);
             }
         }
@@ -3721,6 +3839,7 @@ impl Workbench {
         let t = &self.theme;
         let explorer_active = self.left_open && self.left_panel == LeftPanel::Explorer;
         let search_active = self.left_open && self.left_panel == LeftPanel::Search;
+        let agents_active = self.left_open && self.left_panel == LeftPanel::Agents;
         let scm_active = self.right_open;
 
         div()
@@ -3736,10 +3855,15 @@ impl Workbench {
                 "ab-explorer",
                 icons::FILES,
                 explorer_active,
-                cx.listener(|this, _e, _w, cx| {
+                cx.listener(|this, _e, w, cx| {
                     if this.left_open && this.left_panel == LeftPanel::Explorer {
                         this.left_open = false;
                     } else {
+                        if this.left_panel == LeftPanel::Agents && this.terminal_maximized {
+                            this.terminal_maximized = false;
+                            this.sync_terminal_sizes(w);
+                            this.focus_active_editor(w, cx);
+                        }
                         this.left_panel = LeftPanel::Explorer;
                         this.left_open = true;
                     }
@@ -3754,6 +3878,10 @@ impl Workbench {
                     if this.left_open && this.left_panel == LeftPanel::Search {
                         this.left_open = false;
                     } else {
+                        if this.left_panel == LeftPanel::Agents && this.terminal_maximized {
+                            this.terminal_maximized = false;
+                            this.sync_terminal_sizes(w);
+                        }
                         this.left_panel = LeftPanel::Search;
                         this.left_open = true;
                         this.input_focus = InputFocus::GlobalSearch;
@@ -3763,12 +3891,34 @@ impl Workbench {
                 }),
             ))
             .child(self.activity_button(
+                "ab-agents",
+                icons::AGENTS,
+                agents_active,
+                cx.listener(|this, _e, w, cx| {
+                    if this.left_open && this.left_panel == LeftPanel::Agents {
+                        this.left_open = false;
+                        if this.terminal_maximized {
+                            this.terminal_maximized = false;
+                            this.sync_terminal_sizes(w);
+                            this.focus_active_editor(w, cx);
+                        }
+                        cx.notify();
+                    } else {
+                        this.show_agents_panel(cx);
+                    }
+                }),
+            ))
+            .child(self.activity_button(
                 "ab-scm",
                 icons::SOURCE_CONTROL,
                 scm_active,
-                cx.listener(|this, _e, _w, cx| {
+                cx.listener(|this, _e, w, cx| {
                     this.right_open = !this.right_open;
                     if this.right_open {
+                        if this.left_panel == LeftPanel::Agents && this.terminal_maximized {
+                            this.terminal_maximized = false;
+                            this.sync_terminal_sizes(w);
+                        }
                         this.refresh_git(cx);
                     }
                     cx.notify();
@@ -3817,11 +3967,15 @@ impl Workbench {
             .child(icons::icon(glyph, 24.0))
     }
 
-    fn render_left_sidebar(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn render_left_sidebar(&self, cx: &Context<Self>) -> AnyElement {
+        if self.left_panel == LeftPanel::Agents {
+            return self.render_agents_sidebar(cx).into_any_element();
+        }
         let t = &self.theme;
         let header = match self.left_panel {
             LeftPanel::Explorer => "EXPLORER",
             LeftPanel::Search => "SEARCH",
+            LeftPanel::Agents => "AGENTS",
         };
 
         let mut content = div()
@@ -4022,6 +4176,8 @@ impl Workbench {
                     content = content.child(tree_list);
                 }
             }
+            // Agents returned early above through `render_agents_sidebar`.
+            LeftPanel::Agents => {}
             LeftPanel::Search => {
                 let focused = self.input_focus == InputFocus::GlobalSearch;
                 let rep_focused = self.input_focus == InputFocus::GlobalReplace;
@@ -4074,6 +4230,7 @@ impl Workbench {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _e, w, cx| {
+                                            cx.stop_propagation();
                                             this.input_focus = InputFocus::GlobalSearch;
                                             w.focus(&this.focus_handle, cx);
                                             cx.notify();
@@ -4142,6 +4299,7 @@ impl Workbench {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _e, w, cx| {
+                                            cx.stop_propagation();
                                             this.input_focus = InputFocus::GlobalReplace;
                                             w.focus(&this.focus_handle, cx);
                                             cx.notify();
@@ -4218,7 +4376,7 @@ impl Workbench {
             }
         }
 
-        content
+        content.into_any_element()
     }
 
     fn render_explorer_toolbar(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -4330,6 +4488,7 @@ impl Workbench {
 
     fn render_tabs_bar(&self, cx: &Context<Self>) -> impl IntoElement {
         let t = &self.theme;
+        let file_tabs: &[Entity<EditorView>] = &self.tabs;
         let mut strip = div()
             .id("tabs-strip")
             .flex_1()
@@ -4352,7 +4511,7 @@ impl Workbench {
                 cx.notify();
             }));
 
-        for (idx, editor) in self.tabs.iter().enumerate() {
+        for (idx, editor) in file_tabs.iter().enumerate() {
             let view = editor.read(cx);
             let active = idx == self.active_tab;
             let title = if view.is_dirty() {
@@ -4463,6 +4622,45 @@ impl Workbench {
                         ),
                 );
             }
+        }
+
+        if self.git_graph_open {
+            strip = strip.child(
+                div()
+                    .id("tab-graph")
+                    .h_full()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .px(px(12.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .cursor(CursorStyle::PointingHand)
+                    .bg(hsla(t.tab_active_bg))
+                    .text_color(hsla(t.tab_active_fg))
+                    .border_t_2()
+                    .border_color(hsla(t.tab_active_top_border))
+                    .border_r_1()
+                    .text_size(px(13.0))
+                    .child("Git Graph")
+                    .child(
+                        div()
+                            .id("tab-graph-close")
+                            .px(px(3.0))
+                            .text_size(px(12.0))
+                            .text_color(hsla(t.muted_fg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _e, w, cx| {
+                                    cx.stop_propagation();
+                                    this.close_git_graph();
+                                    this.focus_active_editor(w, cx);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(icons::icon(icons::CLOSE, 12.0)),
+                    ),
+            );
         }
 
         strip = strip.child(
@@ -4586,6 +4784,7 @@ impl Workbench {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _e, w, cx| {
+                            cx.stop_propagation();
                             this.input_focus = InputFocus::FindQuery;
                             w.focus(&this.focus_handle, cx);
                             cx.notify();
@@ -4727,6 +4926,7 @@ impl Workbench {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _e, w, cx| {
+                                cx.stop_propagation();
                                 this.input_focus = InputFocus::ReplaceQuery;
                                 w.focus(&this.focus_handle, cx);
                                 cx.notify();
@@ -4971,7 +5171,7 @@ impl Render for Workbench {
             .child(self.render_tabs_bar(cx));
 
         // Breadcrumbs bar (file path segments + active cursor diagnostic)
-        if !self.diff_open {
+        if !self.diff_open && !self.git_graph_open {
             if let Some(editor) = self.tabs.get(self.active_tab) {
                 let view = editor.read(cx);
                 let crumb = if let Some(path) = view.file_path() {
@@ -5021,12 +5221,14 @@ impl Render for Workbench {
             }
         }
 
-        if self.find_open && !self.diff_open {
+        if self.find_open && !self.diff_open && !self.git_graph_open {
             center = center.child(self.render_find_bar(cx));
         }
 
         if self.diff_open && self.git_diff.is_some() {
             center = center.child(self.render_diff_editor(cx));
+        } else if self.git_graph_open {
+            center = center.child(self.render_git_graph(cx));
         } else if let Some(active_editor) = self.tabs.get(self.active_tab).cloned() {
             let mut editor_row = div()
                 .flex_1()
@@ -5161,25 +5363,53 @@ impl Render for Workbench {
             );
         }
 
-        if self.terminal_open && self.layout.terminal == TerminalSlot::Bottom {
-            let term_h = self.effective_terminal_height(window);
-            center = center
-                .child(
-                    div()
-                        .id("resize-terminal")
-                        .h(px(4.0))
-                        .w_full()
-                        .flex_shrink_0()
-                        .cursor(CursorStyle::ResizeUpDown)
-                        .bg(hsla(t.panel_border))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, e, _w, cx| {
-                                this.start_resize(ResizeTarget::Terminal, e, cx)
-                            }),
-                        ),
-                )
-                .child(self.render_terminal_panel(Some(term_h), cx));
+        let in_agents_view = self.left_open
+            && self.left_panel == LeftPanel::Agents
+            && !self.diff_open
+            && !self.git_graph_open;
+
+        if in_agents_view {
+            center = div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .bg(hsla(t.panel_bg))
+                .child(self.render_herdr_tabs_bar(cx))
+                .child(self.render_terminal_body_only(cx));
+        } else if self.terminal_open && self.layout.terminal == TerminalSlot::Bottom {
+            if self.terminal_maximized {
+                center = div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .bg(hsla(t.panel_bg))
+                    .child(self.render_terminal_panel(None, cx));
+            } else {
+                let term_h = self.effective_terminal_height(window);
+                center = center
+                    .child(
+                        div()
+                            .id("resize-terminal")
+                            .h(px(4.0))
+                            .w_full()
+                            .flex_shrink_0()
+                            .cursor(CursorStyle::ResizeUpDown)
+                            .bg(hsla(t.panel_border))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, e, _w, cx| {
+                                    this.start_resize(ResizeTarget::Terminal, e, cx)
+                                }),
+                            ),
+                    )
+                    .child(self.render_terminal_panel(Some(term_h), cx));
+            }
         }
 
         let mut body = div()
@@ -5194,17 +5424,18 @@ impl Render for Workbench {
             body = body.child(self.render_activity_bar(cx));
         }
 
-        if self.left_open {
+        let hide_center = (self.left_open && self.left_maximized)
+            || (self.right_open && self.right_maximized);
+
+        if self.left_open && !(self.right_open && self.right_maximized) {
             let left_slot = if self.layout.git == PanelSlot::Left
                 && self.layout.explorer != PanelSlot::Left
             {
                 self.render_right_sidebar(cx)
             } else if self.layout.git == PanelSlot::Left && self.layout.explorer == PanelSlot::Left
             {
-                div()
-                    .w(px(self.left_width))
+                let container = div()
                     .h_full()
-                    .flex_shrink_0()
                     .flex()
                     .flex_col()
                     .overflow_hidden()
@@ -5220,62 +5451,81 @@ impl Render for Workbench {
                             .flex_1()
                             .overflow_hidden()
                             .child(self.render_right_sidebar(cx)),
-                    )
+                    );
+                if self.left_maximized {
+                    container.flex_1().min_w_0()
+                } else {
+                    container.w(px(self.left_width)).flex_shrink_0()
+                }
             } else {
-                div()
-                    .w(px(self.left_width))
+                let container = div()
                     .h_full()
-                    .flex_shrink_0()
                     .overflow_hidden()
-                    .child(self.render_left_sidebar(cx))
+                    .child(self.render_left_sidebar(cx));
+                if self.left_maximized {
+                    container.flex_1().min_w_0()
+                } else {
+                    container.w(px(self.left_width)).flex_shrink_0()
+                }
             };
-            body = body.child(left_slot).child(
-                div()
-                    .id("resize-left")
-                    .w(px(4.0))
-                    .h_full()
-                    .flex_shrink_0()
-                    .cursor(CursorStyle::ResizeLeftRight)
-                    .bg(hsla(t.panel_border))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, e, _w, cx| {
-                            this.start_resize(ResizeTarget::LeftSidebar, e, cx)
-                        }),
-                    ),
-            );
+            body = body.child(left_slot);
+            if !self.left_maximized {
+                body = body.child(
+                    div()
+                        .id("resize-left")
+                        .w(px(4.0))
+                        .h_full()
+                        .flex_shrink_0()
+                        .cursor(CursorStyle::ResizeLeftRight)
+                        .bg(hsla(t.panel_border))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, e, _w, cx| {
+                                this.start_resize(ResizeTarget::LeftSidebar, e, cx)
+                            }),
+                        ),
+                );
+            }
         }
 
-        body = body.child(center);
+        if !hide_center {
+            body = body.child(center);
+        }
 
-        if self.right_open {
+        if self.right_open && !(self.left_open && self.left_maximized) {
             let right_slot = if self.layout.explorer == PanelSlot::Right
                 && self.layout.git != PanelSlot::Right
             {
-                div()
-                    .w(px(self.right_width))
+                let container = div()
                     .h_full()
-                    .flex_shrink_0()
                     .overflow_hidden()
-                    .child(self.render_left_sidebar(cx))
+                    .child(self.render_left_sidebar(cx));
+                if self.right_maximized {
+                    container.flex_1().min_w_0()
+                } else {
+                    container.w(px(self.right_width)).flex_shrink_0()
+                }
             } else if self.layout.terminal == TerminalSlot::Right
                 && self.terminal_open
                 && self.layout.git != PanelSlot::Right
                 && self.layout.explorer != PanelSlot::Right
             {
-                div()
-                    .w(px(self.right_width))
+                let container = div()
                     .h_full()
-                    .flex_shrink_0()
                     .flex()
                     .flex_col()
                     .overflow_hidden()
-                    .child(self.render_terminal_panel(None, cx))
+                    .child(self.render_terminal_panel(None, cx));
+                if self.right_maximized {
+                    container.flex_1().min_w_0()
+                } else {
+                    container.w(px(self.right_width)).flex_shrink_0()
+                }
             } else {
                 self.render_right_sidebar(cx)
             };
-            body = body
-                .child(
+            if !self.right_maximized {
+                body = body.child(
                     div()
                         .id("resize-right")
                         .w(px(4.0))
@@ -5289,8 +5539,9 @@ impl Render for Workbench {
                                 this.start_resize(ResizeTarget::RightSidebar, e, cx)
                             }),
                         ),
-                )
-                .child(right_slot);
+                );
+            }
+            body = body.child(right_slot);
         }
 
         let mut root = div()
@@ -5462,16 +5713,12 @@ fn user_config_path(filename: &str) -> Option<PathBuf> {
 
 fn clamp_terminal_height(requested: f32, viewport_h: f32, status_bar: bool) -> f32 {
     if viewport_h <= 0.0 {
-        return requested.clamp(MIN_TERMINAL_HEIGHT, MAX_TERMINAL_HEIGHT);
+        return requested.max(MIN_TERMINAL_HEIGHT);
     }
     let chrome_h =
         MENU_BAR_HEIGHT + TABS_BAR_HEIGHT + if status_bar { STATUS_BAR_HEIGHT } else { 0.0 } + 4.0;
-    let min_editor_h = 120.0;
-    let max_for_viewport = (viewport_h - chrome_h - min_editor_h).max(MIN_TERMINAL_HEIGHT);
-    requested.clamp(
-        MIN_TERMINAL_HEIGHT,
-        MAX_TERMINAL_HEIGHT.min(max_for_viewport),
-    )
+    let max_for_viewport = (viewport_h - chrome_h).max(MIN_TERMINAL_HEIGHT);
+    requested.clamp(MIN_TERMINAL_HEIGHT, max_for_viewport)
 }
 
 fn resolve_startup_theme(

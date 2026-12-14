@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-use git::{side_by_side_diff, DiffKind, GitEntry, GitRepo, GitStatus};
+use git::{side_by_side_diff, DiffKind, DiffRow, GitEntry, GitGraphCommit, GitRepo, GitStatus};
 use gpui::{
     div, px, rgb, ClipboardItem, Context, CursorStyle, Div, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Pixels, Point,
@@ -419,6 +419,184 @@ pub(super) struct GitDiffView {
     pub text: String,
 }
 
+/// Rows rendered per side-by-side diff before the view reports truncation.
+const MAX_RENDERED_DIFF_ROWS: usize = 1_000;
+/// Commits loaded into the Git Graph view.
+const GIT_GRAPH_COMMIT_LIMIT: usize = 200;
+/// Height of one commit row in the Git Graph list.
+const GIT_GRAPH_ROW_HEIGHT: f32 = 24.0;
+/// Width of one lane column in the Git Graph gutter.
+const GIT_GRAPH_LANE_WIDTH: f32 = 12.0;
+/// Widest gutter drawn; deeper lanes are clipped instead of widening every row.
+const GIT_GRAPH_MAX_LANES: usize = 12;
+/// Height of the commit detail pane under the Git Graph list.
+const GIT_GRAPH_DETAIL_HEIGHT: f32 = 320.0;
+/// Changed files listed for one commit before truncating.
+const GIT_GRAPH_MAX_FILES: usize = 300;
+/// Ref badges drawn per commit row before collapsing into a count.
+const GIT_GRAPH_MAX_REF_BADGES: usize = 3;
+/// Lane colors indexed by graph column, cycling like `git log --graph --color`.
+const GIT_GRAPH_LANE_COLORS: [u32; 8] = [
+    0x75beff, 0x89d185, 0xe2c08d, 0xc586c0, 0x4ec9b0, 0xf48771, 0xdcdcaa, 0x9cdcfe,
+];
+
+/// Number of lane columns the Git Graph gutter needs: the widest prefix, clamped.
+fn git_graph_lane_count(commits: &[GitGraphCommit]) -> usize {
+    commits
+        .iter()
+        .map(|commit| commit.graph_prefix.len() / 2)
+        .max()
+        .unwrap_or(1)
+        .clamp(1, GIT_GRAPH_MAX_LANES)
+}
+
+/// Badge color for one ref decoration: HEAD blue, tags yellow, remotes red, branches green.
+fn git_ref_color(name: &str) -> u32 {
+    if name.starts_with("HEAD") {
+        0x75beff
+    } else if name.starts_with("tag: ") {
+        0xe2c08d
+    } else if name.starts_with("origin/") || name.starts_with("upstream/") {
+        0xf48771
+    } else {
+        0x89d185
+    }
+}
+
+/// Outlined badge for one ref decoration such as `HEAD -> main` or `tag: v1.0`.
+fn git_ref_badge(name: &str) -> Div {
+    let color: gpui::Hsla = rgb(git_ref_color(name)).into();
+    div()
+        .h(px(15.0))
+        .px(px(4.0))
+        .flex()
+        .items_center()
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .border_1()
+        .border_color(color)
+        .text_size(px(10.0))
+        .text_color(color)
+        .child(name.to_string())
+}
+
+/// Appends side-by-side diff rows to `body`, capped at `MAX_RENDERED_DIFF_ROWS`.
+/// Shared by the working-tree diff editor and the Git Graph commit detail pane.
+fn append_diff_rows<E: ParentElement>(mut body: E, rows: &[DiffRow], t: &theme::Theme) -> E {
+    let total_rows = rows.len();
+    for (idx, row) in rows.iter().take(MAX_RENDERED_DIFF_ROWS).enumerate() {
+        if row.kind == DiffKind::Hunk {
+            body = body.child(
+                div()
+                    .id(("diff-hunk", idx))
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(3.0))
+                    .flex_shrink_0()
+                    .bg(rgb(0x1f2d3d))
+                    .border_t_1()
+                    .border_b_1()
+                    .border_color(hsla(t.panel_border))
+                    .text_color(rgb(0x75beff))
+                    .child(row.header.clone()),
+            );
+            continue;
+        }
+
+        let old_no = row
+            .old
+            .as_ref()
+            .map(|c| c.line_no.to_string())
+            .unwrap_or_default();
+        let old_text = row.old.as_ref().map(|c| c.text.clone()).unwrap_or_default();
+        let new_no = row
+            .new
+            .as_ref()
+            .map(|c| c.line_no.to_string())
+            .unwrap_or_default();
+        let new_text = row.new.as_ref().map(|c| c.text.clone()).unwrap_or_default();
+
+        let mut left = div()
+            .flex()
+            .flex_1()
+            .flex_row()
+            .h(px(18.0))
+            .overflow_hidden()
+            .child(
+                div()
+                    .w(px(46.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .justify_end()
+                    .pr(px(6.0))
+                    .border_r_1()
+                    .border_color(hsla(t.panel_border))
+                    .text_color(hsla(t.muted_fg))
+                    .child(old_no),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .overflow_hidden()
+                    .px(px(6.0))
+                    .whitespace_nowrap()
+                    .child(old_text),
+            );
+        if row.kind == DiffKind::Delete {
+            left = left.bg(rgb(0x4b1818));
+        }
+
+        let mut right = div()
+            .flex()
+            .flex_1()
+            .flex_row()
+            .h(px(18.0))
+            .overflow_hidden()
+            .child(
+                div()
+                    .w(px(46.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .justify_end()
+                    .pr(px(6.0))
+                    .border_r_1()
+                    .border_color(hsla(t.panel_border))
+                    .text_color(hsla(t.muted_fg))
+                    .child(new_no),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .overflow_hidden()
+                    .px(px(6.0))
+                    .whitespace_nowrap()
+                    .child(new_text),
+            );
+        if row.kind == DiffKind::Add {
+            right = right.bg(rgb(0x1f3a24));
+        }
+
+        body = body.child(
+            div()
+                .id(("diff-row", idx))
+                .w_full()
+                .flex()
+                .flex_row()
+                .h(px(18.0))
+                .flex_shrink_0()
+                .child(left)
+                .child(div().w(px(2.0)).h_full().flex_shrink_0().bg(rgb(0x525252)))
+                .child(right),
+        );
+    }
+    if total_rows > MAX_RENDERED_DIFF_ROWS {
+        body = body.child(div().p(px(8.0)).text_color(hsla(t.muted_fg)).child(format!(
+            "Diff truncated: showing first {MAX_RENDERED_DIFF_ROWS} of {total_rows} rows."
+        )));
+    }
+    body
+}
+
 fn status_color(code: char) -> u32 {
     match code {
         'M' => 0xe2c08d,
@@ -759,6 +937,7 @@ impl Workbench {
         window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) {
+        self.close_git_graph();
         if let Some(state) = self.git_repos.get_mut(repo_idx) {
             let repo = state.repo.clone();
             let repo_root = repo.root().to_path_buf();
@@ -864,6 +1043,193 @@ impl Workbench {
                     staged,
                     text,
                 });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // ───────────────────────────── git graph ─────────────────────────────
+
+    /// Opens the Git Graph for the active repository, or reloads it when already open.
+    pub(super) fn open_git_graph(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_git_graph_for_repo(self.active_git_repo, window, cx);
+    }
+
+    /// Opens the Git Graph for a specific repository index in `self.git_repos`.
+    pub(super) fn open_git_graph_for_repo(
+        &mut self,
+        repo_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.git_repos.get(repo_idx).is_none() {
+            self.notice = Some("No Git repository open".to_string());
+            cx.notify();
+            return;
+        }
+        self.active_git_repo = repo_idx;
+        self.diff_open = false;
+        self.git_graph_open = true;
+        self.right_maximized = false;
+        self.left_maximized = false;
+        self.terminal_maximized = false;
+        self.load_git_graph(cx);
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    /// Header button: closes the Git Graph when open, otherwise opens it.
+    pub(super) fn toggle_git_graph(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.git_graph_open {
+            self.close_git_graph();
+            self.focus_active_editor(window, cx);
+            cx.notify();
+        } else {
+            self.open_git_graph(window, cx);
+        }
+    }
+
+    /// Hides the Git Graph and drops its commits and diff. In-flight loads are invalidated.
+    pub(super) fn close_git_graph(&mut self) {
+        self.git_graph_open = false;
+        self.git_graph_loading = false;
+        self.git_graph_gen = self.git_graph_gen.wrapping_add(1);
+        self.git_graph_repo_root = None;
+        self.git_graph_commits = Vec::new();
+        self.reset_git_graph_detail();
+    }
+
+    /// Clears the selected commit, its files, and its diff; invalidates in-flight detail loads.
+    fn reset_git_graph_detail(&mut self) {
+        self.git_graph_detail_gen = self.git_graph_detail_gen.wrapping_add(1);
+        self.git_graph_detail_loading = false;
+        self.git_graph_selected = None;
+        self.git_graph_files = Vec::new();
+        self.git_graph_selected_file = None;
+        self.git_graph_diff_rows = Vec::new();
+    }
+
+    /// Repository the Git Graph was opened for, looked up live so a removed repo is never used.
+    fn git_graph_repo(&self) -> Option<GitRepo> {
+        let root = self.git_graph_repo_root.as_deref()?;
+        self.git_repos
+            .iter()
+            .find(|r| r.repo.root() == root)
+            .map(|r| r.repo.clone())
+    }
+
+    /// Loads the newest commits for the Git Graph in the background.
+    pub(super) fn load_git_graph(&mut self, cx: &mut Context<Self>) {
+        let Some(state) = self.git_repos.get(self.active_git_repo) else {
+            return;
+        };
+        let repo = state.repo.clone();
+        self.git_graph_repo_root = Some(repo.root().to_path_buf());
+        self.git_graph_loading = true;
+        self.git_graph_commits = Vec::new();
+        self.reset_git_graph_detail();
+        self.git_graph_gen = self.git_graph_gen.wrapping_add(1);
+        let graph_gen = self.git_graph_gen;
+        let gen = self.workspace_gen;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let commits = cx
+                .background_executor()
+                .spawn(async move { repo.graph_log(GIT_GRAPH_COMMIT_LIMIT) })
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                if wb.workspace_gen != gen || wb.git_graph_gen != graph_gen || !wb.git_graph_open {
+                    return;
+                }
+                wb.git_graph_commits = commits;
+                wb.git_graph_loading = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Selects a commit row, then loads its changed files and the first file's diff.
+    pub(super) fn select_git_graph_commit(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let Some(hash) = self.git_graph_commits.get(idx).map(|c| c.hash.clone()) else {
+            return;
+        };
+        let Some(repo) = self.git_graph_repo() else {
+            return;
+        };
+        self.reset_git_graph_detail();
+        self.git_graph_selected = Some(idx);
+        self.git_graph_detail_loading = true;
+        let detail_gen = self.git_graph_detail_gen;
+        let gen = self.workspace_gen;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let (files, first_diff) = cx
+                .background_executor()
+                .spawn(async move {
+                    let files = repo.commit_files(&hash);
+                    let first_diff = files
+                        .first()
+                        .map(|file| (file.path.clone(), repo.commit_file_diff(&hash, &file.path)));
+                    (files, first_diff)
+                })
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                if wb.workspace_gen != gen
+                    || wb.git_graph_detail_gen != detail_gen
+                    || !wb.git_graph_open
+                {
+                    return;
+                }
+                wb.git_graph_files = files;
+                if let Some((path, rows)) = first_diff {
+                    wb.git_graph_selected_file = Some(path);
+                    wb.git_graph_diff_rows = rows;
+                }
+                wb.git_graph_detail_loading = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Shows the side-by-side diff of one file changed by the selected commit.
+    pub(super) fn select_git_graph_file(&mut self, path: String, cx: &mut Context<Self>) {
+        let Some(hash) = self
+            .git_graph_selected
+            .and_then(|idx| self.git_graph_commits.get(idx))
+            .map(|c| c.hash.clone())
+        else {
+            return;
+        };
+        let Some(repo) = self.git_graph_repo() else {
+            return;
+        };
+        self.git_graph_detail_gen = self.git_graph_detail_gen.wrapping_add(1);
+        self.git_graph_detail_loading = true;
+        self.git_graph_selected_file = Some(path.clone());
+        self.git_graph_diff_rows = Vec::new();
+        let detail_gen = self.git_graph_detail_gen;
+        let gen = self.workspace_gen;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let rows = cx
+                .background_executor()
+                .spawn(async move { repo.commit_file_diff(&hash, &path) })
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                if wb.workspace_gen != gen
+                    || wb.git_graph_detail_gen != detail_gen
+                    || !wb.git_graph_open
+                {
+                    return;
+                }
+                wb.git_graph_diff_rows = rows;
+                wb.git_graph_detail_loading = false;
                 cx.notify();
             });
         })
@@ -1114,123 +1480,8 @@ impl Workbench {
                     .child("No textual changes to show."),
             );
         } else {
-            const MAX_RENDERED_DIFF_ROWS: usize = 1_000;
             let all_rows = side_by_side_diff(&view.text);
-            let total_rows = all_rows.len();
-            for (idx, row) in all_rows
-                .into_iter()
-                .take(MAX_RENDERED_DIFF_ROWS)
-                .enumerate()
-            {
-                if row.kind == DiffKind::Hunk {
-                    body = body.child(
-                        div()
-                            .id(("diff-hunk", idx))
-                            .w_full()
-                            .px(px(10.0))
-                            .py(px(3.0))
-                            .flex_shrink_0()
-                            .bg(rgb(0x1f2d3d))
-                            .border_t_1()
-                            .border_b_1()
-                            .border_color(hsla(t.panel_border))
-                            .text_color(rgb(0x75beff))
-                            .child(row.header),
-                    );
-                    continue;
-                }
-
-                let old_no = row
-                    .old
-                    .as_ref()
-                    .map(|c| c.line_no.to_string())
-                    .unwrap_or_default();
-                let old_text = row.old.as_ref().map(|c| c.text.clone()).unwrap_or_default();
-                let new_no = row
-                    .new
-                    .as_ref()
-                    .map(|c| c.line_no.to_string())
-                    .unwrap_or_default();
-                let new_text = row.new.as_ref().map(|c| c.text.clone()).unwrap_or_default();
-
-                let mut left = div()
-                    .flex()
-                    .flex_1()
-                    .flex_row()
-                    .h(px(18.0))
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .w(px(46.0))
-                            .flex_shrink_0()
-                            .flex()
-                            .justify_end()
-                            .pr(px(6.0))
-                            .border_r_1()
-                            .border_color(hsla(t.panel_border))
-                            .text_color(hsla(t.muted_fg))
-                            .child(old_no),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .overflow_hidden()
-                            .px(px(6.0))
-                            .whitespace_nowrap()
-                            .child(old_text),
-                    );
-                if row.kind == DiffKind::Delete {
-                    left = left.bg(rgb(0x4b1818));
-                }
-
-                let mut right = div()
-                    .flex()
-                    .flex_1()
-                    .flex_row()
-                    .h(px(18.0))
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .w(px(46.0))
-                            .flex_shrink_0()
-                            .flex()
-                            .justify_end()
-                            .pr(px(6.0))
-                            .border_r_1()
-                            .border_color(hsla(t.panel_border))
-                            .text_color(hsla(t.muted_fg))
-                            .child(new_no),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .overflow_hidden()
-                            .px(px(6.0))
-                            .whitespace_nowrap()
-                            .child(new_text),
-                    );
-                if row.kind == DiffKind::Add {
-                    right = right.bg(rgb(0x1f3a24));
-                }
-
-                body = body.child(
-                    div()
-                        .id(("diff-row", idx))
-                        .w_full()
-                        .flex()
-                        .flex_row()
-                        .h(px(18.0))
-                        .flex_shrink_0()
-                        .child(left)
-                        .child(div().w(px(2.0)).h_full().flex_shrink_0().bg(rgb(0x525252)))
-                        .child(right),
-                );
-            }
-            if total_rows > MAX_RENDERED_DIFF_ROWS {
-                body = body.child(div().p(px(8.0)).text_color(hsla(t.muted_fg)).child(format!(
-                    "Diff truncated: showing first {MAX_RENDERED_DIFF_ROWS} of {total_rows} rows."
-                )));
-            }
+            body = append_diff_rows(body, &all_rows, t);
         }
 
         div()
@@ -1328,18 +1579,567 @@ impl Workbench {
             .child(body)
     }
 
+    /// Central Git Graph view: header, lane-graph commit list, and the selected commit's detail.
+    pub(super) fn render_git_graph(&self, cx: &Context<Self>) -> Div {
+        let t = &self.theme;
+        let repo_name = self
+            .git_graph_repo_root
+            .as_deref()
+            .map(|root| {
+                self.git_repos
+                    .iter()
+                    .find(|r| r.repo.root() == root)
+                    .map(|r| r.display_name.clone())
+                    .unwrap_or_else(|| root.display().to_string())
+            })
+            .unwrap_or_default();
+        let count_label = if self.git_graph_loading {
+            "loading\u{2026}".to_string()
+        } else {
+            format!("{} commits", self.git_graph_commits.len())
+        };
+
+        let mut left_header = div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .child("Git Graph");
+
+        if self.git_repos.len() > 1 {
+            for (repo_idx, repo_state) in self.git_repos.iter().enumerate() {
+                let is_active = self.git_graph_repo_root.as_deref()
+                    == Some(repo_state.repo.root())
+                    || (self.git_graph_repo_root.is_none() && repo_idx == self.active_git_repo);
+                left_header = left_header.child(
+                    div()
+                        .id(("git-graph-repo-pill", repo_idx))
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .cursor(CursorStyle::PointingHand)
+                        .bg(if is_active {
+                            hsla(t.palette_selected_bg)
+                        } else {
+                            hsla(t.palette_input_bg)
+                        })
+                        .border_1()
+                        .border_color(if is_active {
+                            hsla(t.tab_active_top_border)
+                        } else {
+                            hsla(t.panel_border)
+                        })
+                        .text_size(px(11.0))
+                        .text_color(if is_active {
+                            hsla(t.tab_active_fg)
+                        } else {
+                            hsla(t.muted_fg)
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _e, w, cx| {
+                                this.open_git_graph_for_repo(repo_idx, w, cx);
+                            }),
+                        )
+                        .child(repo_state.display_name.clone()),
+                );
+            }
+        } else {
+            left_header = left_header.child(div().text_color(hsla(t.muted_fg)).child(repo_name));
+        }
+
+        left_header = left_header.child(
+            div()
+                .text_size(px(11.0))
+                .text_color(hsla(t.muted_fg))
+                .child(count_label),
+        );
+
+        let header = div()
+            .h(px(35.0))
+            .w_full()
+            .px(px(12.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .flex_shrink_0()
+            .bg(hsla(t.tabs_bg))
+            .text_size(px(12.0))
+            .text_color(hsla(t.tab_active_fg))
+            .child(left_header)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .id("git-graph-refresh")
+                            .w(px(22.0))
+                            .h(px(22.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor(CursorStyle::PointingHand)
+                            .text_color(hsla(t.muted_fg))
+                            .hover(|s| s.bg(hsla(t.palette_selected_bg)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _e, _w, cx| this.load_git_graph(cx)),
+                            )
+                            .child(icons::icon(icons::REFRESH, 14.0)),
+                    )
+                    .child(
+                        div()
+                            .id("git-graph-close")
+                            .w(px(22.0))
+                            .h(px(22.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor(CursorStyle::PointingHand)
+                            .text_size(px(14.0))
+                            .text_color(hsla(t.muted_fg))
+                            .hover(|s| s.bg(hsla(t.palette_selected_bg)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _e, w, cx| {
+                                    this.close_git_graph();
+                                    this.focus_active_editor(w, cx);
+                                    cx.notify();
+                                }),
+                            )
+                            .child("×"),
+                    ),
+            );
+
+        let mut list = div()
+            .id("git-graph-list")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .overflow_y_scroll();
+        if self.git_graph_commits.is_empty() {
+            let message = if self.git_graph_loading {
+                "Loading commit history\u{2026}"
+            } else {
+                "No commits in this repository."
+            };
+            list = list.child(
+                div()
+                    .p(px(10.0))
+                    .text_size(px(12.0))
+                    .text_color(hsla(t.muted_fg))
+                    .child(message),
+            );
+        } else {
+            let lanes = git_graph_lane_count(&self.git_graph_commits);
+            for (idx, commit) in self.git_graph_commits.iter().enumerate() {
+                list = list.child(self.git_graph_row(cx, idx, commit, lanes));
+            }
+        }
+
+        let mut view = div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .bg(hsla(t.editor_bg))
+            .child(header)
+            .child(list);
+        if let Some(commit) = self
+            .git_graph_selected
+            .and_then(|idx| self.git_graph_commits.get(idx))
+        {
+            view = view.child(self.git_graph_detail(cx, commit));
+        }
+        view
+    }
+
+    /// One Git Graph row: lane gutter, short hash, ref badges, subject, author, and date.
+    fn git_graph_row(
+        &self,
+        cx: &Context<Self>,
+        idx: usize,
+        commit: &GitGraphCommit,
+        lanes: usize,
+    ) -> impl IntoElement {
+        let t = &self.theme;
+        let selected = self.git_graph_selected == Some(idx);
+        let glyphs: Vec<char> = commit.graph_prefix.chars().collect();
+
+        // Git colors each lane column, so a column keeps one color from top to bottom.
+        let mut gutter = div()
+            .flex()
+            .flex_row()
+            .h_full()
+            .w(px(GIT_GRAPH_LANE_WIDTH * lanes as f32))
+            .flex_shrink_0();
+        for col in 0..lanes {
+            let color = rgb(GIT_GRAPH_LANE_COLORS[col % GIT_GRAPH_LANE_COLORS.len()]);
+            let cell = div()
+                .w(px(GIT_GRAPH_LANE_WIDTH))
+                .h_full()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center();
+            let cell = match glyphs.get(col * 2).copied() {
+                Some('*') => cell.child(div().w(px(8.0)).h(px(8.0)).rounded_full().bg(color)),
+                Some('|') => cell.child(div().w(px(2.0)).h_full().bg(color)),
+                _ => cell,
+            };
+            gutter = gutter.child(cell);
+        }
+
+        let mut refs = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .flex_shrink_0();
+        for name in commit.refs.iter().take(GIT_GRAPH_MAX_REF_BADGES) {
+            refs = refs.child(git_ref_badge(name));
+        }
+        if commit.refs.len() > GIT_GRAPH_MAX_REF_BADGES {
+            refs = refs.child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(hsla(t.muted_fg))
+                    .child(format!("+{}", commit.refs.len() - GIT_GRAPH_MAX_REF_BADGES)),
+            );
+        }
+
+        div()
+            .id(("git-graph-row", idx))
+            .h(px(GIT_GRAPH_ROW_HEIGHT))
+            .w_full()
+            .px(px(8.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .flex_shrink_0()
+            .cursor(CursorStyle::PointingHand)
+            .text_size(px(12.0))
+            .bg(if selected {
+                hsla(t.palette_selected_bg)
+            } else {
+                hsla(t.editor_bg)
+            })
+            .hover(|s| s.bg(hsla(t.current_line_bg)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _e, _w, cx| this.select_git_graph_commit(idx, cx)),
+            )
+            .child(gutter)
+            .child(
+                div()
+                    .w(px(64.0))
+                    .flex_shrink_0()
+                    .overflow_hidden()
+                    .font_family(crate::editor::EditorView::mono_font_family())
+                    .text_size(px(11.0))
+                    .text_color(rgb(0xdcdcaa))
+                    .child(commit.short_hash.clone()),
+            )
+            .child(refs)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_color(hsla(t.editor_fg))
+                    .child(commit.subject.clone()),
+            )
+            .child(
+                div()
+                    .w(px(120.0))
+                    .flex_shrink_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_size(px(11.0))
+                    .text_color(hsla(t.muted_fg))
+                    .child(commit.author.clone()),
+            )
+            .child(
+                div()
+                    .w(px(90.0))
+                    .flex_shrink_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_size(px(11.0))
+                    .text_color(hsla(t.muted_fg))
+                    .child(commit.relative_date.clone()),
+            )
+    }
+
+    /// Lower Git Graph pane: commit header, changed-file list, and the selected file's diff.
+    fn git_graph_detail(&self, cx: &Context<Self>, commit: &GitGraphCommit) -> Div {
+        let t = &self.theme;
+
+        let mut meta = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_size(px(11.0))
+            .child(
+                div()
+                    .font_family(crate::editor::EditorView::mono_font_family())
+                    .text_color(rgb(0xdcdcaa))
+                    .child(commit.short_hash.clone()),
+            )
+            .child(
+                div()
+                    .text_color(hsla(t.muted_fg))
+                    .child(commit.author.clone()),
+            )
+            .child(
+                div()
+                    .text_color(hsla(t.muted_fg))
+                    .child(commit.relative_date.clone()),
+            );
+        for name in commit.refs.iter().take(GIT_GRAPH_MAX_REF_BADGES) {
+            meta = meta.child(git_ref_badge(name));
+        }
+
+        let header = div()
+            .px(px(10.0))
+            .py(px(4.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .flex_shrink_0()
+            .bg(hsla(t.sidebar_bg))
+            .border_t_1()
+            .border_color(hsla(t.panel_border))
+            .child(
+                div()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_size(px(12.0))
+                    .text_color(hsla(t.tab_active_fg))
+                    .child(commit.subject.clone()),
+            )
+            .child(meta);
+
+        let mut files = div()
+            .id("git-graph-files")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .overflow_y_scroll();
+        if self.git_graph_files.is_empty() {
+            files = files.child(
+                div()
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .text_size(px(11.0))
+                    .text_color(hsla(t.muted_fg))
+                    .child("No changed files"),
+            );
+        }
+        for (idx, file) in self
+            .git_graph_files
+            .iter()
+            .take(GIT_GRAPH_MAX_FILES)
+            .enumerate()
+        {
+            let selected = self.git_graph_selected_file.as_deref() == Some(file.path.as_str());
+            let code = file.status.chars().next().unwrap_or('M');
+            let path = file.path.clone();
+            files = files.child(
+                div()
+                    .id(("git-graph-file", idx))
+                    .h(px(22.0))
+                    .px(px(8.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .flex_shrink_0()
+                    .cursor(CursorStyle::PointingHand)
+                    .bg(if selected {
+                        hsla(t.palette_selected_bg)
+                    } else {
+                        hsla(t.sidebar_bg)
+                    })
+                    .hover(|s| s.bg(hsla(t.current_line_bg)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _e, _w, cx| {
+                            this.select_git_graph_file(path.clone(), cx)
+                        }),
+                    )
+                    .child(
+                        div()
+                            .w(px(12.0))
+                            .flex_shrink_0()
+                            .text_size(px(11.0))
+                            .text_color(rgb(status_color(code)))
+                            .child(code.to_string()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(12.0))
+                            .child(file.path.clone()),
+                    ),
+            );
+        }
+        if self.git_graph_files.len() > GIT_GRAPH_MAX_FILES {
+            files = files.child(
+                div()
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .text_size(px(11.0))
+                    .text_color(hsla(t.muted_fg))
+                    .child(format!(
+                        "… and {} more files",
+                        self.git_graph_files.len() - GIT_GRAPH_MAX_FILES
+                    )),
+            );
+        }
+
+        let files_col = div()
+            .w(px(260.0))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .border_r_1()
+            .border_color(hsla(t.panel_border))
+            .bg(hsla(t.sidebar_bg))
+            .child(
+                div()
+                    .h(px(22.0))
+                    .px(px(8.0))
+                    .flex()
+                    .items_center()
+                    .flex_shrink_0()
+                    .text_size(px(10.0))
+                    .text_color(hsla(t.muted_fg))
+                    .child(format!("CHANGED FILES ({})", self.git_graph_files.len())),
+            )
+            .child(files);
+
+        let mut diff_body = div()
+            .id("git-graph-diff")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .overflow_y_scroll()
+            .font_family(crate::editor::EditorView::mono_font_family())
+            .text_size(px(12.0))
+            .text_color(hsla(t.editor_fg));
+        if self.git_graph_detail_loading {
+            diff_body = diff_body.child(
+                div()
+                    .p(px(8.0))
+                    .text_color(hsla(t.muted_fg))
+                    .child("Loading diff…"),
+            );
+        } else if self.git_graph_selected_file.is_none() {
+            diff_body = diff_body.child(
+                div()
+                    .p(px(8.0))
+                    .text_color(hsla(t.muted_fg))
+                    .child("Select a changed file to view its diff."),
+            );
+        } else if self.git_graph_diff_rows.is_empty() {
+            diff_body = diff_body.child(
+                div()
+                    .p(px(8.0))
+                    .text_color(hsla(t.muted_fg))
+                    .child("No textual changes to show."),
+            );
+        } else {
+            diff_body = append_diff_rows(diff_body, &self.git_graph_diff_rows, t);
+        }
+
+        let diff_title = match self.git_graph_selected_file.as_deref() {
+            Some(path) => format!("{path}  ·  parent → {}", commit.short_hash),
+            None => format!("parent → {}", commit.short_hash),
+        };
+        let diff_col = div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(
+                div()
+                    .h(px(22.0))
+                    .px(px(10.0))
+                    .flex()
+                    .items_center()
+                    .flex_shrink_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .bg(hsla(t.tabs_bg))
+                    .border_b_1()
+                    .border_color(hsla(t.panel_border))
+                    .text_size(px(11.0))
+                    .text_color(hsla(t.tab_active_fg))
+                    .child(diff_title),
+            )
+            .child(diff_body);
+
+        div()
+            .h(px(GIT_GRAPH_DETAIL_HEIGHT))
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .bg(hsla(t.editor_bg))
+            .border_t_1()
+            .border_color(hsla(t.panel_border))
+            .child(header)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .overflow_hidden()
+                    .child(files_col)
+                    .child(diff_col),
+            )
+    }
+
     pub(super) fn render_right_sidebar(&self, cx: &Context<Self>) -> Div {
         let t = &self.theme;
-        let mut panel = div()
-            .w(px(self.right_width))
+        let base = div()
             .h_full()
-            .flex_shrink_0()
             .flex()
             .flex_col()
             .bg(hsla(t.sidebar_bg))
             .text_color(hsla(t.sidebar_fg))
-            .overflow_hidden()
-            .child(
+            .overflow_hidden();
+        let base = if self.right_maximized {
+            base.flex_1().min_w_0()
+        } else {
+            base.w(px(self.right_width)).flex_shrink_0()
+        };
+        let mut panel = base.child(
                 div()
                     .h(px(TABS_BAR_HEIGHT))
                     .px(px(12.0))
@@ -1380,6 +2180,25 @@ impl Workbench {
                                     .child(format!("+{hidden_count}"))
                             }))
                             .child(
+                                div()
+                                    .id("git-graph-toggle")
+                                    .px(px(5.0))
+                                    .py(px(2.0))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .text_size(px(10.0))
+                                    .text_color(if self.git_graph_open {
+                                        gpui::Hsla::from(rgb(0x75beff))
+                                    } else {
+                                        hsla(t.sidebar_fg)
+                                    })
+                                    .hover(|s| s.bg(hsla(t.palette_selected_bg)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _e, w, cx| this.toggle_git_graph(w, cx)),
+                                    )
+                                    .child("Graph"),
+                            )
+                            .child(
                                 self.git_icon_button(
                                     "git-refresh",
                                     icons::REFRESH,
@@ -1392,6 +2211,34 @@ impl Workbench {
                                         cx.notify();
                                     }),
                                 ),
+                            )
+                            .child(
+                                div()
+                                    .id("git-maximize")
+                                    .w(px(22.0))
+                                    .h(px(22.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor(CursorStyle::PointingHand)
+                                    .text_size(px(12.0))
+                                    .text_color(if self.right_maximized {
+                                        hsla(t.tab_active_fg)
+                                    } else {
+                                        hsla(t.sidebar_fg)
+                                    })
+                                    .hover(|s| s.bg(hsla(t.palette_selected_bg)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _e, _w, cx| {
+                                            this.right_maximized = !this.right_maximized;
+                                            if this.right_maximized {
+                                                this.left_maximized = false;
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(if self.right_maximized { "⤓" } else { "⤢" }),
                             ),
                     ),
             );
@@ -1525,6 +2372,28 @@ impl Workbench {
                                 .text_size(px(12.0))
                                 .text_color(hsla(t.tab_active_fg))
                                 .child(repo_state.display_name.clone()),
+                        )
+                        .child(
+                            div()
+                                .id(("git-repo-graph", repo_idx))
+                                .flex_shrink_0()
+                                .px(px(4.0))
+                                .py(px(1.0))
+                                .cursor(CursorStyle::PointingHand)
+                                .text_size(px(10.0))
+                                .text_color(hsla(t.muted_fg))
+                                .hover(|s| {
+                                    s.bg(hsla(t.palette_selected_bg))
+                                        .text_color(hsla(t.tab_active_fg))
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _e, w, cx| {
+                                        cx.stop_propagation();
+                                        this.open_git_graph_for_repo(repo_idx, w, cx);
+                                    }),
+                                )
+                                .child("Graph"),
                         )
                         .child(
                             div()
@@ -1783,6 +2652,9 @@ impl Workbench {
             self.git_diff = None;
             self.diff_open = false;
         }
+        if self.git_graph_repo_root.as_deref() == Some(root.as_path()) {
+            self.close_git_graph();
+        }
         if self.active_git_repo >= self.git_repos.len() {
             self.active_git_repo = 0;
         }
@@ -1998,6 +2870,51 @@ impl Workbench {
                         ),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod git_graph_tests {
+    use super::{git_graph_lane_count, git_ref_color, GIT_GRAPH_MAX_LANES};
+    use git::GitGraphCommit;
+
+    fn commit_with_prefix(prefix: &str) -> GitGraphCommit {
+        GitGraphCommit {
+            hash: "a".repeat(40),
+            short_hash: "aaaaaaa".to_string(),
+            parents: Vec::new(),
+            author: "tester".to_string(),
+            relative_date: "now".to_string(),
+            subject: "subject".to_string(),
+            refs: Vec::new(),
+            lane: 0,
+            graph_prefix: prefix.to_string(),
+            color_idx: 0,
+        }
+    }
+
+    #[test]
+    fn lane_count_follows_widest_prefix() {
+        assert_eq!(git_graph_lane_count(&[]), 1);
+        let commits = [commit_with_prefix("* "), commit_with_prefix("| * | ")];
+        assert_eq!(git_graph_lane_count(&commits), 3);
+    }
+
+    #[test]
+    fn lane_count_is_clamped_to_gutter_width() {
+        let wide = "* ".repeat(GIT_GRAPH_MAX_LANES + 5);
+        assert_eq!(
+            git_graph_lane_count(&[commit_with_prefix(&wide)]),
+            GIT_GRAPH_MAX_LANES
+        );
+    }
+
+    #[test]
+    fn ref_badges_are_colored_by_kind() {
+        assert_eq!(git_ref_color("HEAD -> main"), 0x75beff);
+        assert_eq!(git_ref_color("tag: v1.0"), 0xe2c08d);
+        assert_eq!(git_ref_color("origin/main"), 0xf48771);
+        assert_eq!(git_ref_color("feature/graph"), 0x89d185);
     }
 }
 

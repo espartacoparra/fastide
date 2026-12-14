@@ -226,6 +226,7 @@ pub const BUILTIN_COMMANDS: &[CommandMeta] = &[
     CommandMeta::new("workbench.view.explorer", "View", "Show Explorer"),
     CommandMeta::new("workbench.view.search", "View", "Show Search"),
     CommandMeta::new("workbench.view.scm", "View", "Show Source Control"),
+    CommandMeta::new("workbench.view.agents", "View", "Show Agents"),
     // Explorer
     CommandMeta::new("explorer.newFile", "File", "New File in Explorer"),
     CommandMeta::new("explorer.newFolder", "File", "New Folder in Explorer"),
@@ -287,6 +288,7 @@ pub const BUILTIN_COMMANDS: &[CommandMeta] = &[
     CommandMeta::new("errorLens.toggle", "View", "Toggle Error Lens"),
     CommandMeta::new("eslint.restart", "ESLint", "Restart ESLint Server"),
     CommandMeta::new("git.fileHistory", "Git", "File History"),
+    CommandMeta::new("git.openGraph", "Git", "Open Git Graph"),
     CommandMeta::new(
         "workbench.action.selectLayout",
         "View",

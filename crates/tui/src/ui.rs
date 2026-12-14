@@ -1,18 +1,20 @@
 //! Pure, zero-I/O `ratatui` renderer for FastIDE TUI.
 
 use git::updater::UpdateStatus;
-use git::{DiffKind, GutterMark};
+use git::{DiffKind, DiffRow, GutterMark};
 use lsp_client::DiagnosticSeverity;
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 use syntax::{advance_line_state, highlight_line_with_state, LineState};
 
 use crate::app::{
-    ConfirmAction, DraggablePanel, ExplorerPromptKind, FocusPane, MouseDrag, PaletteMode,
-    SidebarTab, TuiApp,
+    agent_strip_text, agents_quick_chips, agents_strip_chips, git_graph_panes,
+    git_graph_window_start, AgentsQuickAction, ConfirmAction, DraggablePanel, ExplorerPromptKind,
+    FocusPane, GitGraphView, MouseDrag, PaletteMode, SidebarTab, TuiApp, AGENTS_LIST_START_ROW,
+    AGENTS_REFRESH_LABEL,
 };
 use crate::layout::{PanelPosition, TerminalPosition};
 use crate::theme_ext::{is_light_theme, rgb, rgb_u32, token_color};
@@ -63,7 +65,12 @@ pub fn draw(frame: &mut Frame, app: &mut TuiApp) {
         && app.layout.explorer != app.layout.git
         && root[1].width >= 72;
 
-    let main_area = if split_panels {
+    let main_area = if app.sidebar_maximized && app.sidebar_open && root[1].width >= 20 {
+        app.layout_rects.sidebar = root[1];
+        app.layout_rects.git_sidebar = Rect::default();
+        draw_sidebar_pane(frame, app, root[1], None);
+        Rect::default()
+    } else if split_panels {
         let max_side = root[1].width.saturating_sub(20) / 2;
         let left_w = app.layout.left_width.min(max_side).max(18);
         let right_w = app.layout.right_width.min(max_side).max(18);
@@ -150,7 +157,7 @@ pub fn draw(frame: &mut Frame, app: &mut TuiApp) {
     };
 
     // Main split: optional Find bar + Editor/Diff + optional Terminal (Bottom or Right)
-    let find_h = if app.find_open && app.diff_view.is_none() {
+    let find_h = if app.find_open && app.diff_view.is_none() && app.git_graph_view.is_none() {
         if app.find_with_replace {
             2
         } else {
@@ -161,7 +168,15 @@ pub fn draw(frame: &mut Frame, app: &mut TuiApp) {
     };
 
     let term_pos = app.layout.terminal_position;
-    if app.terminal_open && term_pos == TerminalPosition::Right && main_area.width >= 44 {
+    if main_area.width == 0 || main_area.height == 0 {
+        app.layout_rects.editor = Rect::default();
+        app.layout_rects.terminal = Rect::default();
+    } else if app.terminal_maximized && app.terminal_open {
+        app.layout_rects.editor = Rect::default();
+        app.layout_rects.terminal = main_area;
+        app.sync_terminal_size();
+        draw_terminal(frame, app, main_area);
+    } else if app.terminal_open && term_pos == TerminalPosition::Right && main_area.width >= 44 {
         let term_w = app.layout.terminal_width.min(main_area.width / 2).max(20);
         let cols = Layout::default()
             .direction(Direction::Horizontal)
@@ -180,7 +195,9 @@ pub fn draw(frame: &mut Frame, app: &mut TuiApp) {
             draw_find_bar(frame, app, editor_rows[0]);
         }
         app.layout_rects.editor = editor_rows[1];
-        if app.diff_view.is_some() {
+        if app.git_graph_view.is_some() {
+            draw_git_graph(frame, app, editor_rows[1]);
+        } else if app.diff_view.is_some() {
             draw_diff_view(frame, app, editor_rows[1]);
         } else {
             draw_editor(frame, app, editor_rows[1]);
@@ -193,12 +210,11 @@ pub fn draw(frame: &mut Frame, app: &mut TuiApp) {
         draw_terminal(frame, app, cols[2]);
     } else {
         let show_term =
-            app.terminal_open && term_pos == TerminalPosition::Bottom && main_area.height >= 9;
+            app.terminal_open && term_pos == TerminalPosition::Bottom && main_area.height >= 5;
         let term_h = if show_term {
             app.layout
                 .terminal_height
-                .min(main_area.height.saturating_sub(3) / 2 + main_area.height / 4)
-                .min(main_area.height.saturating_sub(4))
+                .min(main_area.height.saturating_sub(2))
                 .max(4)
         } else {
             0
@@ -220,7 +236,9 @@ pub fn draw(frame: &mut Frame, app: &mut TuiApp) {
         }
 
         app.layout_rects.editor = main_rows[1];
-        if app.diff_view.is_some() {
+        if app.git_graph_view.is_some() {
+            draw_git_graph(frame, app, main_rows[1]);
+        } else if app.diff_view.is_some() {
             draw_diff_view(frame, app, main_rows[1]);
         } else {
             draw_editor(frame, app, main_rows[1]);
@@ -338,8 +356,16 @@ fn draw_tab_bar(frame: &mut Frame, app: &mut TuiApp, area: Rect) {
         }
     }
 
+    // In Agents mode with Herdr active, show the selected Herdr workspace's tabs in the top bar;
+    // leaving Agents immediately returns to open-file tabs.
+    let herdr_tabs_bar = app.sidebar_open
+        && app.sidebar_tab == SidebarTab::Agents
+        && app.herdr_snapshot.available;
+    let agents_strip = false;
+    let file_tab_count = if herdr_tabs_bar { 0 } else { app.tabs.len() };
+
     let mut used = 0usize;
-    if app.tab_scroll > 0 && avail_w >= 2 {
+    if !agents_strip && app.tab_scroll > 0 && avail_w >= 2 {
         spans.push(Span::styled(
             "‹ ",
             Style::default()
@@ -351,8 +377,9 @@ fn draw_tab_bar(frame: &mut Frame, app: &mut TuiApp, area: Rect) {
     }
 
     let mut rendered_end = app.tab_scroll;
-    for (i, tab) in app.tabs.iter().enumerate().skip(app.tab_scroll) {
-        let is_active = i == app.active_tab && app.diff_view.is_none();
+    for (i, tab) in app.tabs.iter().enumerate().take(file_tab_count).skip(app.tab_scroll) {
+        let is_active =
+            i == app.active_tab && app.diff_view.is_none() && app.git_graph_view.is_none();
         let dirty = if tab.is_dirty() { "● " } else { "" };
         let label = format!(" {dirty}{} ", tab.title());
         let w = label.chars().count();
@@ -379,7 +406,7 @@ fn draw_tab_bar(frame: &mut Frame, app: &mut TuiApp, area: Rect) {
         rendered_end = i + 1;
     }
 
-    if rendered_end < app.tabs.len() && used + 2 <= avail_w {
+    if !agents_strip && rendered_end < app.tabs.len() && used + 2 <= avail_w {
         spans.push(Span::styled(
             " ›",
             Style::default()
@@ -390,8 +417,76 @@ fn draw_tab_bar(frame: &mut Frame, app: &mut TuiApp, area: Rect) {
         used += 2;
     }
 
+    if agents_strip {
+        used += push_agents_strip(&mut spans, app, avail_w.saturating_sub(used), bar_bg);
+    }
+
+    if herdr_tabs_bar {
+        if let Some(ws) = app
+            .herdr_snapshot
+            .workspaces
+            .iter()
+            .find(|w| w.focused)
+            .or_else(|| app.herdr_snapshot.workspaces.first())
+        {
+            let ws_badge = format!(" #{} {} ", ws.number, ws.label);
+            let wb = ws_badge.chars().count();
+            if used + wb <= avail_w {
+                spans.push(Span::styled(
+                    ws_badge,
+                    Style::default()
+                        .fg(rgb(t.tab_active_fg))
+                        .bg(rgb(t.sidebar_bg))
+                        .add_modifier(Modifier::BOLD),
+                ));
+                used += wb;
+            }
+            for tab in app
+                .herdr_snapshot
+                .tabs
+                .iter()
+                .filter(|tab| tab.workspace_id == ws.workspace_id)
+            {
+                let label = format!(" {}. {} ", tab.number, truncate_str(&tab.title, 20));
+                let lw = label.chars().count();
+                if used + lw + 1 > avail_w {
+                    break;
+                }
+                let style = if tab.focused {
+                    Style::default()
+                        .fg(rgb(t.tab_active_fg))
+                        .bg(rgb(t.tab_active_bg))
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                        .fg(rgb(t.tab_inactive_fg))
+                        .bg(rgb(t.tab_inactive_bg))
+                };
+                spans.push(Span::styled(label, style));
+                spans.push(Span::styled(
+                    "│",
+                    Style::default().fg(rgb(t.tab_border)).bg(bar_bg),
+                ));
+                used += lw + 1;
+            }
+        }
+    }
+
     if let Some(diff) = &app.diff_view {
         let label = format!(" Diff: {} ", truncate_str(&diff.title, 28));
+        if used + label.chars().count() <= avail_w {
+            spans.push(Span::styled(
+                label,
+                Style::default()
+                    .fg(rgb(t.tab_active_fg))
+                    .bg(rgb(t.tab_active_bg))
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+    }
+
+    if app.git_graph_view.is_some() && app.diff_view.is_none() {
+        let label = " Git Graph ";
         if used + label.chars().count() <= avail_w {
             spans.push(Span::styled(
                 label,
@@ -432,6 +527,54 @@ fn draw_tab_bar(frame: &mut Frame, app: &mut TuiApp, area: Rect) {
     frame.render_widget(para, area);
 }
 
+/// Running-agent chips for the open-files strip. Returns the columns used.
+fn push_agents_strip<'a>(
+    spans: &mut Vec<Span<'a>>,
+    app: &TuiApp,
+    avail_w: usize,
+    bar_bg: Color,
+) -> usize {
+    let t = &app.theme;
+    if app.running_agents.is_empty() {
+        let hint = if app.agents_loading {
+            "Scanning agents… · [1] Pi  [2] OpenCode  [3] Agy"
+        } else {
+            "No running agents · [1] Pi  [2] OpenCode  [3] Agy"
+        };
+        let text = truncate_str(hint, avail_w);
+        let width = text.chars().count();
+        spans.push(Span::styled(
+            text,
+            Style::default().fg(rgb(t.muted_fg)).bg(bar_bg),
+        ));
+        return width;
+    }
+
+    let mut used = 0usize;
+    for (idx, (_, width)) in agents_strip_chips(&app.running_agents, avail_w)
+        .into_iter()
+        .enumerate()
+    {
+        let style = if idx == app.agents_selected {
+            Style::default()
+                .fg(rgb(t.tab_active_fg))
+                .bg(rgb(t.tab_active_bg))
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+                .fg(rgb(t.tab_inactive_fg))
+                .bg(rgb(t.tab_inactive_bg))
+        };
+        spans.push(Span::styled(agent_strip_text(&app.running_agents[idx]), style));
+        spans.push(Span::styled(
+            "│",
+            Style::default().fg(rgb(t.tab_border)).bg(bar_bg),
+        ));
+        used += width + 1;
+    }
+    used
+}
+
 fn draw_sidebar_pane(frame: &mut Frame, app: &TuiApp, area: Rect, forced_tab: Option<SidebarTab>) {
     let t = &app.theme;
     let bg = rgb(t.sidebar_bg);
@@ -440,14 +583,13 @@ fn draw_sidebar_pane(frame: &mut Frame, app: &TuiApp, area: Rect, forced_tab: Op
     let sel_bg = rgb(t.palette_selected_bg);
     let active_tab = match forced_tab {
         Some(SidebarTab::Git) => SidebarTab::Git,
-        Some(SidebarTab::Explorer) => {
-            if app.sidebar_tab == SidebarTab::Search {
-                SidebarTab::Search
-            } else {
-                SidebarTab::Explorer
-            }
-        }
+        Some(SidebarTab::Explorer) => match app.sidebar_tab {
+            SidebarTab::Search => SidebarTab::Search,
+            SidebarTab::Agents => SidebarTab::Agents,
+            _ => SidebarTab::Explorer,
+        },
         Some(SidebarTab::Search) => SidebarTab::Search,
+        Some(SidebarTab::Agents) => SidebarTab::Agents,
         None => app.sidebar_tab,
     };
     let focused = matches!(
@@ -465,12 +607,14 @@ fn draw_sidebar_pane(frame: &mut Frame, app: &TuiApp, area: Rect, forced_tab: Op
         .split(area);
 
     // Compact 1-row sidebar tab header
-    let header_spans = match forced_tab {
+    let mut header_spans = match forced_tab {
         Some(SidebarTab::Git) => vec![sidebar_tab_span(" GIT ", true, t, focused)],
         Some(SidebarTab::Explorer) => vec![
             sidebar_tab_span(" FILES ", active_tab == SidebarTab::Explorer, t, focused),
             Span::styled(" ", Style::default().bg(bg)),
             sidebar_tab_span(" SEARCH ", active_tab == SidebarTab::Search, t, focused),
+            Span::styled(" ", Style::default().bg(bg)),
+            sidebar_tab_span(" AGENTS ", active_tab == SidebarTab::Agents, t, focused),
         ],
         _ => vec![
             sidebar_tab_span(" FILES ", active_tab == SidebarTab::Explorer, t, focused),
@@ -478,8 +622,16 @@ fn draw_sidebar_pane(frame: &mut Frame, app: &TuiApp, area: Rect, forced_tab: Op
             sidebar_tab_span(" SEARCH ", active_tab == SidebarTab::Search, t, focused),
             Span::styled(" ", Style::default().bg(bg)),
             sidebar_tab_span(" GIT ", active_tab == SidebarTab::Git, t, focused),
+            Span::styled(" ", Style::default().bg(bg)),
+            sidebar_tab_span(" AGENTS ", active_tab == SidebarTab::Agents, t, focused),
         ],
     };
+    if active_tab == SidebarTab::Git {
+        header_spans.push(Span::styled(
+            " [G] Graph",
+            Style::default().fg(muted).bg(bg),
+        ));
+    }
     frame.render_widget(
         Paragraph::new(Line::from(header_spans)).style(Style::default().bg(bg)),
         rows[0],
@@ -538,7 +690,7 @@ fn draw_sidebar_pane(frame: &mut Frame, app: &TuiApp, area: Rect, forced_tab: Op
                     ExplorerPromptKind::NewFolder { .. } => "New dir: ",
                     ExplorerPromptKind::Rename { .. } => "Rename: ",
                 };
-                let text = pad_or_truncate(&format!(" {label}{}", prompt.value), w);
+                let text = pad_or_truncate(&format!(" {label}{}", prompt.value.as_str()), w);
                 lines.push(Line::from(Span::styled(
                     text,
                     Style::default()
@@ -546,7 +698,7 @@ fn draw_sidebar_pane(frame: &mut Frame, app: &TuiApp, area: Rect, forced_tab: Op
                         .bg(rgb(t.palette_input_bg)),
                 )));
                 let cx = body.x
-                    + (1 + label.len() + prompt.value.chars().count()).min(w.saturating_sub(1))
+                    + (1 + label.len() + prompt.value.cursor_chars()).min(w.saturating_sub(1))
                         as u16;
                 let cy = body.y + lines.len().saturating_sub(1) as u16;
                 frame.set_cursor_position(Position::new(cx, cy));
@@ -557,7 +709,8 @@ fn draw_sidebar_pane(frame: &mut Frame, app: &TuiApp, area: Rect, forced_tab: Op
         SidebarTab::Search => {
             let mut lines: Vec<Line> = Vec::new();
             let input_prefix = " / ";
-            let input_text = pad_or_truncate(&format!("{input_prefix}{}", app.search_query), w);
+            let input_text =
+                pad_or_truncate(&format!("{input_prefix}{}", app.search_query.as_str()), w);
             let input_style = if app.focus == FocusPane::SearchInput {
                 Style::default()
                     .fg(rgb(t.tab_active_fg))
@@ -569,7 +722,7 @@ fn draw_sidebar_pane(frame: &mut Frame, app: &TuiApp, area: Rect, forced_tab: Op
 
             if app.focus == FocusPane::SearchInput {
                 let cx = body.x
-                    + (input_prefix.len() + app.search_query.chars().count())
+                    + (input_prefix.len() + app.search_query.cursor_chars())
                         .min(w.saturating_sub(1)) as u16;
                 frame.set_cursor_position(Position::new(cx, body.y));
             }
@@ -949,7 +1102,266 @@ fn draw_sidebar_pane(frame: &mut Frame, app: &TuiApp, area: Rect, forced_tab: Op
             }
             frame.render_widget(Paragraph::new(lines).style(Style::default().bg(bg)), body);
         }
+        SidebarTab::Agents => draw_agents_sidebar(frame, app, body, focused),
     }
+}
+
+/// Agents sidebar body: harness launch chips, refresh and status, then the running-agent list.
+fn draw_agents_sidebar(frame: &mut Frame, app: &TuiApp, body: Rect, focused: bool) {
+    let t = &app.theme;
+    let bg = rgb(t.sidebar_bg);
+    let fg = rgb(t.sidebar_fg);
+    let muted = rgb(t.muted_fg);
+    let accent = rgb(t.tab_active_top_border);
+    let active_fg = rgb(t.tab_active_fg);
+    let sel_bg = rgb(t.palette_selected_bg);
+    let row_bg = rgb(t.current_line_bg);
+    let w = body.width as usize;
+    let mut lines: Vec<Line> = Vec::new();
+
+    // Row 0: harness chips; the preferred harness is highlighted.
+    let mut launch_spans: Vec<Span> = Vec::new();
+    let mut col = 0usize;
+    for (row, start, label, action) in agents_quick_chips() {
+        if row != 0 {
+            continue;
+        }
+        if start > col {
+            launch_spans.push(Span::styled(" ".repeat(start - col), Style::default().bg(bg)));
+        }
+        let style = match action {
+            AgentsQuickAction::Launch(harness) if harness == app.preferred_agent_harness => {
+                Style::default()
+                    .fg(active_fg)
+                    .bg(row_bg)
+                    .add_modifier(Modifier::BOLD)
+            }
+            _ => Style::default().fg(fg).bg(bg),
+        };
+        launch_spans.push(Span::styled(label, style));
+        col = start + label.chars().count();
+    }
+    if col < w {
+        launch_spans.push(Span::styled(" ".repeat(w - col), Style::default().bg(bg)));
+    }
+    lines.push(Line::from(launch_spans));
+
+    // Row 1: [h] Herdr, refresh chip, then the herdr/local scan status.
+    let herdr_ok = app.herdr_snapshot.available;
+    let total = if herdr_ok {
+        app.herdr_snapshot.agents.len()
+    } else {
+        app.running_agents.len()
+    };
+    let loading_tag = if app.agents_loading { " · syncing…" } else { "" };
+    let status = if herdr_ok {
+        format!(" [h]Herdr · {total} live{loading_tag}")
+    } else {
+        format!(" [h]Herdr · {total} local{loading_tag}")
+    };
+    let refresh_w = AGENTS_REFRESH_LABEL.chars().count() + 1;
+    lines.push(Line::from(vec![
+        Span::styled(" ", Style::default().bg(bg)),
+        Span::styled(
+            AGENTS_REFRESH_LABEL,
+            Style::default().fg(muted).bg(bg).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            pad_or_truncate(&status, w.saturating_sub(refresh_w)),
+            Style::default().fg(fg).bg(bg),
+        ),
+    ]));
+
+    // Rows from AGENTS_LIST_START_ROW on: Herdr workspaces/tabs + ALL live agents (or fallback local processes).
+    let visible = (body.height as usize).saturating_sub(AGENTS_LIST_START_ROW).max(1);
+    if herdr_ok {
+        if let Some(ws) = app
+            .herdr_snapshot
+            .workspaces
+            .iter()
+            .find(|w| w.focused)
+            .or_else(|| app.herdr_snapshot.workspaces.first())
+        {
+            let ws_tabs: Vec<&workspace::HerdrTab> = app
+                .herdr_snapshot
+                .tabs
+                .iter()
+                .filter(|tab| tab.workspace_id == ws.workspace_id)
+                .collect();
+            let ws_header = format!(" [w] WS #{}: {} ({}t)", ws.number, ws.label, ws_tabs.len());
+            lines.push(Line::from(Span::styled(
+                pad_or_truncate(&ws_header, w),
+                Style::default()
+                    .fg(accent)
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            for tab in ws_tabs.iter().take(4) {
+                let marker = if tab.focused { "▸" } else { " " };
+                let tab_line = format!(" {marker}{}. {}", tab.number, tab.title);
+                lines.push(Line::from(Span::styled(
+                    pad_or_truncate(&tab_line, w),
+                    Style::default()
+                        .fg(if tab.focused { active_fg } else { muted })
+                        .bg(bg),
+                )));
+            }
+        }
+        if app.herdr_snapshot.agents.is_empty() {
+            lines.push(Line::from(Span::styled(
+                " No live herdr agents",
+                Style::default().fg(muted).bg(bg),
+            )));
+            lines.push(Line::from(Span::styled(
+                " Press h for Herdr or 1-3",
+                Style::default().fg(muted).bg(bg),
+            )));
+        } else {
+            let start = app.agents_scroll.min(total.saturating_sub(visible));
+            for (idx, agent) in app
+                .herdr_snapshot
+                .agents
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(visible)
+            {
+                let is_sel = idx == app.agents_selected;
+                let line_bg = if is_sel && focused {
+                    sel_bg
+                } else if is_sel {
+                    row_bg
+                } else {
+                    bg
+                };
+                let name_fg = if is_sel && focused { active_fg } else { fg };
+                let st_color = match agent.status {
+                    workspace::HerdrAgentStatus::Working => Color::Cyan,
+                    workspace::HerdrAgentStatus::Blocked => Color::Yellow,
+                    workspace::HerdrAgentStatus::Done => Color::Green,
+                    workspace::HerdrAgentStatus::Idle => accent,
+                    workspace::HerdrAgentStatus::Unknown => muted,
+                };
+                let prefix = format!(" {} [{}] ", agent.status.icon(), agent.agent);
+                let label = format!("{} ", agent.title);
+                let pane = format!("{} ", agent.pane_id);
+                let ws_tag = if agent.workspace_match { "[ws] " } else { "" };
+                let fixed_w = prefix.chars().count()
+                    + label.chars().count()
+                    + pane.chars().count()
+                    + ws_tag.chars().count();
+                let mut row_spans = vec![
+                    Span::styled(
+                        prefix,
+                        Style::default()
+                            .fg(st_color)
+                            .bg(line_bg)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(label, Style::default().fg(name_fg).bg(line_bg)),
+                    Span::styled(pane, Style::default().fg(muted).bg(line_bg)),
+                ];
+                if !ws_tag.is_empty() {
+                    row_spans.push(Span::styled(
+                        ws_tag,
+                        Style::default().fg(accent).bg(line_bg),
+                    ));
+                }
+                if fixed_w < w {
+                    row_spans.push(Span::styled(
+                        " ".repeat(w - fixed_w),
+                        Style::default().bg(line_bg),
+                    ));
+                }
+                lines.push(Line::from(row_spans));
+            }
+        }
+    } else if app.running_agents.is_empty() {
+        let (first, second) = if app.agents_loading {
+            (" Syncing with herdr…", "")
+        } else {
+            (" Herdr not active", " Press h for Herdr or 1-3")
+        };
+        lines.push(Line::from(Span::styled(first, Style::default().fg(muted).bg(bg))));
+        if !second.is_empty() {
+            lines.push(Line::from(Span::styled(second, Style::default().fg(muted).bg(bg))));
+        }
+    } else {
+        let start = app.agents_scroll.min(total.saturating_sub(visible));
+        for (idx, agent) in app.running_agents.iter().enumerate().skip(start).take(visible) {
+            let is_sel = idx == app.agents_selected;
+            let line_bg = if is_sel && focused {
+                sel_bg
+            } else if is_sel {
+                row_bg
+            } else {
+                bg
+            };
+            let name_fg = if is_sel && focused { active_fg } else { fg };
+            let badge = format!(" [{}] ", agent.harness.badge());
+            let name = format!("{} ", agent.name);
+            let pid = format!("#{} ", agent.pid);
+            let ws_tag = if agent.workspace_match { "[ws] " } else { "" };
+            let fixed_w = badge.chars().count()
+                + name.chars().count()
+                + pid.chars().count()
+                + ws_tag.chars().count();
+            let location = agent
+                .cwd
+                .as_ref()
+                .map(|cwd| cwd.display().to_string())
+                .unwrap_or_else(|| agent.command_line.clone());
+            let detail = truncate_middle(&location, w.saturating_sub(fixed_w));
+            let used = fixed_w + detail.chars().count();
+
+            let mut spans = vec![
+                Span::styled(
+                    badge,
+                    Style::default()
+                        .fg(accent)
+                        .bg(line_bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    name,
+                    Style::default().fg(name_fg).bg(line_bg).add_modifier(if is_sel {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+                ),
+                Span::styled(pid, Style::default().fg(muted).bg(line_bg)),
+            ];
+            if agent.workspace_match {
+                spans.push(Span::styled(ws_tag, Style::default().fg(accent).bg(line_bg)));
+            }
+            spans.push(Span::styled(detail, Style::default().fg(muted).bg(line_bg)));
+            spans.push(Span::styled(
+                " ".repeat(w.saturating_sub(used)),
+                Style::default().bg(line_bg),
+            ));
+            lines.push(Line::from(spans));
+        }
+    }
+
+    frame.render_widget(Paragraph::new(lines).style(Style::default().bg(bg)), body);
+}
+
+/// Shortens `s` to `max_chars` by eliding the middle, keeping both ends (paths read best this way).
+fn truncate_middle(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s.to_string();
+    }
+    if max_chars <= 1 {
+        return truncate_str(s, max_chars);
+    }
+    let keep = max_chars - 1;
+    let tail = keep / 2;
+    let head = keep - tail;
+    let head_text: String = s.chars().take(head).collect();
+    let tail_text: String = s.chars().skip(count - tail).collect();
+    format!("{head_text}…{tail_text}")
 }
 
 fn git_status_color(code: char, staged: bool) -> ratatui::style::Color {
@@ -1007,7 +1419,7 @@ fn draw_find_bar(frame: &mut Frame, app: &TuiApp, area: Rect) {
     let mut lines = vec![Line::from(vec![
         Span::styled(find_prefix, Style::default().fg(muted).bg(bg)),
         Span::styled(
-            app.find_query.clone(),
+            app.find_query.as_str().to_string(),
             Style::default()
                 .fg(fg)
                 .bg(if app.focus == FocusPane::FindInput {
@@ -1024,7 +1436,7 @@ fn draw_find_bar(frame: &mut Frame, app: &TuiApp, area: Rect) {
         lines.push(Line::from(vec![
             Span::styled(rep_prefix, Style::default().fg(muted).bg(bg)),
             Span::styled(
-                app.replace_query.clone(),
+                app.replace_query.as_str().to_string(),
                 Style::default()
                     .fg(fg)
                     .bg(if app.focus == FocusPane::ReplaceInput {
@@ -1044,12 +1456,12 @@ fn draw_find_bar(frame: &mut Frame, app: &TuiApp, area: Rect) {
 
     if app.focus == FocusPane::FindInput {
         let cx = area.x
-            + (find_prefix.len() + app.find_query.chars().count())
+            + (find_prefix.len() + app.find_query.cursor_chars())
                 .min(area.width.saturating_sub(1) as usize) as u16;
         frame.set_cursor_position(Position::new(cx, area.y));
     } else if app.focus == FocusPane::ReplaceInput && area.height >= 2 {
         let cx = area.x
-            + (10 + app.replace_query.chars().count()).min(area.width.saturating_sub(1) as usize)
+            + (10 + app.replace_query.cursor_chars()).min(area.width.saturating_sub(1) as usize)
                 as u16;
         frame.set_cursor_position(Position::new(cx, area.y + 1));
     }
@@ -1297,51 +1709,50 @@ fn draw_editor(frame: &mut Frame, app: &TuiApp, area: Rect) {
     }
 }
 
+/// Colors shared by the unified diff body and the Git Graph diff pane.
+#[derive(Debug, Clone, Copy)]
+struct DiffColors {
+    bg: Color,
+    fg: Color,
+    muted: Color,
+    border: Color,
+    del_bg: Color,
+    del_fg: Color,
+    add_bg: Color,
+    add_fg: Color,
+    hunk_bg: Color,
+    hunk_fg: Color,
+    empty_bg: Color,
+}
+
+fn diff_colors(app: &TuiApp) -> DiffColors {
+    let t = &app.theme;
+    let light = is_light_theme(t);
+    let pick = |light_hex: u32, dark_hex: u32| rgb_u32(if light { light_hex } else { dark_hex });
+    DiffColors {
+        bg: rgb(t.editor_bg),
+        fg: rgb(t.editor_fg),
+        muted: rgb(t.muted_fg),
+        border: rgb(t.panel_border),
+        del_bg: pick(0xffeef0, 0x3a1d1d),
+        del_fg: pick(0x9e1c23, 0xf8b4b4),
+        add_bg: pick(0xe6ffed, 0x1b3324),
+        add_fg: pick(0x165b33, 0xa7f3d0),
+        hunk_bg: pick(0xddf4ff, 0x1f2d3d),
+        hunk_fg: pick(0x0969da, 0x75beff),
+        empty_bg: rgb(t.sidebar_bg),
+    }
+}
+
 fn draw_diff_view(frame: &mut Frame, app: &TuiApp, area: Rect) {
     let t = &app.theme;
-    let bg = rgb(t.editor_bg);
-    let fg = rgb(t.editor_fg);
-    let muted = rgb(t.muted_fg);
-    let border = rgb(t.panel_border);
-    let light = is_light_theme(t);
     let Some(diff) = &app.diff_view else {
         return;
     };
     if area.height == 0 || area.width < 10 {
         return;
     }
-
-    let del_bg = if light {
-        rgb_u32(0xffeef0)
-    } else {
-        rgb_u32(0x3a1d1d)
-    };
-    let del_fg = if light {
-        rgb_u32(0x9e1c23)
-    } else {
-        rgb_u32(0xf8b4b4)
-    };
-    let add_bg = if light {
-        rgb_u32(0xe6ffed)
-    } else {
-        rgb_u32(0x1b3324)
-    };
-    let add_fg = if light {
-        rgb_u32(0x165b33)
-    } else {
-        rgb_u32(0xa7f3d0)
-    };
-    let hunk_bg = if light {
-        rgb_u32(0xddf4ff)
-    } else {
-        rgb_u32(0x1f2d3d)
-    };
-    let hunk_fg = if light {
-        rgb_u32(0x0969da)
-    } else {
-        rgb_u32(0x75beff)
-    };
-    let empty_bg = rgb(t.sidebar_bg);
+    let colors = diff_colors(app);
 
     let total_w = area.width as usize;
     let side_by_side = total_w >= 48;
@@ -1353,7 +1764,6 @@ fn draw_diff_view(frame: &mut Frame, app: &TuiApp, area: Rect) {
         .fg(rgb(t.tab_active_fg))
         .bg(header_bg)
         .add_modifier(Modifier::BOLD);
-    let sep_style = Style::default().fg(border).bg(bg);
 
     let mut lines: Vec<Line> = Vec::with_capacity(area.height as usize);
     let right_title = if diff.staged {
@@ -1372,7 +1782,7 @@ fn draw_diff_view(frame: &mut Frame, app: &TuiApp, area: Rect) {
     if side_by_side {
         lines.push(Line::from(vec![
             Span::styled(pad_or_truncate(&left_title, left_w), header_style),
-            Span::styled("│", Style::default().fg(border).bg(header_bg)),
+            Span::styled("│", Style::default().fg(colors.border).bg(header_bg)),
             Span::styled(pad_or_truncate(&right_title, right_w), header_style),
         ]));
     } else {
@@ -1383,95 +1793,424 @@ fn draw_diff_view(frame: &mut Frame, app: &TuiApp, area: Rect) {
     }
 
     let body_h = area.height.saturating_sub(1) as usize;
-    if diff.rows.is_empty() {
-        lines.push(Line::from(Span::styled(
+    lines.extend(diff_body_lines(
+        &diff.rows,
+        diff.scroll,
+        body_h,
+        total_w,
+        &colors,
+    ));
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::default().bg(colors.bg)),
+        area,
+    );
+}
+
+/// Side-by-side rows for a diff body starting at `scroll` (unified when narrower than 48 columns).
+fn diff_body_lines(
+    rows: &[DiffRow],
+    scroll: usize,
+    height: usize,
+    total_w: usize,
+    colors: &DiffColors,
+) -> Vec<Line<'static>> {
+    let c = *colors;
+    if rows.is_empty() {
+        return vec![Line::from(Span::styled(
             pad_or_truncate(" No textual changes to show.", total_w),
+            Style::default().fg(c.muted).bg(c.bg),
+        ))];
+    }
+
+    let side_by_side = total_w >= 48;
+    let left_w = total_w.saturating_sub(1) / 2;
+    let right_w = total_w.saturating_sub(1).saturating_sub(left_w);
+    let sep_style = Style::default().fg(c.border).bg(c.bg);
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(height.min(rows.len()));
+
+    for row in rows.iter().skip(scroll).take(height) {
+        if row.kind == DiffKind::Hunk {
+            lines.push(Line::from(Span::styled(
+                pad_or_truncate(&format!(" {}", row.header), total_w),
+                Style::default()
+                    .fg(c.hunk_fg)
+                    .bg(c.hunk_bg)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            continue;
+        }
+
+        if side_by_side {
+            let left_changed = row.old.is_some() && row.kind != DiffKind::Context;
+            let right_changed = row.new.is_some() && row.kind != DiffKind::Context;
+
+            let (l_txt, l_style) = match &row.old {
+                Some(cell) => {
+                    let clean = cell.text.replace('\t', "    ");
+                    let raw = format!("{:>4} {clean}", cell.line_no);
+                    let st = if left_changed {
+                        Style::default().fg(c.del_fg).bg(c.del_bg)
+                    } else {
+                        Style::default().fg(c.fg).bg(c.bg)
+                    };
+                    (pad_or_truncate(&raw, left_w), st)
+                }
+                None => (" ".repeat(left_w), Style::default().bg(c.empty_bg)),
+            };
+
+            let (r_txt, r_style) = match &row.new {
+                Some(cell) => {
+                    let clean = cell.text.replace('\t', "    ");
+                    let raw = format!("{:>4} {clean}", cell.line_no);
+                    let st = if right_changed {
+                        Style::default().fg(c.add_fg).bg(c.add_bg)
+                    } else {
+                        Style::default().fg(c.fg).bg(c.bg)
+                    };
+                    (pad_or_truncate(&raw, right_w), st)
+                }
+                None => (" ".repeat(right_w), Style::default().bg(c.empty_bg)),
+            };
+
+            lines.push(Line::from(vec![
+                Span::styled(l_txt, l_style),
+                Span::styled("│", sep_style),
+                Span::styled(r_txt, r_style),
+            ]));
+        } else {
+            // Narrow terminal fallback: unified single-column view.
+            let (prefix, text, style) = match (&row.old, &row.new, row.kind) {
+                (Some(old), None, _) => (
+                    "-",
+                    old.text.replace('\t', "    "),
+                    Style::default().fg(c.del_fg).bg(c.del_bg),
+                ),
+                (None, Some(new), _) => (
+                    "+",
+                    new.text.replace('\t', "    "),
+                    Style::default().fg(c.add_fg).bg(c.add_bg),
+                ),
+                (Some(_), Some(new), DiffKind::Context) => (
+                    " ",
+                    new.text.replace('\t', "    "),
+                    Style::default().fg(c.fg).bg(c.bg),
+                ),
+                (_, Some(new), _) => (
+                    "+",
+                    new.text.replace('\t', "    "),
+                    Style::default().fg(c.add_fg).bg(c.add_bg),
+                ),
+                _ => (" ", String::new(), Style::default().fg(c.fg).bg(c.bg)),
+            };
+            lines.push(Line::from(Span::styled(
+                pad_or_truncate(&format!("{prefix}{text}"), total_w),
+                style,
+            )));
+        }
+    }
+    lines
+}
+
+/// Lane colors for Git Graph commit dots, indexed by `GitGraphCommit::color_idx`.
+const GIT_GRAPH_LANE_COLORS: [u32; 6] = [
+    0x569cd6, 0x4ec9b0, 0xc586c0, 0xdcdcaa, 0xce9178, 0x9cdcfe,
+];
+/// Columns kept for the subject before ref badges are dropped.
+const GIT_GRAPH_MIN_SUBJECT_W: usize = 14;
+/// Width of the author and date column; narrower rows omit it.
+const GIT_GRAPH_META_W: usize = 30;
+
+/// Git Graph in the central area: commit list on top, changed files and diff below once loaded.
+fn draw_git_graph(frame: &mut Frame, app: &TuiApp, area: Rect) {
+    let Some(view) = &app.git_graph_view else {
+        return;
+    };
+    if area.height == 0 || area.width < 10 {
+        return;
+    }
+    let t = &app.theme;
+    let bg = rgb(t.editor_bg);
+    let muted = rgb(t.muted_fg);
+    let accent = rgb(t.tab_active_fg);
+    let header_bg = rgb(t.tabs_bg);
+    let sel_bg = rgb(t.palette_selected_bg);
+    let focus_sel_bg = rgb(t.current_line_bg);
+    let w = area.width as usize;
+    let panes = git_graph_panes(area, !view.files.is_empty());
+
+    let repo_tag = if view.repo_name.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", view.repo_name)
+    };
+    let repo_hint = if app.git_repos.len() > 1 {
+        "  r repo"
+    } else {
+        ""
+    };
+    let focus_tag = if view.focus_diff { "diff" } else { "commits" };
+    let header = format!(
+        " Git Graph{repo_tag} · {} commits · focus: {focus_tag}  ↑↓ select  ↵ load  Tab diff  [ ] file{repo_hint}  Esc close",
+        view.commits.len()
+    );
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            pad_or_truncate(&header, w),
+            Style::default()
+                .fg(accent)
+                .bg(header_bg)
+                .add_modifier(Modifier::BOLD),
+        ))),
+        panes.header,
+    );
+
+    let list_h = panes.list.height as usize;
+    let mut list_lines: Vec<Line> = Vec::with_capacity(list_h);
+    if view.commits.is_empty() {
+        list_lines.push(Line::from(Span::styled(
+            pad_or_truncate(" No commits to show.", w),
             Style::default().fg(muted).bg(bg),
         )));
     } else {
-        for row in diff.rows.iter().skip(diff.scroll).take(body_h) {
-            if row.kind == DiffKind::Hunk {
-                lines.push(Line::from(Span::styled(
-                    pad_or_truncate(&format!(" {}", row.header), total_w),
-                    Style::default()
-                        .fg(hunk_fg)
-                        .bg(hunk_bg)
-                        .add_modifier(Modifier::BOLD),
-                )));
-                continue;
+        let start = git_graph_window_start(view.scroll, view.commits.len(), list_h);
+        for (idx, commit) in view.commits.iter().enumerate().skip(start).take(list_h) {
+            let selected = idx == view.selected;
+            let row_bg = match (selected, view.focus_diff) {
+                (true, false) => sel_bg,
+                (true, true) => focus_sel_bg,
+                (false, _) => bg,
+            };
+            list_lines.push(git_graph_commit_line(
+                commit,
+                selected,
+                view.loaded_commit == Some(idx),
+                w,
+                row_bg,
+                t,
+            ));
+        }
+    }
+    frame.render_widget(
+        Paragraph::new(list_lines).style(Style::default().bg(bg)),
+        panes.list,
+    );
+
+    if panes.files_bar.height > 0 {
+        frame.render_widget(
+            Paragraph::new(git_graph_files_line(view, w, t)),
+            panes.files_bar,
+        );
+    }
+
+    if panes.diff.height > 0 {
+        let colors = diff_colors(app);
+        let max_scroll = view.diff_rows.len().saturating_sub(1);
+        let lines = diff_body_lines(
+            &view.diff_rows,
+            view.diff_scroll.min(max_scroll),
+            panes.diff.height as usize,
+            w,
+            &colors,
+        );
+        frame.render_widget(
+            Paragraph::new(lines).style(Style::default().bg(colors.bg)),
+            panes.diff,
+        );
+    }
+}
+
+/// One commit row: lane graph, hash, ref badges, subject, then author and date if room allows.
+fn git_graph_commit_line(
+    commit: &git::GitGraphCommit,
+    selected: bool,
+    loaded: bool,
+    width: usize,
+    row_bg: Color,
+    t: &theme::Theme,
+) -> Line<'static> {
+    let muted = rgb(t.muted_fg);
+    let accent = rgb(t.tab_active_fg);
+    let fg = rgb(t.editor_fg);
+    let lane = rgb_u32(GIT_GRAPH_LANE_COLORS[commit.color_idx % GIT_GRAPH_LANE_COLORS.len()]);
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut used = 0usize;
+
+    let marker = if selected { "▎" } else { " " };
+    push_budgeted(
+        &mut spans,
+        &mut used,
+        width,
+        marker,
+        Style::default().fg(accent).bg(row_bg),
+    );
+    push_budgeted(
+        &mut spans,
+        &mut used,
+        width,
+        &commit.graph_prefix,
+        Style::default().fg(lane).bg(row_bg),
+    );
+    let hash_color = if loaded { accent } else { muted };
+    let mut hash_style = Style::default().fg(hash_color).bg(row_bg);
+    if loaded {
+        hash_style = hash_style.add_modifier(Modifier::BOLD);
+    }
+    push_budgeted(
+        &mut spans,
+        &mut used,
+        width,
+        &format!("{} ", commit.short_hash),
+        hash_style,
+    );
+
+    for name in &commit.refs {
+        let badge = format!(" {name} ");
+        if used + badge.chars().count() + GIT_GRAPH_MIN_SUBJECT_W > width {
+            break;
+        }
+        let color = rgb_u32(git_graph_ref_color(name));
+        push_budgeted(
+            &mut spans,
+            &mut used,
+            width,
+            &badge,
+            Style::default()
+                .fg(color)
+                .bg(row_bg)
+                .add_modifier(Modifier::BOLD),
+        );
+    }
+
+    let room = width.saturating_sub(used);
+    let meta = (room >= GIT_GRAPH_MIN_SUBJECT_W + GIT_GRAPH_META_W).then(|| {
+        format!(
+            "  {}  {}",
+            truncate_str(&commit.author, 14),
+            commit.relative_date
+        )
+    });
+    let meta_w = meta.as_ref().map_or(0, |m| m.chars().count());
+    let subject_w = width.saturating_sub(used + meta_w);
+    let mut subject_style = Style::default().fg(fg).bg(row_bg);
+    if selected {
+        subject_style = subject_style.add_modifier(Modifier::BOLD);
+    }
+    spans.push(Span::styled(
+        pad_or_truncate(&commit.subject, subject_w),
+        subject_style,
+    ));
+    if let Some(meta) = meta {
+        spans.push(Span::styled(meta, Style::default().fg(muted).bg(row_bg)));
+    }
+    Line::from(spans)
+}
+
+/// Ref badge color: tags yellow, HEAD teal, branches green.
+fn git_graph_ref_color(name: &str) -> u32 {
+    if name.starts_with("tag: ") {
+        0xdcdcaa
+    } else if name.starts_with("HEAD") {
+        0x4ec9b0
+    } else {
+        0x73c991
+    }
+}
+
+/// Changed-files bar for the loaded commit; the selected chip is highlighted and kept in view.
+fn git_graph_files_line(view: &GitGraphView, width: usize, t: &theme::Theme) -> Line<'static> {
+    let bg = rgb(t.tabs_bg);
+    let muted = rgb(t.muted_fg);
+    let accent = rgb(t.tab_active_fg);
+    let sel_bg = rgb(t.palette_selected_bg);
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut used = 0usize;
+
+    let total = view.files.len();
+    if total == 0 {
+        push_budgeted(
+            &mut spans,
+            &mut used,
+            width,
+            " Press Enter on a commit to list its changed files",
+            Style::default().fg(muted).bg(bg),
+        );
+    } else {
+        let selected = view.selected_file.min(total - 1);
+        let short = view
+            .loaded_commit
+            .and_then(|c| view.commits.get(c))
+            .map_or("", |c| c.short_hash.as_str());
+        let prefix = format!(" {short} · {}/{total} ", selected + 1);
+        push_budgeted(
+            &mut spans,
+            &mut used,
+            width,
+            &prefix,
+            Style::default()
+                .fg(accent)
+                .bg(bg)
+                .add_modifier(Modifier::BOLD),
+        );
+
+        let chips: Vec<String> = view
+            .files
+            .iter()
+            .map(|f| format!(" {} {} ", f.status, f.path))
+            .collect();
+        let widths: Vec<usize> = chips.iter().map(|c| c.chars().count()).collect();
+        let start = files_bar_window_start(&widths, selected, width.saturating_sub(used));
+        for (idx, chip) in chips.iter().enumerate().skip(start) {
+            if used >= width {
+                break;
             }
-
-            if side_by_side {
-                let left_changed = row.old.is_some() && row.kind != DiffKind::Context;
-                let right_changed = row.new.is_some() && row.kind != DiffKind::Context;
-
-                let (l_txt, l_style) = match &row.old {
-                    Some(cell) => {
-                        let clean = cell.text.replace('\t', "    ");
-                        let raw = format!("{:>4} {clean}", cell.line_no);
-                        let st = if left_changed {
-                            Style::default().fg(del_fg).bg(del_bg)
-                        } else {
-                            Style::default().fg(fg).bg(bg)
-                        };
-                        (pad_or_truncate(&raw, left_w), st)
-                    }
-                    None => (" ".repeat(left_w), Style::default().bg(empty_bg)),
-                };
-
-                let (r_txt, r_style) = match &row.new {
-                    Some(cell) => {
-                        let clean = cell.text.replace('\t', "    ");
-                        let raw = format!("{:>4} {clean}", cell.line_no);
-                        let st = if right_changed {
-                            Style::default().fg(add_fg).bg(add_bg)
-                        } else {
-                            Style::default().fg(fg).bg(bg)
-                        };
-                        (pad_or_truncate(&raw, right_w), st)
-                    }
-                    None => (" ".repeat(right_w), Style::default().bg(empty_bg)),
-                };
-
-                lines.push(Line::from(vec![
-                    Span::styled(l_txt, l_style),
-                    Span::styled("│", sep_style),
-                    Span::styled(r_txt, r_style),
-                ]));
+            let style = if idx == selected {
+                Style::default()
+                    .fg(accent)
+                    .bg(sel_bg)
+                    .add_modifier(Modifier::BOLD)
             } else {
-                // Narrow terminal fallback: unified single-column view.
-                let (prefix, text, style) = match (&row.old, &row.new, row.kind) {
-                    (Some(old), None, _) => (
-                        "-",
-                        old.text.replace('\t', "    "),
-                        Style::default().fg(del_fg).bg(del_bg),
-                    ),
-                    (None, Some(new), _) => (
-                        "+",
-                        new.text.replace('\t', "    "),
-                        Style::default().fg(add_fg).bg(add_bg),
-                    ),
-                    (Some(_), Some(new), DiffKind::Context) => (
-                        " ",
-                        new.text.replace('\t', "    "),
-                        Style::default().fg(fg).bg(bg),
-                    ),
-                    (_, Some(new), _) => (
-                        "+",
-                        new.text.replace('\t', "    "),
-                        Style::default().fg(add_fg).bg(add_bg),
-                    ),
-                    _ => (" ", String::new(), Style::default().fg(fg).bg(bg)),
-                };
-                lines.push(Line::from(Span::styled(
-                    pad_or_truncate(&format!("{prefix}{text}"), total_w),
-                    style,
-                )));
-            }
+                let code = view.files[idx].status.chars().next().unwrap_or('M');
+                Style::default().fg(git_status_color(code, false)).bg(bg)
+            };
+            push_budgeted(&mut spans, &mut used, width, chip, style);
         }
     }
 
-    frame.render_widget(Paragraph::new(lines).style(Style::default().bg(bg)), area);
+    if used < width {
+        spans.push(Span::styled(
+            " ".repeat(width - used),
+            Style::default().bg(bg),
+        ));
+    }
+    Line::from(spans)
+}
+
+/// First chip index whose run through `selected` fits in `budget` columns.
+fn files_bar_window_start(widths: &[usize], selected: usize, budget: usize) -> usize {
+    let mut start = 0;
+    let mut needed: usize = widths.iter().take(selected + 1).sum();
+    while start < selected && needed > budget {
+        needed -= widths[start];
+        start += 1;
+    }
+    start
+}
+
+/// Appends `text` clipped to the remaining columns and advances `used`.
+fn push_budgeted(
+    spans: &mut Vec<Span<'static>>,
+    used: &mut usize,
+    width: usize,
+    text: &str,
+    style: Style,
+) {
+    let remaining = width.saturating_sub(*used);
+    if remaining == 0 {
+        return;
+    }
+    let clipped = truncate_str(text, remaining);
+    *used += clipped.chars().count();
+    spans.push(Span::styled(clipped, style));
 }
 
 fn draw_terminal(frame: &mut Frame, app: &TuiApp, area: Rect) {
@@ -1668,12 +2407,14 @@ fn draw_status_bar(frame: &mut Frame, app: &TuiApp, area: Rect) {
         hint
     } else {
         match app.focus {
+            FocusPane::Editor if app.git_graph_view.is_some() => " [GRAPH] │".to_string(),
             FocusPane::Editor if app.diff_view.is_some() => " [DIFF] │".to_string(),
             FocusPane::Editor => " [EDITOR] │".to_string(),
             FocusPane::Sidebar => match app.sidebar_tab {
                 SidebarTab::Explorer => " [EXPLORER] │".to_string(),
                 SidebarTab::Search => " [SEARCH] │".to_string(),
                 SidebarTab::Git => " [GIT] │".to_string(),
+                SidebarTab::Agents => " [AGENTS] │".to_string(),
             },
             FocusPane::Terminal => " [TERM] │".to_string(),
             FocusPane::SearchInput => " [SEARCH] │".to_string(),
@@ -1773,7 +2514,7 @@ fn draw_palette(frame: &mut Frame, app: &TuiApp, area: Rect) {
             rows[0],
         );
     } else {
-        let prompt = format!(" > {}", app.palette_query);
+        let prompt = format!(" > {}", app.palette_query.as_str());
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 pad_or_truncate(&prompt, rows[0].width as usize),
@@ -1784,7 +2525,7 @@ fn draw_palette(frame: &mut Frame, app: &TuiApp, area: Rect) {
             rows[0],
         );
         let cx = rows[0].x
-            + (3 + app.palette_query.chars().count()).min(rows[0].width.saturating_sub(1) as usize)
+            + (3 + app.palette_query.cursor_chars()).min(rows[0].width.saturating_sub(1) as usize)
                 as u16;
         frame.set_cursor_position(Position::new(cx, rows[0].y));
     }
@@ -1821,7 +2562,7 @@ fn draw_palette(frame: &mut Frame, app: &TuiApp, area: Rect) {
             spans.push(Span::styled(" ", base_style));
             spans.extend(highlight_match_spans(
                 &l_txt,
-                &app.palette_query,
+                app.palette_query.as_str(),
                 base_style,
                 match_style,
             ));
@@ -2023,6 +2764,7 @@ mod tests {
 
     use super::*;
     use crate::app::{FocusPane, PaletteMode, SidebarTab, TuiApp};
+    use workspace::{AgentHarness, RunningAgent};
 
     fn render_to_string(app: &mut TuiApp, width: u16, height: u16) -> String {
         let backend = TestBackend::new(width, height);
@@ -2101,6 +2843,243 @@ mod tests {
         assert!(frame.contains("Find") || frame.contains("Replace"));
         assert!(frame.contains("fn demo() -> usize"));
         assert!(frame.contains("type mismatch"));
+    }
+
+    fn git_test(dir: &std::path::Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// Temp repo with `first commit` (a.txt: one) and `second commit` (a.txt: two, b.txt added).
+    fn make_two_commit_repo(tag: &str) -> std::path::PathBuf {
+        let base = std::env::temp_dir().join(format!(
+            "fastide-tui-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        git_test(&base, &["init", "-q"]);
+        git_test(&base, &["config", "user.name", "fastIde Test"]);
+        git_test(&base, &["config", "user.email", "test@fastide.local"]);
+        git_test(&base, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(base.join("a.txt"), "one\n").unwrap();
+        git_test(&base, &["add", "-A"]);
+        git_test(&base, &["commit", "-q", "-m", "first commit"]);
+        std::fs::write(base.join("a.txt"), "two\n").unwrap();
+        std::fs::write(base.join("b.txt"), "bee\n").unwrap();
+        git_test(&base, &["add", "-A"]);
+        git_test(&base, &["commit", "-q", "-m", "second commit"]);
+        base
+    }
+
+    #[test]
+    fn git_graph_renders_commit_list_and_loads_selected_commit_diffs() {
+        use crossterm::event::{
+            KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+        };
+
+        let base = make_two_commit_repo("git-graph");
+
+        let key = |code: KeyCode| KeyEvent::new(code, KeyModifiers::NONE);
+        let mut app = TuiApp::new_with_session_path(vec![base.clone()], None);
+        app.sidebar_open = true;
+        app.sidebar_tab = SidebarTab::Git;
+        let sidebar = render_to_string(&mut app, 120, 30);
+        assert!(sidebar.contains("[G] Graph"), "Git sidebar header must hint the shortcut");
+
+        // `G` in the Git sidebar opens the graph in the central area.
+        app.focus = FocusPane::Sidebar;
+        app.handle_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT));
+        let view = app.git_graph_view.as_ref().expect("G opens the Git Graph");
+        assert_eq!(view.commits.len(), 2);
+        assert_eq!(view.commits[0].subject, "second commit");
+        assert_eq!(app.focus, FocusPane::Editor);
+        let frame = render_to_string(&mut app, 120, 30);
+        assert!(frame.contains("Git Graph"));
+        assert!(frame.contains("second commit"));
+        assert!(frame.contains("first commit"));
+        assert!(frame.contains("HEAD -> "), "HEAD decoration badge must render");
+        assert!(frame.contains("[GRAPH]"));
+
+        // Enter loads the selected commit's files and the first file's diff.
+        app.handle_key(key(KeyCode::Enter));
+        let view = app.git_graph_view.as_ref().unwrap();
+        assert_eq!(view.loaded_commit, Some(0));
+        let paths: Vec<&str> = view.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["a.txt", "b.txt"]);
+        assert_eq!(view.selected_file, 0);
+        assert!(view
+            .diff_rows
+            .iter()
+            .any(|r| r.old.as_ref().is_some_and(|c| c.text == "one")));
+        assert!(view
+            .diff_rows
+            .iter()
+            .any(|r| r.new.as_ref().is_some_and(|c| c.text == "two")));
+        let frame = render_to_string(&mut app, 120, 30);
+        assert!(frame.contains("b.txt"));
+        assert!(frame.contains("two"));
+
+        // `]` / `Left` cycle the changed files and reload the diff.
+        app.handle_key(key(KeyCode::Char(']')));
+        let view = app.git_graph_view.as_ref().unwrap();
+        assert_eq!(view.selected_file, 1);
+        assert!(view
+            .diff_rows
+            .iter()
+            .any(|r| r.new.as_ref().is_some_and(|c| c.text == "bee")));
+        app.handle_key(key(KeyCode::Left));
+        assert_eq!(app.git_graph_view.as_ref().unwrap().selected_file, 0);
+
+        // Down moves the highlight only; Enter is what loads the older commit.
+        app.handle_key(key(KeyCode::Down));
+        let view = app.git_graph_view.as_ref().unwrap();
+        assert_eq!(view.selected, 1);
+        assert_eq!(view.loaded_commit, Some(0));
+        app.handle_key(key(KeyCode::Enter));
+        let view = app.git_graph_view.as_ref().unwrap();
+        assert_eq!(view.loaded_commit, Some(1));
+        assert_eq!(view.files.len(), 1);
+        assert_eq!(view.files[0].path, "a.txt");
+        assert_eq!(view.files[0].status, "A");
+
+        // Tab hands Up/Down to the diff pane.
+        app.handle_key(key(KeyCode::Tab));
+        assert!(app.git_graph_view.as_ref().unwrap().focus_diff);
+        app.handle_key(key(KeyCode::Up));
+        assert_eq!(app.git_graph_view.as_ref().unwrap().selected, 1);
+        app.handle_key(key(KeyCode::Tab));
+        assert!(!app.git_graph_view.as_ref().unwrap().focus_diff);
+
+        // Clicking a commit row selects it and loads its files.
+        render_to_string(&mut app, 120, 30);
+        let list = crate::app::git_graph_panes(app.layout_rects.editor, true).list;
+        for (row, expected) in [(list.y, 0usize), (list.y + 1, 1usize)] {
+            app.handle_mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: list.x + 2,
+                row,
+                modifiers: KeyModifiers::NONE,
+            });
+            let view = app.git_graph_view.as_ref().unwrap();
+            assert_eq!(view.selected, expected);
+            assert_eq!(view.loaded_commit, Some(expected));
+        }
+
+        // Narrow and tiny central areas must render without panicking.
+        for (w, h) in [(40u16, 12u16), (60, 8), (18, 6)] {
+            render_to_string(&mut app, w, h);
+        }
+
+        // Esc closes the graph and returns to the editor.
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.git_graph_view.is_none());
+        let frame = render_to_string(&mut app, 120, 30);
+        assert!(!frame.contains("Esc close"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn git_graph_open_replaces_diff_and_wheel_scrolls_commit_list() {
+        use crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
+
+        // Opening the graph from the palette command replaces an open diff.
+        let base = make_two_commit_repo("git-graph-open");
+        let mut app = TuiApp::new_with_session_path(vec![base.clone()], None);
+        app.diff_view = Some(crate::app::DiffView {
+            title: "demo".to_string(),
+            file_name: "demo.rs".to_string(),
+            staged: false,
+            rows: Vec::new(),
+            scroll: 0,
+        });
+        assert!(app.execute_command("git.openGraph"));
+        assert!(app.diff_view.is_none());
+        assert_eq!(app.git_graph_view.as_ref().unwrap().commits.len(), 2);
+        let _ = std::fs::remove_dir_all(&base);
+
+        // Wheel scrolling over a long synthetic commit list (no repository needed).
+        let commits: Vec<git::GitGraphCommit> = (0..40)
+            .map(|i| git::GitGraphCommit {
+                hash: format!("{i:040}"),
+                short_hash: format!("{i:07}"),
+                parents: Vec::new(),
+                author: "Dev".to_string(),
+                relative_date: "1 day ago".to_string(),
+                subject: format!("commit {i}"),
+                refs: Vec::new(),
+                lane: 0,
+                graph_prefix: "* ".to_string(),
+                color_idx: 0,
+            })
+            .collect();
+        app.diff_view = None;
+        app.git_graph_view = Some(crate::app::GitGraphView {
+            commits,
+            ..Default::default()
+        });
+        render_to_string(&mut app, 100, 20);
+        let list = crate::app::git_graph_panes(app.layout_rects.editor, false).list;
+        let visible = list.height as usize;
+        let wheel = |app: &mut TuiApp, kind: MouseEventKind| {
+            app.handle_mouse(MouseEvent {
+                kind,
+                column: list.x + 2,
+                row: list.y + 1,
+                modifiers: KeyModifiers::NONE,
+            });
+        };
+
+        wheel(&mut app, MouseEventKind::ScrollDown);
+        assert_eq!(app.git_graph_view.as_ref().unwrap().scroll, 3);
+        let frame = render_to_string(&mut app, 100, 20);
+        assert!(frame.contains("commit 3"));
+        assert!(!frame.contains("commit 0"));
+
+        for _ in 0..60 {
+            wheel(&mut app, MouseEventKind::ScrollDown);
+        }
+        assert_eq!(
+            app.git_graph_view.as_ref().unwrap().scroll,
+            40 - visible,
+            "wheel must stop at the last full window"
+        );
+        wheel(&mut app, MouseEventKind::ScrollUp);
+        assert_eq!(
+            app.git_graph_view.as_ref().unwrap().scroll,
+            37 - visible
+        );
+    }
+
+    #[test]
+    fn git_graph_panes_and_scroll_helpers_keep_selection_in_view() {
+        use crate::app::{clamp_scroll_to_selection, git_graph_window_start};
+
+        let area = Rect::new(0, 0, 80, 20);
+        let solo = git_graph_panes(area, false);
+        assert_eq!(solo.header, Rect::new(0, 0, 80, 1));
+        assert_eq!(solo.list, Rect::new(0, 1, 80, 19));
+        assert_eq!(solo.diff.height, 0);
+
+        let split = git_graph_panes(area, true);
+        assert_eq!(split.list, Rect::new(0, 1, 80, 7));
+        assert_eq!(split.files_bar, Rect::new(0, 8, 80, 1));
+        assert_eq!(split.diff, Rect::new(0, 9, 80, 11));
+
+        assert_eq!(clamp_scroll_to_selection(0, 5, 3), 0);
+        assert_eq!(clamp_scroll_to_selection(9, 0, 3), 7);
+        assert_eq!(clamp_scroll_to_selection(4, 3, 3), 3);
+        assert_eq!(git_graph_window_start(10, 5, 3), 2);
+        assert_eq!(git_graph_window_start(1, 5, 3), 1);
     }
 
     #[test]
@@ -2206,5 +3185,97 @@ mod tests {
         assert!(app.tab_scroll > 0, "expected tab_scroll to advance for tab 12");
         assert!(frame.contains("file_12.rs"), "active tab must be visible");
         assert!(frame.contains("‹"), "left scroll indicator must be shown");
+    }
+
+    fn running_agent(
+        pid: u32,
+        harness: AgentHarness,
+        workspace_match: bool,
+        cwd: Option<&str>,
+    ) -> RunningAgent {
+        RunningAgent {
+            pid,
+            harness,
+            name: harness.launch_command().to_string(),
+            command_line: format!("{} --resume", harness.launch_command()),
+            cwd: cwd.map(std::path::PathBuf::from),
+            workspace_match,
+        }
+    }
+
+    #[test]
+    fn agents_sidebar_renders_herdr_and_keeps_open_file_tabs() {
+        let mut app = TuiApp::new_with_session_path(Vec::new(), None);
+        app.sidebar_open = true;
+        app.sidebar_tab = SidebarTab::Agents;
+
+        let empty = render_to_string(&mut app, 120, 36);
+        let empty_top = empty.lines().next().unwrap_or_default();
+        for label in [
+            "[1] Pi",
+            "[2] OpenCode",
+            "[3] Agy",
+            "[r] Refresh",
+            "Herdr not active",
+        ] {
+            assert!(empty.contains(label), "missing {label:?} in empty sidebar");
+        }
+        assert!(
+            empty_top.contains("Untitled"),
+            "open-file tabs must stay visible in Agents mode: {empty_top:?}"
+        );
+
+        app.herdr_snapshot = workspace::HerdrSnapshot {
+            available: true,
+            error: None,
+            workspaces: Vec::new(),
+            tabs: Vec::new(),
+            agents: vec![workspace::HerdrAgent {
+                pane_id: "w10:p1".to_string(),
+                tab_id: "w10:t1".to_string(),
+                workspace_id: "w10".to_string(),
+                terminal_id: Some("term_1".to_string()),
+                agent: "pi".to_string(),
+                name: None,
+                status: workspace::HerdrAgentStatus::Working,
+                title: "fastide".to_string(),
+                cwd: Some(std::path::PathBuf::from("/work/fastide")),
+                focused: true,
+                workspace_match: true,
+            }],
+        };
+        let populated = render_to_string(&mut app, 120, 36);
+        assert!(populated.contains("[pi]"), "herdr agent kind: {populated:?}");
+        assert!(populated.contains("w10:p1"), "herdr pane id");
+        assert!(populated.contains("[ws]"), "workspace badge on matching agent");
+
+        // Full-expand sidebar and terminal render cleanly.
+        app.sidebar_maximized = true;
+        let max_sb = render_to_string(&mut app, 100, 30);
+        assert!(max_sb.contains("w10:p1"));
+        app.sidebar_maximized = false;
+
+        let narrow = render_to_string(&mut app, 50, 18);
+        assert!(!narrow.trim().is_empty());
+    }
+
+    #[test]
+    fn agents_mode_keeps_git_graph_indicator_in_tab_strip() {
+        let mut app = TuiApp::new_with_session_path(Vec::new(), None);
+        app.sidebar_open = true;
+        app.sidebar_tab = SidebarTab::Agents;
+        app.git_graph_view = Some(GitGraphView::default());
+        let frame = render_to_string(&mut app, 120, 36);
+        assert!(frame.lines().next().unwrap_or_default().contains("Git Graph"));
+    }
+
+    #[test]
+    fn truncate_middle_keeps_both_ends_within_budget() {
+        let shortened = truncate_middle("/home/dev/work/app", 10);
+        assert_eq!(shortened.chars().count(), 10);
+        assert!(shortened.starts_with("/home"));
+        assert!(shortened.ends_with("/app"));
+        assert_eq!(truncate_middle("short", 10), "short");
+        assert_eq!(truncate_middle("anything", 0), "");
     }
 }

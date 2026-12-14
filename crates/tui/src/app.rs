@@ -7,6 +7,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use commands::{CommandMeta, CommandRegistry, ContextMap};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -22,11 +23,15 @@ use terminal::{
 };
 use text_core::Motion;
 use theme::Theme;
-use workspace::{FileTree, SearchMatch, Settings, WorkspaceWatcher};
+use workspace::{
+    herdr_attach_command, herdr_launch_command, herdr_terminal_attach_command, AgentHarness,
+    FileTree, HerdrSnapshot, RunningAgent, SearchMatch, Settings, WorkspaceWatcher,
+};
 
 use crate::editor::TuiEditor;
 use crate::layout::{PanelPosition, TerminalPosition, TuiLayoutConfig, TuiLayoutPreset};
 use crate::memory;
+use crate::text_input::{TextInputOutcome, TextInputState};
 use crate::session::{
     expand_user_path, resolve_startup_paths, resolve_startup_theme, tui_session_path,
     TuiSessionState,
@@ -138,6 +143,81 @@ pub enum SidebarTab {
     Explorer,
     Search,
     Git,
+    Agents,
+}
+
+/// Agents sidebar body rows above the running-agent list: launch chips, then refresh and status.
+pub const AGENTS_LIST_START_ROW: usize = 2;
+/// Delay before the post-launch rescan, so a freshly started harness has time to appear.
+const AGENT_LAUNCH_SETTLE: Duration = Duration::from_millis(1500);
+/// Ticks between background rescans while the Agents view is shown (about 5 s).
+const AGENTS_POLL_TICKS: u64 = 150;
+/// Visible agent rows assumed before the first render has measured the sidebar.
+const AGENTS_FALLBACK_VISIBLE_ROWS: usize = 10;
+/// Harness launch chips on the first Agents sidebar row, in display order.
+const AGENTS_LAUNCH_CHIPS: [(&str, AgentHarness); 3] = [
+    ("[1] Pi", AgentHarness::Pi),
+    ("[2] OpenCode", AgentHarness::OpenCode),
+    ("[3] Agy", AgentHarness::Agy),
+];
+pub const AGENTS_REFRESH_LABEL: &str = "[r] Refresh";
+
+/// Action behind a clickable control in the Agents sidebar header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentsQuickAction {
+    Launch(AgentHarness),
+    Refresh,
+}
+
+/// Clickable header controls as `(body row, start column, label, action)`.
+/// Row 0 holds the harness chips; row 1 holds refresh. Both fit a 28-column sidebar.
+pub fn agents_quick_chips() -> Vec<(usize, usize, &'static str, AgentsQuickAction)> {
+    let mut chips = Vec::new();
+    let mut col = 1usize;
+    for (label, harness) in AGENTS_LAUNCH_CHIPS {
+        chips.push((0, col, label, AgentsQuickAction::Launch(harness)));
+        col += label.chars().count() + 1;
+    }
+    chips.push((1, 1, AGENTS_REFRESH_LABEL, AgentsQuickAction::Refresh));
+    chips
+}
+
+/// Quick-launch or refresh action under a body row and column (relative to the sidebar).
+pub fn agents_quick_action_at(row: usize, rel_col: usize) -> Option<AgentsQuickAction> {
+    agents_quick_chips()
+        .into_iter()
+        .find_map(|(chip_row, start, label, action)| {
+            (chip_row == row && rel_col >= start && rel_col < start + label.chars().count())
+                .then_some(action)
+        })
+}
+
+/// Text of one running-agent chip in the open-files strip, e.g. ` [PI] pi #1234 `.
+pub fn agent_strip_text(agent: &RunningAgent) -> String {
+    format!(" [{}] {} #{} ", agent.harness.badge(), agent.name, agent.pid)
+}
+
+/// `(start column, width)` of each running-agent chip that fits in `max_w` columns.
+/// Chips are laid out left to right, each followed by a one-column `│` separator.
+pub fn agents_strip_chips(agents: &[RunningAgent], max_w: usize) -> Vec<(usize, usize)> {
+    let mut chips = Vec::new();
+    let mut used = 0usize;
+    for agent in agents {
+        let width = agent_strip_text(agent).chars().count();
+        if used + width > max_w {
+            break;
+        }
+        chips.push((used, width));
+        used += width + 1;
+    }
+    chips
+}
+
+/// Index of the running-agent chip under a column relative to the tab bar's left edge.
+pub fn agents_strip_hit(agents: &[RunningAgent], rel_col: usize, max_w: usize) -> Option<usize> {
+    agents_strip_chips(agents, max_w)
+        .iter()
+        .position(|(start, width)| rel_col >= *start && rel_col < start + width)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,7 +248,7 @@ pub enum ExplorerPromptKind {
 #[derive(Debug, Clone)]
 pub struct ExplorerPrompt {
     pub kind: ExplorerPromptKind,
-    pub value: String,
+    pub value: TextInputState,
 }
 
 #[derive(Debug, Clone)]
@@ -184,6 +264,83 @@ pub struct DiffView {
     pub staged: bool,
     pub rows: Vec<DiffRow>,
     pub scroll: usize,
+}
+
+/// Maximum commits loaded into the Git Graph view.
+const GIT_GRAPH_LIMIT: usize = 500;
+/// Visible commit rows assumed before the first render has measured the graph area.
+const GIT_GRAPH_FALLBACK_ROWS: usize = 10;
+
+/// Central Git Graph view: commit list on top, changed files and diff below once loaded.
+#[derive(Debug, Clone, Default)]
+pub struct GitGraphView {
+    pub repo_name: String,
+    pub commits: Vec<git::GitGraphCommit>,
+    /// Highlighted commit index into `commits`.
+    pub selected: usize,
+    /// First commit row shown in the list pane.
+    pub scroll: usize,
+    /// Commit whose changed files and diff are loaded (`None` until a commit is loaded).
+    pub loaded_commit: Option<usize>,
+    pub files: Vec<git::CommitFileChange>,
+    pub selected_file: usize,
+    pub diff_rows: Vec<DiffRow>,
+    pub diff_scroll: usize,
+    /// When true, Up/Down/PageUp/PageDown scroll the diff instead of moving the commit selection.
+    pub focus_diff: bool,
+}
+
+/// Rectangles of the Git Graph panes inside the central area.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GitGraphPanes {
+    pub header: Rect,
+    pub list: Rect,
+    pub files_bar: Rect,
+    pub diff: Rect,
+}
+
+/// Splits the central area into header, commit list, files bar, and diff body.
+/// The list gets the full body until a commit's files are loaded.
+pub fn git_graph_panes(area: Rect, has_files: bool) -> GitGraphPanes {
+    let mut panes = GitGraphPanes::default();
+    if area.width == 0 || area.height == 0 {
+        return panes;
+    }
+    let body_y = area.y.saturating_add(1);
+    let body_h = area.height - 1;
+    panes.header = Rect::new(area.x, area.y, area.width, 1);
+    if !has_files || body_h < 6 {
+        panes.list = Rect::new(area.x, body_y, area.width, body_h);
+        return panes;
+    }
+    let list_h = ((body_h as u32 * 2 / 5) as u16).max(3);
+    let diff_y = body_y.saturating_add(list_h).saturating_add(1);
+    let diff_h = body_h - list_h - 1;
+    panes.list = Rect::new(area.x, body_y, area.width, list_h);
+    panes.files_bar = Rect::new(area.x, body_y.saturating_add(list_h), area.width, 1);
+    panes.diff = Rect::new(area.x, diff_y, area.width, diff_h);
+    panes
+}
+
+/// Scroll offset that keeps `selected` inside a window of `visible` rows.
+pub fn clamp_scroll_to_selection(selected: usize, scroll: usize, visible: usize) -> usize {
+    let visible = visible.max(1);
+    if selected < scroll {
+        selected
+    } else if selected >= scroll.saturating_add(visible) {
+        selected + 1 - visible
+    } else {
+        scroll
+    }
+}
+
+/// First visible row for a stored scroll offset, never past the last full window.
+pub fn git_graph_window_start(scroll: usize, total: usize, visible: usize) -> usize {
+    scroll.min(total.saturating_sub(visible.max(1)))
+}
+
+fn offset_clamped(value: usize, delta: isize, max: usize) -> usize {
+    (value as isize).saturating_add(delta).clamp(0, max as isize) as usize
 }
 
 /// Cached layout rectangles from the most recent render pass, used for mouse hit-testing.
@@ -324,6 +481,11 @@ pub const COMMANDS: &[CommandEntry] = &[
         shortcut: "Alt+G",
     },
     CommandEntry {
+        id: "workbench.view.agents",
+        label: "View: Show Agents",
+        shortcut: "Alt+A",
+    },
+    CommandEntry {
         id: "view.cyclePane",
         label: "View: Focus Next Pane",
         shortcut: "F6",
@@ -366,6 +528,11 @@ pub const COMMANDS: &[CommandEntry] = &[
     CommandEntry {
         id: "git.fileHistory",
         label: "Git: File History",
+        shortcut: "",
+    },
+    CommandEntry {
+        id: "git.openGraph",
+        label: "Git: Open Graph",
         shortcut: "",
     },
     CommandEntry {
@@ -504,7 +671,7 @@ pub struct TuiApp {
     pub explorer_prompt: Option<ExplorerPrompt>,
 
     // Global search
-    pub search_query: String,
+    pub search_query: TextInputState,
     pub search_results: Vec<SearchMatch>,
     pub search_selected: usize,
 
@@ -518,6 +685,7 @@ pub struct TuiApp {
     pub git_scroll: usize,
     pub git_commit_msg: String,
     pub diff_view: Option<DiffView>,
+    pub git_graph_view: Option<GitGraphView>,
     git_gen: u64,
     git_refresh_in_flight: bool,
     git_refresh_pending: bool,
@@ -548,18 +716,34 @@ pub struct TuiApp {
     // In-file Find / Replace
     pub find_open: bool,
     pub find_with_replace: bool,
-    pub find_query: String,
-    pub replace_query: String,
+    pub find_query: TextInputState,
+    pub replace_query: TextInputState,
 
     // Integrated terminal
     pub terminal_open: bool,
+    pub terminal_maximized: bool,
+    pub sidebar_maximized: bool,
     pub terminal_height: u16,
     pub terminal: Option<TerminalSession>,
     pub terminal_selection: Option<((u16, u16), (u16, u16))>,
 
+    // Agents sidebar (herdr live workspaces/tabs/agents + local process fallback)
+    pub herdr_snapshot: HerdrSnapshot,
+    pub attached_herdr_pane: Option<String>,
+    pub running_agents: Vec<RunningAgent>,
+    pub agents_loading: bool,
+    pub agents_selected: usize,
+    pub agents_scroll: usize,
+    pub preferred_agent_harness: AgentHarness,
+    pub launched_agent_harness: Option<AgentHarness>,
+    agents_gen: u64,
+    agents_tx: Sender<(u64, HerdrSnapshot, Vec<RunningAgent>)>,
+    agents_rx: Receiver<(u64, HerdrSnapshot, Vec<RunningAgent>)>,
+    agents_refresh_due: Option<Instant>,
+
     // Command palette & modals
     pub palette_mode: PaletteMode,
-    pub palette_query: String,
+    pub palette_query: TextInputState,
     pub palette_selected: usize,
     pub palette_files: Vec<PathBuf>,
     pub palette_folders: Vec<PathBuf>,
@@ -657,6 +841,7 @@ impl TuiApp {
         let (lsp_tx, lsp_rx) = mpsc::channel();
         let (folder_search_tx, folder_search_rx) = mpsc::channel();
         let (format_tx, format_rx) = mpsc::channel();
+        let (agents_tx, agents_rx) = mpsc::channel();
 
         let mut tabs: Vec<TuiEditor> = initial_files
             .into_iter()
@@ -693,7 +878,7 @@ impl TuiApp {
             explorer_selected: 0,
             explorer_scroll: 0,
             explorer_prompt: None,
-            search_query: String::new(),
+            search_query: TextInputState::new(),
             search_results: Vec::new(),
             search_selected: 0,
             git_repos,
@@ -705,6 +890,7 @@ impl TuiApp {
             git_scroll: 0,
             git_commit_msg: String::new(),
             diff_view: None,
+            git_graph_view: None,
             git_gen: 1,
             git_refresh_in_flight: false,
             git_refresh_pending: false,
@@ -719,14 +905,28 @@ impl TuiApp {
             gutter_rx,
             find_open: false,
             find_with_replace: false,
-            find_query: String::new(),
-            replace_query: String::new(),
+            find_query: TextInputState::new(),
+            replace_query: TextInputState::new(),
             terminal_open: false,
+            terminal_maximized: false,
+            sidebar_maximized: false,
             terminal_height,
             terminal: None,
             terminal_selection: None,
+            herdr_snapshot: HerdrSnapshot::default(),
+            attached_herdr_pane: None,
+            running_agents: Vec::new(),
+            agents_loading: false,
+            agents_selected: 0,
+            agents_scroll: 0,
+            preferred_agent_harness: AgentHarness::Pi,
+            launched_agent_harness: None,
+            agents_gen: 0,
+            agents_tx,
+            agents_rx,
+            agents_refresh_due: None,
             palette_mode: PaletteMode::Commands,
-            palette_query: String::new(),
+            palette_query: TextInputState::new(),
             palette_selected: 0,
             palette_files: Vec::new(),
             palette_folders: Vec::new(),
@@ -870,11 +1070,13 @@ impl TuiApp {
         self.git_scroll = 0;
         self.git_commit_msg.clear();
         self.diff_view = None;
+        self.git_graph_view = None;
         self.find_open = false;
         self.find_query.clear();
         self.replace_query.clear();
         self.terminal = None;
         self.terminal_open = false;
+        self.launched_agent_harness = None;
         self.lsp_clients.clear();
         self.lsp_attempted.clear();
         self.lsp_gen = self.lsp_gen.wrapping_add(1);
@@ -1113,6 +1315,32 @@ impl TuiApp {
             self.request_git_status_refresh();
         }
 
+        // Drain async herdr / running-agent scans; stale generations are dropped.
+        while let Ok((gen, snapshot, agents)) = self.agents_rx.try_recv() {
+            if gen == self.agents_gen {
+                self.agents_loading = false;
+                self.herdr_snapshot = snapshot;
+                self.running_agents = agents;
+                self.clamp_agents_selection();
+                changed = true;
+            }
+        }
+        if self.agents_refresh_due.is_some_and(|due| Instant::now() >= due) {
+            self.agents_refresh_due = None;
+            self.refresh_agents();
+            changed = true;
+        }
+        // Keep the list current while it is on screen. Each scan may spawn a process on
+        // Windows, so this is slower than the Git status poll.
+        if tick_count.is_multiple_of(AGENTS_POLL_TICKS)
+            && self.sidebar_open
+            && self.sidebar_tab == SidebarTab::Agents
+            && !self.agents_loading
+        {
+            self.refresh_agents();
+            changed = true;
+        }
+
         // Drain async self-update check results without blocking UI.
         while let Ok((manual, result)) = self.update_rx.try_recv() {
             self.update_check_in_flight = false;
@@ -1133,6 +1361,7 @@ impl TuiApp {
             if !term.is_alive() {
                 self.terminal = None;
                 self.terminal_open = false;
+                self.launched_agent_harness = None;
                 if self.focus == FocusPane::Terminal {
                     self.focus = FocusPane::Editor;
                 }
@@ -1276,6 +1505,14 @@ impl TuiApp {
                 self.focus_git_sidebar();
                 return;
             }
+            (false, false, true, KeyCode::Char('a')) => {
+                self.focus_agents_sidebar();
+                return;
+            }
+            (false, false, true, KeyCode::Char('m')) => {
+                self.toggle_maximize_active_panel();
+                return;
+            }
             (false, false, false, KeyCode::F(6)) => {
                 self.cycle_focus_pane();
                 return;
@@ -1305,7 +1542,9 @@ impl TuiApp {
                 return;
             }
             (true, false, false, KeyCode::Char('w')) => {
-                if self.diff_view.is_some() {
+                if self.git_graph_view.is_some() {
+                    self.close_git_graph();
+                } else if self.diff_view.is_some() {
                     self.close_diff();
                 } else {
                     self.request_close_tab(self.active_tab);
@@ -1419,8 +1658,13 @@ impl TuiApp {
                             .y
                             .saturating_add(rects.workspace_area.height);
                         let new_h = ws_bottom.saturating_sub(row.saturating_add(1));
-                        self.layout.set_terminal_height(new_h);
-                        self.terminal_height = self.layout.terminal_height;
+                        if new_h >= rects.workspace_area.height.saturating_sub(2) {
+                            self.terminal_maximized = true;
+                        } else {
+                            self.terminal_maximized = false;
+                            self.layout.terminal_height = new_h.max(4);
+                            self.terminal_height = self.layout.terminal_height;
+                        }
                     }
                     MouseDrag::ResizeTerminalRight => {
                         let term_right = rects.terminal.x.saturating_add(rects.terminal.width);
@@ -1552,18 +1796,18 @@ impl TuiApp {
                                     self.sidebar_tab = if rects.git_sidebar.width > 0 {
                                         match self.sidebar_tab {
                                             SidebarTab::Explorer => SidebarTab::Search,
+                                            SidebarTab::Search => SidebarTab::Agents,
                                             _ => SidebarTab::Explorer,
                                         }
                                     } else {
                                         match self.sidebar_tab {
                                             SidebarTab::Explorer => SidebarTab::Search,
                                             SidebarTab::Search => SidebarTab::Git,
-                                            SidebarTab::Git => SidebarTab::Explorer,
+                                            SidebarTab::Git => SidebarTab::Agents,
+                                            SidebarTab::Agents => SidebarTab::Explorer,
                                         }
                                     };
-                                    if self.sidebar_tab == SidebarTab::Git {
-                                        self.refresh_git_status();
-                                    }
+                                    self.on_sidebar_tab_shown();
                                 }
                                 DraggablePanel::Terminal => {
                                     self.focus = FocusPane::Terminal;
@@ -1755,7 +1999,9 @@ impl TuiApp {
                     }
                 } else if contains(rects.editor, col, row) {
                     self.focus = FocusPane::Editor;
-                    if self.diff_view.is_none() {
+                    if self.git_graph_view.is_some() {
+                        self.handle_git_graph_click(col, row);
+                    } else if self.diff_view.is_none() {
                         let gutter_w = self.editor_gutter_width();
                         let vp_rows = rects.editor.height as usize;
                         let total_lines = self
@@ -1794,10 +2040,12 @@ impl TuiApp {
                 if self.sidebar_open && contains(rects.git_sidebar, col, row) {
                     self.git_scroll = self.git_scroll.saturating_sub(3);
                 } else if self.sidebar_open && contains(rects.sidebar, col, row) {
-                    if self.sidebar_tab == SidebarTab::Git {
-                        self.git_scroll = self.git_scroll.saturating_sub(3);
-                    } else {
-                        self.explorer_scroll = self.explorer_scroll.saturating_sub(3);
+                    match self.sidebar_tab {
+                        SidebarTab::Git => self.git_scroll = self.git_scroll.saturating_sub(3),
+                        SidebarTab::Agents => {
+                            self.agents_scroll = self.agents_scroll.saturating_sub(3);
+                        }
+                        _ => self.explorer_scroll = self.explorer_scroll.saturating_sub(3),
                     }
                 } else if self.terminal_open && contains(rects.terminal, col, row) {
                     if !self.forward_terminal_mouse(
@@ -1810,6 +2058,8 @@ impl TuiApp {
                             term.scroll_by(3);
                         }
                     }
+                } else if self.git_graph_view.is_some() {
+                    self.scroll_git_graph(-3, col, row);
                 } else if let Some(diff) = &mut self.diff_view {
                     diff.scroll = diff.scroll.saturating_sub(3);
                 } else if let Some(ed) = self.active_editor_mut() {
@@ -1834,6 +2084,9 @@ impl TuiApp {
                             .saturating_add(self.git_status.unstaged.len())
                             .saturating_sub(1);
                         self.git_scroll = (self.git_scroll + 3).min(max_scroll);
+                    } else if self.sidebar_tab == SidebarTab::Agents {
+                        let max_scroll = self.running_agents.len().saturating_sub(1);
+                        self.agents_scroll = (self.agents_scroll + 3).min(max_scroll);
                     } else {
                         self.explorer_scroll = self.explorer_scroll.saturating_add(3);
                     }
@@ -1848,6 +2101,8 @@ impl TuiApp {
                             term.scroll_by(-3);
                         }
                     }
+                } else if self.git_graph_view.is_some() {
+                    self.scroll_git_graph(3, col, row);
                 } else if let Some(diff) = &mut self.diff_view {
                     let max_scroll = diff.rows.len().saturating_sub(1);
                     diff.scroll = (diff.scroll + 3).min(max_scroll);
@@ -1904,6 +2159,17 @@ impl TuiApp {
             return;
         }
 
+        // The Agents sidebar replaces open-file tabs with running-agent chips.
+        if self.sidebar_open && self.sidebar_tab == SidebarTab::Agents {
+            let tab_bar = self.layout_rects.tab_bar;
+            let max_w = (tab_bar.width as usize).saturating_sub(btn.width as usize);
+            let rel_col = col.saturating_sub(tab_bar.x) as usize;
+            if let Some(idx) = agents_strip_hit(&self.running_agents, rel_col, max_w) {
+                self.select_agent(idx);
+            }
+            return;
+        }
+
         let mut x = self.layout_rects.tab_bar.x;
         let start = self.tab_scroll.min(self.tabs.len().saturating_sub(1));
         if start > 0 {
@@ -1929,6 +2195,7 @@ impl TuiApp {
             }
             if col >= x && col < x.saturating_add(w) {
                 self.diff_view = None;
+                self.git_graph_view = None;
                 self.switch_tab(i);
                 self.focus = FocusPane::Editor;
                 return;
@@ -1972,6 +2239,7 @@ impl TuiApp {
             SidebarTab::Git => {
                 self.handle_git_row_click(rel_idx, col, rect);
             }
+            SidebarTab::Agents => self.handle_agents_row_click(rel_idx, col, rect),
         }
     }
 
@@ -1979,6 +2247,7 @@ impl TuiApp {
         if idx >= self.git_repos.len() || idx == self.active_git_repo {
             return;
         }
+        self.git_graph_view = None;
         self.active_git_repo = idx;
         self.git_repo = self.git_repos.get(idx).cloned();
         self.git_status = GitStatus::default();
@@ -2154,6 +2423,8 @@ impl TuiApp {
     pub fn handle_paste(&mut self, text: &str) {
         self.dirty_ui = true;
         match self.focus {
+            // The Git Graph hides the editor, so pasted text must not reach it.
+            FocusPane::Editor if self.git_graph_view.is_some() => {}
             FocusPane::Editor => {
                 if let Some(ed) = self.active_editor_mut() {
                     ed.insert_text(text);
@@ -2168,32 +2439,36 @@ impl TuiApp {
             }
             FocusPane::Palette => {
                 if self.palette_mode != PaletteMode::LayoutConfig {
-                    self.palette_query.push_str(&text.replace(['\r', '\n'], ""));
-                    self.palette_selected = 0;
-                    self.preview_selected_palette_item();
+                    if self.palette_query.insert_paste(&text) {
+                        self.palette_selected = 0;
+                        self.refresh_palette_after_query_change();
+                    }
                 }
             }
             FocusPane::SearchInput => {
-                self.search_query.push_str(&text.replace(['\r', '\n'], ""));
-                self.run_global_search();
+                if self.search_query.insert_paste(&text) {
+                    self.run_global_search();
+                }
             }
             FocusPane::GitCommitInput => {
                 self.git_commit_msg
                     .push_str(&text.replace(['\r', '\n'], " "));
             }
             FocusPane::FindInput => {
-                self.find_query.push_str(&text.replace(['\r', '\n'], ""));
-                let q = self.find_query.clone();
-                if let Some(ed) = self.active_editor_mut() {
-                    ed.update_find(&q);
+                if self.find_query.insert_paste(&text) {
+                    let q = self.find_query.as_str().to_string();
+                    if let Some(ed) = self.active_editor_mut() {
+                        ed.update_find(&q);
+                    }
+                    self.ensure_active_cursor_visible();
                 }
             }
             FocusPane::ReplaceInput => {
-                self.replace_query.push_str(&text.replace(['\r', '\n'], ""));
+                self.replace_query.insert_paste(&text);
             }
             FocusPane::ExplorerPrompt => {
                 if let Some(prompt) = &mut self.explorer_prompt {
-                    prompt.value.push_str(&text.replace(['\r', '\n'], ""));
+                    prompt.value.insert_paste(&text);
                 }
             }
             _ => {}
@@ -2203,6 +2478,10 @@ impl TuiApp {
     // ────────────────────────── Editor Keys ──────────────────────────
 
     fn handle_editor_key(&mut self, key: KeyEvent) {
+        if self.git_graph_view.is_some() {
+            self.handle_git_graph_key(key);
+            return;
+        }
         if self.diff_view.is_some() {
             match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => self.close_diff(),
@@ -2414,11 +2693,10 @@ impl TuiApp {
                 self.sidebar_tab = match self.sidebar_tab {
                     SidebarTab::Explorer => SidebarTab::Search,
                     SidebarTab::Search => SidebarTab::Git,
-                    SidebarTab::Git => SidebarTab::Explorer,
+                    SidebarTab::Git => SidebarTab::Agents,
+                    SidebarTab::Agents => SidebarTab::Explorer,
                 };
-                if self.sidebar_tab == SidebarTab::Git {
-                    self.refresh_git_status();
-                }
+                self.on_sidebar_tab_shown();
                 return;
             }
             _ => {}
@@ -2428,6 +2706,7 @@ impl TuiApp {
             SidebarTab::Explorer => self.handle_explorer_key(key),
             SidebarTab::Search => self.handle_search_results_key(key),
             SidebarTab::Git => self.handle_git_sidebar_key(key),
+            SidebarTab::Agents => self.handle_agents_sidebar_key(key),
         }
     }
 
@@ -2480,7 +2759,7 @@ impl TuiApp {
                 if let Some(parent) = self.explorer_target_dir() {
                     self.explorer_prompt = Some(ExplorerPrompt {
                         kind: ExplorerPromptKind::NewFile { parent },
-                        value: String::new(),
+                        value: TextInputState::new(),
                     });
                     self.focus = FocusPane::ExplorerPrompt;
                 }
@@ -2489,7 +2768,7 @@ impl TuiApp {
                 if let Some(parent) = self.explorer_target_dir() {
                     self.explorer_prompt = Some(ExplorerPrompt {
                         kind: ExplorerPromptKind::NewFolder { parent },
-                        value: String::new(),
+                        value: TextInputState::new(),
                     });
                     self.focus = FocusPane::ExplorerPrompt;
                 }
@@ -2503,7 +2782,7 @@ impl TuiApp {
                 if let Some((target, name)) = target {
                     self.explorer_prompt = Some(ExplorerPrompt {
                         kind: ExplorerPromptKind::Rename { target },
-                        value: name,
+                        value: TextInputState::from_text(name),
                     });
                     self.focus = FocusPane::ExplorerPrompt;
                 }
@@ -2560,7 +2839,7 @@ impl TuiApp {
             }
             KeyCode::Enter => {
                 if let Some(prompt) = self.explorer_prompt.take() {
-                    let name = prompt.value.trim().to_string();
+                    let name = prompt.value.as_str().trim().to_string();
                     if !name.is_empty() {
                         if let Some(tree) = &mut self.file_tree {
                             let res = match prompt.kind {
@@ -2586,74 +2865,61 @@ impl TuiApp {
                 }
                 self.focus = FocusPane::Sidebar;
             }
-            KeyCode::Backspace => {
+            _ => {
+                let mut copied: Option<String> = None;
+                let clip_in = if (key.modifiers.contains(KeyModifiers::CONTROL)
+                    && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V')))
+                    || (key.modifiers.contains(KeyModifiers::SHIFT) && key.code == KeyCode::Insert)
+                {
+                    self.paste_from_clipboard()
+                } else {
+                    String::new()
+                };
                 if let Some(p) = &mut self.explorer_prompt {
-                    p.value.pop();
+                    p.value
+                        .handle_key(key, || clip_in, |s| copied = Some(s.to_string()));
+                }
+                if let Some(text) = copied {
+                    self.copy_to_clipboard(&text);
                 }
             }
-            KeyCode::Char(c) => {
-                if let Some(p) = &mut self.explorer_prompt {
-                    p.value.push(c);
-                }
-            }
-            _ => {}
         }
     }
 
     // ────────────────────────── Global Search ──────────────────────────
 
     fn handle_search_input_key(&mut self, key: KeyEvent) {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        if ctrl {
-            match key.code {
-                KeyCode::Char('c') | KeyCode::Char('a') => {
-                    if !self.search_query.is_empty() {
-                        let q = self.search_query.clone();
-                        self.copy_to_clipboard(&q);
-                    }
-                    return;
-                }
-                KeyCode::Char('x') => {
-                    if !self.search_query.is_empty() {
-                        let q = std::mem::take(&mut self.search_query);
-                        self.copy_to_clipboard(&q);
-                        self.run_global_search();
-                    }
-                    return;
-                }
-                KeyCode::Char('v') => {
-                    let pasted = sanitize_single_line(&self.paste_from_clipboard());
-                    if !pasted.is_empty() {
-                        self.search_query.push_str(&pasted);
-                        self.run_global_search();
-                    }
-                    return;
-                }
-                KeyCode::Char('u') => {
-                    self.search_query.clear();
-                    self.run_global_search();
-                    return;
-                }
-                _ => {}
-            }
-        }
         match key.code {
-            KeyCode::Esc => self.focus = FocusPane::Editor,
+            KeyCode::Esc => {
+                self.focus = FocusPane::Editor;
+                return;
+            }
             KeyCode::Enter | KeyCode::Down => {
                 self.run_global_search();
                 if !self.search_results.is_empty() {
                     self.focus = FocusPane::Sidebar;
                 }
-            }
-            KeyCode::Backspace => {
-                self.search_query.pop();
-                self.run_global_search();
-            }
-            KeyCode::Char(c) if !ctrl => {
-                self.search_query.push(c);
-                self.run_global_search();
+                return;
             }
             _ => {}
+        }
+        let mut copied: Option<String> = None;
+        let clip_in = if (key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V')))
+            || (key.modifiers.contains(KeyModifiers::SHIFT) && key.code == KeyCode::Insert)
+        {
+            self.paste_from_clipboard()
+        } else {
+            String::new()
+        };
+        let outcome = self
+            .search_query
+            .handle_key(key, || clip_in, |s| copied = Some(s.to_string()));
+        if let Some(text) = copied {
+            self.copy_to_clipboard(&text);
+        }
+        if outcome == TextInputOutcome::Changed {
+            self.run_global_search();
         }
     }
 
@@ -2692,12 +2958,12 @@ impl TuiApp {
     fn run_global_search(&mut self) {
         self.search_results.clear();
         self.search_selected = 0;
-        if self.search_query.trim().is_empty() {
+        if self.search_query.as_str().trim().is_empty() {
             self.search_results.shrink_to_fit();
             return;
         }
         if let Some(tree) = &self.file_tree {
-            self.search_results = tree.search_text(&self.search_query, 60);
+            self.search_results = tree.search_text(self.search_query.as_str(), 60);
         }
     }
 
@@ -2781,6 +3047,9 @@ impl TuiApp {
             }
             KeyCode::Char('c') => {
                 self.focus = FocusPane::GitCommitInput;
+            }
+            KeyCode::Char('G') => {
+                self.open_git_graph();
             }
             KeyCode::Char('m') => {
                 self.open_palette(PaletteMode::GitMenu);
@@ -2867,6 +3136,7 @@ impl TuiApp {
             let text = repo.diff_file(&entry, staged);
             let rows = side_by_side_diff(&text);
             let file_name = entry.file_name().to_string();
+            self.git_graph_view = None;
             self.diff_view = Some(DiffView {
                 title: format!(
                     "{} ({})",
@@ -2885,6 +3155,218 @@ impl TuiApp {
     pub fn close_diff(&mut self) {
         self.diff_view = None;
         memory::reclaim_memory();
+    }
+
+    /// Opens the Git Graph in the central area, replacing any open diff.
+    pub fn open_git_graph(&mut self) {
+        let Some(repo) = self.git_repo.as_ref() else {
+            self.notice = Some("Git Graph: no Git repository in this workspace".to_string());
+            return;
+        };
+        let repo_name = repo
+            .root()
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| repo.root().display().to_string());
+        let commits = repo.graph_log(GIT_GRAPH_LIMIT);
+        self.diff_view = None;
+        self.sidebar_maximized = false;
+        self.terminal_maximized = false;
+        self.git_graph_view = Some(GitGraphView {
+            repo_name,
+            commits,
+            ..GitGraphView::default()
+        });
+        self.focus = FocusPane::Editor;
+    }
+
+    pub fn close_git_graph(&mut self) {
+        self.git_graph_view = None;
+        memory::reclaim_memory();
+    }
+
+    /// Selects commit `idx` and loads its changed files plus the first file's diff.
+    pub fn select_git_graph_commit(&mut self, idx: usize) {
+        let Some(repo) = self.git_repo.as_ref() else {
+            return;
+        };
+        let Some(view) = self.git_graph_view.as_mut() else {
+            return;
+        };
+        let Some(hash) = view.commits.get(idx).map(|c| c.hash.clone()) else {
+            return;
+        };
+        let files = repo.commit_files(&hash);
+        view.diff_rows = files
+            .first()
+            .map(|file| repo.commit_file_diff(&hash, &file.path))
+            .unwrap_or_default();
+        view.files = files;
+        view.selected = idx;
+        view.selected_file = 0;
+        view.diff_scroll = 0;
+        view.loaded_commit = Some(idx);
+        let has_files = !view.files.is_empty();
+        let short = view.commits[idx].short_hash.clone();
+
+        // Files add a bottom pane, which shrinks the list, so measure after loading.
+        let visible = self.git_graph_list_rows(has_files);
+        if let Some(view) = self.git_graph_view.as_mut() {
+            view.scroll = clamp_scroll_to_selection(idx, view.scroll, visible);
+        }
+        if !has_files {
+            self.notice = Some(format!("No changed files in {short}"));
+        }
+    }
+
+    /// Shows the diff of changed file `idx` in the loaded commit.
+    pub fn select_git_graph_file(&mut self, idx: usize) {
+        let Some(repo) = self.git_repo.as_ref() else {
+            return;
+        };
+        let Some(view) = self.git_graph_view.as_mut() else {
+            return;
+        };
+        let Some(hash) = view
+            .loaded_commit
+            .and_then(|c| view.commits.get(c))
+            .map(|c| c.hash.clone())
+        else {
+            return;
+        };
+        let Some(file_path) = view.files.get(idx).map(|f| f.path.clone()) else {
+            return;
+        };
+        view.diff_rows = repo.commit_file_diff(&hash, &file_path);
+        view.selected_file = idx;
+        view.diff_scroll = 0;
+    }
+
+    /// Commit rows the list pane shows for the current layout (fallback before first render).
+    fn git_graph_list_rows(&self, has_files: bool) -> usize {
+        let rows = git_graph_panes(self.layout_rects.editor, has_files)
+            .list
+            .height as usize;
+        if rows == 0 {
+            GIT_GRAPH_FALLBACK_ROWS
+        } else {
+            rows
+        }
+    }
+
+    fn handle_git_graph_key(&mut self, key: KeyEvent) {
+        let page = match self.git_graph_view.as_ref() {
+            Some(view) => self.git_graph_list_rows(!view.files.is_empty()) as isize,
+            None => return,
+        };
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => self.close_git_graph(),
+            KeyCode::Char('r' | 'R') if self.git_repos.len() > 1 => {
+                let next = (self.active_git_repo + 1) % self.git_repos.len();
+                self.select_git_repo(next);
+                self.open_git_graph();
+            }
+            KeyCode::Tab => {
+                if let Some(view) = &mut self.git_graph_view {
+                    view.focus_diff = !view.focus_diff;
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => self.step_git_graph(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.step_git_graph(1),
+            KeyCode::PageUp => self.step_git_graph(-page),
+            KeyCode::PageDown => self.step_git_graph(page),
+            KeyCode::Enter => {
+                if let Some(idx) = self.git_graph_view.as_ref().map(|v| v.selected) {
+                    self.select_git_graph_commit(idx);
+                }
+            }
+            KeyCode::Char('[') | KeyCode::Left => self.cycle_git_graph_file(-1),
+            KeyCode::Char(']') | KeyCode::Right => self.cycle_git_graph_file(1),
+            _ => {}
+        }
+    }
+
+    /// Moves the commit selection, or scrolls the diff when it has focus.
+    fn step_git_graph(&mut self, delta: isize) {
+        let Some(view) = self.git_graph_view.as_ref() else {
+            return;
+        };
+        let visible = self.git_graph_list_rows(!view.files.is_empty());
+        let Some(view) = self.git_graph_view.as_mut() else {
+            return;
+        };
+        if view.focus_diff {
+            let max = view.diff_rows.len().saturating_sub(1);
+            view.diff_scroll = offset_clamped(view.diff_scroll, delta, max);
+        } else if !view.commits.is_empty() {
+            let max = view.commits.len() - 1;
+            let next = offset_clamped(view.selected, delta, max);
+            view.selected = next;
+            view.scroll = clamp_scroll_to_selection(next, view.scroll, visible);
+        }
+    }
+
+    fn cycle_git_graph_file(&mut self, delta: isize) {
+        let Some(view) = self.git_graph_view.as_ref() else {
+            return;
+        };
+        let count = view.files.len();
+        if count == 0 {
+            return;
+        }
+        let next = (view.selected_file as isize + delta).rem_euclid(count as isize) as usize;
+        self.select_git_graph_file(next);
+    }
+
+    fn handle_git_graph_click(&mut self, col: u16, row: u16) {
+        let Some(view) = self.git_graph_view.as_ref() else {
+            return;
+        };
+        let panes = git_graph_panes(self.layout_rects.editor, !view.files.is_empty());
+        if contains(panes.list, col, row) {
+            let visible = panes.list.height as usize;
+            let start = git_graph_window_start(view.scroll, view.commits.len(), visible);
+            let idx = start + row.saturating_sub(panes.list.y) as usize;
+            if idx < view.commits.len() {
+                if let Some(view) = &mut self.git_graph_view {
+                    view.focus_diff = false;
+                }
+                self.select_git_graph_commit(idx);
+            }
+        } else if contains(panes.diff, col, row) {
+            if let Some(view) = &mut self.git_graph_view {
+                view.focus_diff = true;
+            }
+        }
+    }
+
+    /// Wheel over the diff pane scrolls the diff; elsewhere it scrolls the commit list.
+    fn scroll_git_graph(&mut self, delta: isize, col: u16, row: u16) {
+        let Some(view) = self.git_graph_view.as_ref() else {
+            return;
+        };
+        let has_files = !view.files.is_empty();
+        let panes = git_graph_panes(self.layout_rects.editor, has_files);
+        let visible = self.git_graph_list_rows(has_files);
+        let next_diff = offset_clamped(
+            view.diff_scroll,
+            delta,
+            view.diff_rows.len().saturating_sub(1),
+        );
+        let next_list = offset_clamped(
+            git_graph_window_start(view.scroll, view.commits.len(), visible),
+            delta,
+            view.commits.len().saturating_sub(visible),
+        );
+        let Some(view) = self.git_graph_view.as_mut() else {
+            return;
+        };
+        if contains(panes.diff, col, row) {
+            view.diff_scroll = next_diff;
+        } else {
+            view.scroll = next_list;
+        }
     }
 
     pub fn refresh_git_status(&mut self) {
@@ -2942,6 +3424,7 @@ impl TuiApp {
         }
         let len = self.git_repos.len() as isize;
         let next = ((self.active_git_repo as isize + delta).rem_euclid(len)) as usize;
+        self.git_graph_view = None;
         self.active_git_repo = next;
         self.git_repo = self.git_repos.get(next).cloned();
         self.git_status = GitStatus::default();
@@ -3083,13 +3566,379 @@ impl TuiApp {
 
     // ────────────────────────── Find / Replace ──────────────────────────
 
+    // ────────────────────────── Agents ──────────────────────────
+
+    /// Toggles full-expand/maximize on the active section (terminal all the way to the top,
+    /// or sidebar/Git/Agents across the full width).
+    pub fn toggle_maximize_active_panel(&mut self) {
+        if self.terminal_maximized {
+            self.terminal_maximized = false;
+            self.notice = Some("Restored terminal size".to_string());
+            return;
+        }
+        if self.sidebar_maximized {
+            self.sidebar_maximized = false;
+            self.notice = Some("Restored sidebar size".to_string());
+            return;
+        }
+        match self.focus {
+            FocusPane::Terminal => {
+                if self.terminal_open {
+                    self.terminal_maximized = true;
+                    self.notice = Some("Terminal maximized (Alt+M to restore)".to_string());
+                }
+            }
+            FocusPane::Sidebar | FocusPane::SearchInput | FocusPane::GitCommitInput => {
+                if self.sidebar_open {
+                    self.sidebar_maximized = true;
+                    self.notice = Some("Sidebar maximized (Alt+M to restore)".to_string());
+                }
+            }
+            _ => {
+                if self.terminal_open {
+                    self.terminal_maximized = true;
+                    self.notice = Some("Terminal maximized (Alt+M to restore)".to_string());
+                } else if self.sidebar_open {
+                    self.sidebar_maximized = true;
+                    self.notice = Some("Sidebar maximized (Alt+M to restore)".to_string());
+                }
+            }
+        }
+    }
+
+    /// Re-scans `herdr` workspaces/agents (with local process fallback) on a background thread.
+    pub fn refresh_agents(&mut self) {
+        self.agents_gen = self.agents_gen.wrapping_add(1);
+        let gen = self.agents_gen;
+        let roots: Vec<PathBuf> = self
+            .file_tree
+            .as_ref()
+            .map(|t| t.roots().to_vec())
+            .unwrap_or_default();
+        self.agents_loading = true;
+        let tx = self.agents_tx.clone();
+        let spawned = thread::Builder::new()
+            .name("tui-agents".to_string())
+            .spawn(move || {
+                let snapshot = workspace::fetch_herdr_snapshot(&roots);
+                let agents = if snapshot.available {
+                    Vec::new()
+                } else {
+                    workspace::detect_running_agents(&roots)
+                };
+                let _ = tx.send((gen, snapshot, agents));
+            });
+        if spawned.is_err() {
+            self.agents_loading = false;
+        }
+    }
+
+    /// Opens the integrated terminal (if needed), maximizes it all the way to the top,
+    /// and runs `command` inside it.
+    fn run_command_in_terminal(&mut self, command: &str, notice: String) {
+        self.sidebar_maximized = false;
+        if self.terminal_open && self.terminal.is_none() {
+            self.terminal_open = false;
+        }
+        if !self.terminal_open {
+            self.toggle_terminal();
+        }
+        if !self.terminal_open {
+            return;
+        }
+        self.terminal_maximized = true;
+        let eol = if cfg!(windows) { "\r\n" } else { "\n" };
+        let input = format!("{command}{eol}");
+        if let Some(term) = self.terminal.as_mut() {
+            match term.write_input(input.as_bytes()) {
+                Ok(()) => self.notice = Some(notice),
+                Err(err) => self.notice = Some(format!("Terminal write failed: {err}")),
+            }
+        }
+        self.focus = FocusPane::Terminal;
+        self.agents_refresh_due = Some(Instant::now() + AGENT_LAUNCH_SETTLE);
+    }
+
+    /// Cycles to the next Herdr workspace via `herdr workspace focus <id>` in background.
+    pub fn cycle_herdr_workspace(&mut self) {
+        if self.herdr_snapshot.workspaces.is_empty() {
+            self.notice = Some("No herdr workspaces available".to_string());
+            return;
+        }
+        let cur = self
+            .herdr_snapshot
+            .workspaces
+            .iter()
+            .position(|w| w.focused)
+            .unwrap_or(0);
+        let next = (cur + 1) % self.herdr_snapshot.workspaces.len();
+        let ws = &self.herdr_snapshot.workspaces[next];
+        let ws_id = ws.workspace_id.clone();
+        let label = ws.label.clone();
+        self.notice = Some(format!("Switching herdr workspace to {label}…"));
+        let _ = thread::Builder::new()
+            .name("tui-herdr-ws".to_string())
+            .spawn(move || {
+                let _ = workspace::focus_herdr_workspace(&ws_id);
+            });
+        self.agents_refresh_due = Some(Instant::now() + Duration::from_millis(300));
+    }
+
+    /// Launches the full `herdr` TUI inside the integrated terminal.
+    pub fn open_herdr_in_terminal(&mut self) {
+        self.run_command_in_terminal(
+            herdr_launch_command(),
+            "Opened herdr in terminal (Alt+M to maximize)".to_string(),
+        );
+    }
+
+    /// Attaches the integrated terminal directly to a live Herdr terminal (pure terminal, no Herdr chrome),
+    /// reusing the open terminal if already attached to the same target.
+    pub fn attach_herdr_agent(&mut self, pane_id: &str, terminal_id: Option<&str>, title: &str) {
+        let (key, cmd) = match terminal_id.and_then(herdr_terminal_attach_command) {
+            Some(c) => (terminal_id.unwrap_or(pane_id).to_string(), c),
+            None => match herdr_attach_command(pane_id) {
+                Some(c) => (pane_id.to_string(), c),
+                None => {
+                    self.notice = Some(format!("Invalid herdr pane id: {pane_id}"));
+                    return;
+                }
+            },
+        };
+        if self.attached_herdr_pane.as_deref() == Some(key.as_str())
+            && self.terminal_open
+            && self.terminal.is_some()
+        {
+            self.sidebar_maximized = false;
+            self.terminal_maximized = true;
+            self.focus = FocusPane::Terminal;
+            self.notice = Some(format!("Focused {title}"));
+            return;
+        }
+        self.attached_herdr_pane = Some(key);
+        self.run_command_in_terminal(&cmd, format!("Attached to {title} in terminal"));
+    }
+
+    pub fn new_herdr_tab(&mut self) {
+        let Some(ws_id) = self
+            .herdr_snapshot
+            .workspaces
+            .iter()
+            .find(|w| w.focused)
+            .or_else(|| self.herdr_snapshot.workspaces.first())
+            .map(|w| w.workspace_id.clone())
+        else {
+            self.notice = Some("No active herdr workspace".to_string());
+            return;
+        };
+        self.notice = Some("Creating herdr tab…".to_string());
+        let _ = thread::Builder::new()
+            .name("tui-herdr-tab-new".to_string())
+            .spawn(move || {
+                let _ = workspace::create_herdr_tab(&ws_id, None);
+            });
+        self.agents_refresh_due = Some(Instant::now() + Duration::from_millis(300));
+    }
+
+    pub fn new_herdr_workspace(&mut self) {
+        let root = self
+            .file_tree
+            .as_ref()
+            .and_then(|t| t.roots().first().cloned());
+        self.notice = Some("Creating herdr workspace…".to_string());
+        let _ = thread::Builder::new()
+            .name("tui-herdr-ws-new".to_string())
+            .spawn(move || {
+                let _ = workspace::create_herdr_workspace(root.as_deref(), None);
+            });
+        self.agents_refresh_due = Some(Instant::now() + Duration::from_millis(300));
+    }
+
+    pub fn close_focused_herdr_tab(&mut self) {
+        let Some((tab_id, term_id, pane_id)) = self
+            .herdr_snapshot
+            .tabs
+            .iter()
+            .find(|t| t.focused)
+            .map(|t| (t.tab_id.clone(), t.terminal_id.clone(), t.pane_id.clone()))
+        else {
+            self.notice = Some("No focused herdr tab".to_string());
+            return;
+        };
+        if self.attached_herdr_pane.as_deref() == term_id.as_deref()
+            || self.attached_herdr_pane.as_deref() == pane_id.as_deref()
+        {
+            self.attached_herdr_pane = None;
+        }
+        self.notice = Some("Closing herdr tab…".to_string());
+        let _ = thread::Builder::new()
+            .name("tui-herdr-tab-close".to_string())
+            .spawn(move || {
+                let _ = workspace::close_herdr_tab(&tab_id);
+            });
+        self.agents_refresh_due = Some(Instant::now() + Duration::from_millis(300));
+    }
+
+    /// Types `harness` into the integrated terminal (opening it when needed), then schedules a rescan.
+    pub fn launch_agent(&mut self, harness: AgentHarness) {
+        self.preferred_agent_harness = harness;
+        self.launched_agent_harness = Some(harness);
+        self.run_command_in_terminal(
+            harness.launch_command(),
+            format!("Starting {} in terminal", harness.display_name()),
+        );
+    }
+
+    fn agents_item_count(&self) -> usize {
+        if self.herdr_snapshot.available {
+            self.herdr_snapshot.agents.len()
+        } else {
+            self.running_agents.len()
+        }
+    }
+
+    /// Shows the Agents sidebar and focuses it, rescanning processes.
+    fn focus_agents_sidebar(&mut self) {
+        if !self.layout.has_any_sidebar() {
+            self.layout.set_explorer_position(PanelPosition::Left);
+            self.save_session();
+        }
+        self.sidebar_open = true;
+        self.sidebar_tab = SidebarTab::Agents;
+        self.focus = FocusPane::Sidebar;
+        self.refresh_agents();
+    }
+
+    /// Work to do whenever a sidebar tab becomes visible via keyboard or header click.
+    fn on_sidebar_tab_shown(&mut self) {
+        match self.sidebar_tab {
+            SidebarTab::Git => {
+                self.terminal_maximized = false;
+                self.refresh_git_status();
+            }
+            SidebarTab::Agents => self.refresh_agents(),
+            SidebarTab::Explorer | SidebarTab::Search => {
+                self.terminal_maximized = false;
+            }
+        }
+    }
+
+    /// Selects a running agent; with the terminal open, focuses it.
+    fn select_agent(&mut self, idx: usize) {
+        if idx >= self.running_agents.len() {
+            return;
+        }
+        self.agents_selected = idx;
+        self.ensure_agents_selected_visible();
+        if self.terminal_open && self.terminal.is_some() {
+            self.focus = FocusPane::Terminal;
+        }
+    }
+
+    /// Enter: attach the selected Herdr agent in the integrated terminal (or fallback local agent).
+    fn activate_selected_agent(&mut self) {
+        if self.herdr_snapshot.available {
+            if let Some(agent) = self.herdr_snapshot.agents.get(self.agents_selected).cloned() {
+                self.attach_herdr_agent(
+                    &agent.pane_id,
+                    agent.terminal_id.as_deref(),
+                    &agent.title,
+                );
+            } else {
+                self.new_herdr_tab();
+            }
+            return;
+        }
+        let Some(agent) = self.running_agents.get(self.agents_selected).cloned() else {
+            let harness = self.preferred_agent_harness;
+            self.launch_agent(harness);
+            return;
+        };
+        if self.terminal_open && self.terminal.is_some() {
+            self.focus = FocusPane::Terminal;
+            self.notice = Some(format!(
+                "Agent: {} {} #{}",
+                agent.harness.badge(),
+                agent.name,
+                agent.pid
+            ));
+        } else {
+            self.launch_agent(agent.harness);
+        }
+    }
+
+    fn handle_agents_sidebar_key(&mut self, key: KeyEvent) {
+        let total = self.agents_item_count();
+        match key.code {
+            KeyCode::Esc => {
+                self.terminal_maximized = false;
+                self.focus = FocusPane::Editor;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.agents_selected = self.agents_selected.saturating_sub(1);
+                self.ensure_agents_selected_visible();
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if total > 0 {
+                    self.agents_selected = (self.agents_selected + 1).min(total - 1);
+                    self.ensure_agents_selected_visible();
+                }
+            }
+            KeyCode::Char('h' | 'H') => self.open_herdr_in_terminal(),
+            KeyCode::Char('w' | 'W') => self.cycle_herdr_workspace(),
+            KeyCode::Char('n') => self.new_herdr_tab(),
+            KeyCode::Char('N') => self.new_herdr_workspace(),
+            KeyCode::Char('x') => self.close_focused_herdr_tab(),
+            KeyCode::Char('1') => self.launch_agent(AgentHarness::Pi),
+            KeyCode::Char('2') => self.launch_agent(AgentHarness::OpenCode),
+            KeyCode::Char('3') => self.launch_agent(AgentHarness::Agy),
+            KeyCode::Char('r' | 'R') => self.refresh_agents(),
+            KeyCode::Enter => self.activate_selected_agent(),
+            _ => {}
+        }
+    }
+
+    /// Mouse on the Agents body: `rel_idx` is the row below the sidebar's tab header.
+    fn handle_agents_row_click(&mut self, rel_idx: usize, col: u16, rect: Rect) {
+        if rel_idx < AGENTS_LIST_START_ROW {
+            let rel_col = col.saturating_sub(rect.x) as usize;
+            match agents_quick_action_at(rel_idx, rel_col) {
+                Some(AgentsQuickAction::Launch(harness)) => self.launch_agent(harness),
+                Some(AgentsQuickAction::Refresh) => self.refresh_agents(),
+                None => {}
+            }
+            return;
+        }
+        let idx = self.agents_scroll + (rel_idx - AGENTS_LIST_START_ROW);
+        self.select_agent(idx);
+    }
+
+    fn clamp_agents_selection(&mut self) {
+        let last = self.running_agents.len().saturating_sub(1);
+        self.agents_selected = self.agents_selected.min(last);
+        self.ensure_agents_selected_visible();
+    }
+
+    fn ensure_agents_selected_visible(&mut self) {
+        let sidebar_h = self.layout_rects.sidebar.height as usize;
+        let visible = if sidebar_h == 0 {
+            AGENTS_FALLBACK_VISIBLE_ROWS
+        } else {
+            // Minus the sidebar tab header and the rows above the list.
+            sidebar_h.saturating_sub(1 + AGENTS_LIST_START_ROW).max(1)
+        };
+        self.agents_scroll =
+            clamp_scroll_to_selection(self.agents_selected, self.agents_scroll, visible);
+    }
+
     fn open_find(&mut self, with_replace: bool) {
         self.diff_view = None;
+        self.git_graph_view = None;
         self.find_open = true;
         self.find_with_replace = with_replace;
         self.focus = FocusPane::FindInput;
         if !self.find_query.is_empty() {
-            let q = self.find_query.clone();
+            let q = self.find_query.as_str().to_string();
             if let Some(ed) = self.active_editor_mut() {
                 ed.update_find(&q);
             }
@@ -3109,73 +3958,18 @@ impl TuiApp {
     fn handle_find_key(&mut self, key: KeyEvent) {
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        if ctrl {
-            match key.code {
-                KeyCode::Char('c') | KeyCode::Char('a') => {
-                    let text = if self.focus == FocusPane::FindInput {
-                        self.find_query.clone()
-                    } else {
-                        self.replace_query.clone()
-                    };
-                    if !text.is_empty() {
-                        self.copy_to_clipboard(&text);
-                    }
-                    return;
-                }
-                KeyCode::Char('x') => {
-                    let cut = if self.focus == FocusPane::FindInput {
-                        std::mem::take(&mut self.find_query)
-                    } else {
-                        std::mem::take(&mut self.replace_query)
-                    };
-                    if !cut.is_empty() {
-                        self.copy_to_clipboard(&cut);
-                        if self.focus == FocusPane::FindInput {
-                            if let Some(ed) = self.active_editor_mut() {
-                                ed.update_find("");
-                            }
-                        }
-                    }
-                    return;
-                }
-                KeyCode::Char('v') => {
-                    let pasted = sanitize_single_line(&self.paste_from_clipboard());
-                    if !pasted.is_empty() {
-                        if self.focus == FocusPane::FindInput {
-                            self.find_query.push_str(&pasted);
-                            let q = self.find_query.clone();
-                            if let Some(ed) = self.active_editor_mut() {
-                                ed.update_find(&q);
-                            }
-                            self.ensure_active_cursor_visible();
-                        } else {
-                            self.replace_query.push_str(&pasted);
-                        }
-                    }
-                    return;
-                }
-                KeyCode::Char('u') => {
-                    if self.focus == FocusPane::FindInput {
-                        self.find_query.clear();
-                        if let Some(ed) = self.active_editor_mut() {
-                            ed.update_find("");
-                        }
-                    } else {
-                        self.replace_query.clear();
-                    }
-                    return;
-                }
-                _ => {}
-            }
-        }
         match key.code {
-            KeyCode::Esc => self.close_find(),
+            KeyCode::Esc => {
+                self.close_find();
+                return;
+            }
             KeyCode::Tab if self.find_with_replace => {
                 self.focus = if self.focus == FocusPane::FindInput {
                     FocusPane::ReplaceInput
                 } else {
                     FocusPane::FindInput
                 };
+                return;
             }
             KeyCode::Enter => {
                 if self.focus == FocusPane::FindInput {
@@ -3184,8 +3978,8 @@ impl TuiApp {
                     }
                     self.ensure_active_cursor_visible();
                 } else {
-                    let q = self.find_query.clone();
-                    let r = self.replace_query.clone();
+                    let q = self.find_query.as_str().to_string();
+                    let r = self.replace_query.as_str().to_string();
                     if let Some(ed) = self.active_editor_mut() {
                         if ctrl {
                             let n = ed.replace_all(&q, &r);
@@ -3196,32 +3990,36 @@ impl TuiApp {
                     }
                     self.ensure_active_cursor_visible();
                 }
-            }
-            KeyCode::Backspace => {
-                if self.focus == FocusPane::FindInput {
-                    self.find_query.pop();
-                    let q = self.find_query.clone();
-                    if let Some(ed) = self.active_editor_mut() {
-                        ed.update_find(&q);
-                    }
-                    self.ensure_active_cursor_visible();
-                } else {
-                    self.replace_query.pop();
-                }
-            }
-            KeyCode::Char(c) if !ctrl => {
-                if self.focus == FocusPane::FindInput {
-                    self.find_query.push(c);
-                    let q = self.find_query.clone();
-                    if let Some(ed) = self.active_editor_mut() {
-                        ed.update_find(&q);
-                    }
-                    self.ensure_active_cursor_visible();
-                } else {
-                    self.replace_query.push(c);
-                }
+                return;
             }
             _ => {}
+        }
+
+        let mut copied: Option<String> = None;
+        let clip_in = if (ctrl && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V')))
+            || (shift && key.code == KeyCode::Insert)
+        {
+            self.paste_from_clipboard()
+        } else {
+            String::new()
+        };
+        let is_find = self.focus == FocusPane::FindInput;
+        let outcome = if is_find {
+            self.find_query
+                .handle_key(key, || clip_in, |s| copied = Some(s.to_string()))
+        } else {
+            self.replace_query
+                .handle_key(key, || clip_in, |s| copied = Some(s.to_string()))
+        };
+        if let Some(text) = copied {
+            self.copy_to_clipboard(&text);
+        }
+        if outcome == TextInputOutcome::Changed && is_find {
+            let q = self.find_query.as_str().to_string();
+            if let Some(ed) = self.active_editor_mut() {
+                ed.update_find(&q);
+            }
+            self.ensure_active_cursor_visible();
         }
     }
 
@@ -3269,7 +4067,7 @@ impl TuiApp {
             (false, false, false, KeyCode::F(1) | KeyCode::F(6))
                 | (true, true, false, KeyCode::Char('P' | 'p'))
                 | (true, false, false, KeyCode::Char('p' | 's' | 'q'))
-                | (false, false, true, KeyCode::Char('e' | 'g' | 's' | 't' | 'p' | 'l' | 'o'))
+                | (false, false, true, KeyCode::Char('e' | 'g' | 's' | 't' | 'p' | 'l' | 'o' | 'a'))
         );
         if is_workbench_shortcut {
             return false;
@@ -3436,7 +4234,7 @@ impl TuiApp {
         self.palette_selected = 0;
         self.palette_folder_gen = self.palette_folder_gen.wrapping_add(1);
         let gen = self.palette_folder_gen;
-        let query = self.palette_query.clone();
+        let query = self.palette_query.as_str().to_string();
         let workspace_root = self.workspace_dir().map(Path::to_path_buf);
         let tx = self.folder_search_tx.clone();
         thread::spawn(move || {
@@ -3503,7 +4301,7 @@ impl TuiApp {
     fn preview_selected_palette_item(&mut self) {
         match self.palette_mode {
             PaletteMode::ThemePicker => {
-                let q = self.palette_query.to_lowercase();
+                let q = self.palette_query.as_str().to_lowercase();
                 if let Some(theme) = Theme::all_builtin()
                     .into_iter()
                     .filter(|t| q.is_empty() || t.name.to_lowercase().contains(&q))
@@ -3513,7 +4311,7 @@ impl TuiApp {
                 }
             }
             PaletteMode::LayoutPicker => {
-                let q = self.palette_query.to_lowercase();
+                let q = self.palette_query.as_str().to_lowercase();
                 let preset = TuiLayoutPreset::SELECTABLE
                     .iter()
                     .copied()
@@ -3627,6 +4425,7 @@ impl TuiApp {
             SidebarTab::Explorer => "explorer",
             SidebarTab::Search => "search",
             SidebarTab::Git => "git",
+            SidebarTab::Agents => "agents",
         };
         ctx.set_str("activeView", active_view);
         ctx
@@ -3640,7 +4439,7 @@ impl TuiApp {
     }
 
     pub fn filtered_palette_items(&self) -> Vec<(String, String)> {
-        let q = self.palette_query.to_lowercase();
+        let q = self.palette_query.as_str().to_lowercase();
         match self.palette_mode {
             PaletteMode::Commands => COMMANDS
                 .iter()
@@ -3671,11 +4470,11 @@ impl TuiApp {
                 })
                 .collect(),
             PaletteMode::GoToLine => vec![(
-                format!("Jump to line: {}", self.palette_query),
+                format!("Jump to line: {}", self.palette_query.as_str()),
                 "Enter".to_string(),
             )],
             PaletteMode::SaveAs => vec![(
-                format!("Save file as: {}", self.palette_query),
+                format!("Save file as: {}", self.palette_query.as_str()),
                 "Enter".to_string(),
             )],
             PaletteMode::OpenFolder | PaletteMode::AddFolder => {
@@ -3686,7 +4485,7 @@ impl TuiApp {
                         "Open folder"
                     };
                     vec![(
-                        format!("{verb}: {}", self.palette_query),
+                        format!("{verb}: {}", self.palette_query.as_str()),
                         "Enter".to_string(),
                     )]
                 } else {
@@ -4114,59 +4913,61 @@ impl TuiApp {
                 ) =>
             {
                 if let Some(chosen) = self.palette_folders.get(self.palette_selected).cloned() {
-                    self.palette_query =
-                        format!("{}{}", chosen.display(), std::path::MAIN_SEPARATOR);
+                    self.palette_query
+                        .set_text(format!("{}{}", chosen.display(), std::path::MAIN_SEPARATOR));
                     self.palette_selected = 0;
                     self.refresh_palette_folders();
                 }
             }
             KeyCode::Enter => self.confirm_palette(),
-            KeyCode::Backspace => {
-                self.palette_query.pop();
-                self.palette_selected = 0;
-                if self.palette_mode == PaletteMode::QuickOpen {
-                    if let Some(tree) = &self.file_tree {
-                        self.palette_files = tree
-                            .search_files(&self.palette_query, 20)
-                            .into_iter()
-                            .map(|(_, p)| p)
-                            .collect();
-                    }
-                } else if matches!(
-                    self.palette_mode,
-                    PaletteMode::OpenFolder | PaletteMode::AddFolder
-                ) {
-                    self.refresh_palette_folders();
+            _ => {
+                let mut copied: Option<String> = None;
+                let clip_in = if (key.modifiers.contains(KeyModifiers::CONTROL)
+                    && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V')))
+                    || (key.modifiers.contains(KeyModifiers::SHIFT) && key.code == KeyCode::Insert)
+                {
+                    self.paste_from_clipboard()
+                } else {
+                    String::new()
+                };
+                let outcome = self.palette_query.handle_key(
+                    key,
+                    || clip_in,
+                    |s| copied = Some(s.to_string()),
+                );
+                if let Some(text) = copied {
+                    self.copy_to_clipboard(&text);
                 }
-                self.preview_selected_palette_item();
-            }
-            KeyCode::Char(c) => {
-                self.palette_query.push(c);
-                self.palette_selected = 0;
-                if self.palette_mode == PaletteMode::QuickOpen {
-                    if let Some(tree) = &self.file_tree {
-                        self.palette_files = tree
-                            .search_files(&self.palette_query, 20)
-                            .into_iter()
-                            .map(|(_, p)| p)
-                            .collect();
-                    }
-                } else if matches!(
-                    self.palette_mode,
-                    PaletteMode::OpenFolder | PaletteMode::AddFolder
-                ) {
-                    self.refresh_palette_folders();
+                if outcome == TextInputOutcome::Changed {
+                    self.palette_selected = 0;
+                    self.refresh_palette_after_query_change();
                 }
-                self.preview_selected_palette_item();
             }
-            _ => {}
         }
+    }
+
+    fn refresh_palette_after_query_change(&mut self) {
+        if self.palette_mode == PaletteMode::QuickOpen {
+            if let Some(tree) = &self.file_tree {
+                self.palette_files = tree
+                    .search_files(self.palette_query.as_str(), 20)
+                    .into_iter()
+                    .map(|(_, p)| p)
+                    .collect();
+            }
+        } else if matches!(
+            self.palette_mode,
+            PaletteMode::OpenFolder | PaletteMode::AddFolder
+        ) {
+            self.refresh_palette_folders();
+        }
+        self.preview_selected_palette_item();
     }
 
     fn confirm_palette(&mut self) {
         let mode = self.palette_mode;
         let sel = self.palette_selected;
-        let query = self.palette_query.clone();
+        let query = self.palette_query.as_str().to_string();
 
         match mode {
             PaletteMode::Commands => {
@@ -4405,6 +5206,7 @@ impl TuiApp {
                 self.focus = FocusPane::SearchInput;
             }
             "view.git" | "workbench.view.scm" => self.focus_git_sidebar(),
+            "workbench.view.agents" => self.focus_agents_sidebar(),
             "view.cyclePane" => self.cycle_focus_pane(),
             "view.terminal" | "workbench.action.terminal.toggleTerminal" => self.toggle_terminal(),
             "view.layoutPreset" => self.open_palette(PaletteMode::LayoutPicker),
@@ -4460,6 +5262,7 @@ impl TuiApp {
                     self.open_palette(PaletteMode::FileHistory);
                 }
             }
+            "git.openGraph" => self.open_git_graph(),
             "edit.find" | "actions.find" => self.open_find(false),
             "edit.replace" | "editor.action.startFindReplaceAction" => self.open_find(true),
             "edit.copy" | "editor.action.clipboardCopyAction" => self.copy_active_selection(),
@@ -4548,6 +5351,7 @@ impl TuiApp {
 
     pub fn open_or_focus_file(&mut self, path: PathBuf) {
         self.diff_view = None;
+        self.git_graph_view = None;
         self.reveal_in_explorer(&path);
         if let Some(idx) = self
             .tabs
@@ -4565,6 +5369,7 @@ impl TuiApp {
 
     pub fn open_new_untitled(&mut self) {
         self.diff_view = None;
+        self.git_graph_view = None;
         self.release_inactive_tab(self.active_tab);
         self.tabs.push(TuiEditor::open(None));
         self.active_tab = self.tabs.len() - 1;
@@ -4574,6 +5379,7 @@ impl TuiApp {
         if idx >= self.tabs.len() {
             return;
         }
+        self.git_graph_view = None;
         if idx != self.active_tab {
             self.release_inactive_tab(self.active_tab);
             self.active_tab = idx;
@@ -5417,6 +6223,160 @@ fn contains(rect: Rect, col: u16, row: u16) -> bool {
         && col < rect.x.saturating_add(rect.width)
         && row >= rect.y
         && row < rect.y.saturating_add(rect.height)
+}
+
+#[cfg(test)]
+mod agents_tests {
+    use super::*;
+
+    fn agent(pid: u32, harness: AgentHarness) -> RunningAgent {
+        RunningAgent {
+            pid,
+            harness,
+            name: harness.launch_command().to_string(),
+            command_line: harness.launch_command().to_string(),
+            cwd: None,
+            workspace_match: false,
+        }
+    }
+
+    fn press(app: &mut TuiApp, code: KeyCode) {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    fn pids(app: &TuiApp) -> Vec<u32> {
+        app.running_agents.iter().map(|a| a.pid).collect()
+    }
+
+    fn active_view(app: &TuiApp) -> Option<String> {
+        app.context_map()
+            .get("activeView")
+            .and_then(|value| value.as_str())
+            .map(str::to_owned)
+    }
+
+    #[test]
+    fn stale_agent_scans_are_dropped_and_latest_generation_wins() {
+        let mut app = TuiApp::new_with_session_path(Vec::new(), None);
+        // Simulate two overlapping scans without spawning real process probes.
+        app.agents_gen = 5;
+        app.agents_loading = true;
+        app.agents_tx
+            .send((4, HerdrSnapshot::default(), vec![agent(1, AgentHarness::Pi)]))
+            .unwrap();
+        app.agents_tx
+            .send((
+                5,
+                HerdrSnapshot::default(),
+                vec![agent(2, AgentHarness::OpenCode), agent(3, AgentHarness::Agy)],
+            ))
+            .unwrap();
+        assert!(app.tick(1));
+        assert!(!app.agents_loading);
+        assert_eq!(pids(&app), vec![2, 3]);
+
+        // A late result from an older generation must not overwrite the list.
+        app.agents_tx
+            .send((4, HerdrSnapshot::default(), vec![agent(9, AgentHarness::Pi)]))
+            .unwrap();
+        app.tick(2);
+        assert_eq!(pids(&app), vec![2, 3]);
+    }
+
+    #[test]
+    fn agents_keys_navigate_clamp_refresh_and_escape() {
+        let mut app = TuiApp::new_with_session_path(Vec::new(), None);
+        app.sidebar_open = true;
+        app.sidebar_tab = SidebarTab::Agents;
+        app.focus = FocusPane::Sidebar;
+        app.running_agents = vec![
+            agent(10, AgentHarness::Pi),
+            agent(20, AgentHarness::OpenCode),
+            agent(30, AgentHarness::Agy),
+        ];
+
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.agents_selected, 1);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.agents_selected, 2, "selection clamps at the last agent");
+        press(&mut app, KeyCode::Char('k'));
+        assert_eq!(app.agents_selected, 1);
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.agents_selected, 0, "selection clamps at the first agent");
+
+        // `r` starts a rescan; its result is only applied by tick(), so the list is unchanged.
+        press(&mut app, KeyCode::Char('r'));
+        assert!(app.agents_loading);
+        assert_eq!(pids(&app), vec![10, 20, 30]);
+
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.focus, FocusPane::Editor);
+    }
+
+    #[test]
+    fn agents_view_is_reached_by_tab_cycle_alt_a_and_command() {
+        let mut app = TuiApp::new_with_session_path(Vec::new(), None);
+        app.sidebar_open = true;
+        app.sidebar_tab = SidebarTab::Git;
+        app.focus = FocusPane::Sidebar;
+
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.sidebar_tab, SidebarTab::Agents);
+        assert_eq!(active_view(&app).as_deref(), Some("agents"));
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.sidebar_tab, SidebarTab::Explorer);
+
+        app.focus = FocusPane::Editor;
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT));
+        assert_eq!(app.sidebar_tab, SidebarTab::Agents);
+        assert_eq!(app.focus, FocusPane::Sidebar);
+        assert!(app.sidebar_open);
+
+        app.sidebar_tab = SidebarTab::Explorer;
+        app.focus = FocusPane::Editor;
+        assert!(app.execute_command("workbench.view.agents"));
+        assert_eq!(app.sidebar_tab, SidebarTab::Agents);
+        assert!(COMMANDS
+            .iter()
+            .any(|c| c.id == "workbench.view.agents" && c.shortcut == "Alt+A"));
+    }
+
+    #[test]
+    fn quick_launch_and_strip_hit_tests_match_drawn_chips() {
+        // Row 0: `[1] Pi [2] OpenCode [3] Agy`, starting one column in.
+        assert_eq!(
+            agents_quick_action_at(0, 1),
+            Some(AgentsQuickAction::Launch(AgentHarness::Pi))
+        );
+        assert_eq!(
+            agents_quick_action_at(0, 6),
+            Some(AgentsQuickAction::Launch(AgentHarness::Pi))
+        );
+        assert_eq!(agents_quick_action_at(0, 0), None);
+        assert_eq!(
+            agents_quick_action_at(0, 8),
+            Some(AgentsQuickAction::Launch(AgentHarness::OpenCode))
+        );
+        assert_eq!(
+            agents_quick_action_at(0, 21),
+            Some(AgentsQuickAction::Launch(AgentHarness::Agy))
+        );
+        // Row 1: refresh.
+        assert_eq!(
+            agents_quick_action_at(1, 11),
+            Some(AgentsQuickAction::Refresh)
+        );
+        assert_eq!(agents_quick_action_at(1, 13), None);
+
+        let agents = vec![agent(1, AgentHarness::Pi), agent(2, AgentHarness::OpenCode)];
+        assert_eq!(agents_strip_hit(&agents, 0, 80), Some(0));
+        let (start, width) = agents_strip_chips(&agents, 80)[1];
+        assert_eq!(agents_strip_hit(&agents, start + width - 1, 80), Some(1));
+        assert_eq!(agents_strip_hit(&agents, start + width, 80), None, "separator");
+        assert_eq!(agents_strip_hit(&agents, 0, 5), None, "chips that do not fit are not hit");
+    }
 }
 
 #[cfg(test)]

@@ -9,6 +9,7 @@ use gpui::{div, px, Div, ParentElement, Styled};
 pub const FILES: &str = "\u{eaf0}";
 pub const SEARCH: &str = "\u{ea6d}";
 pub const SOURCE_CONTROL: &str = "\u{ea68}";
+pub const AGENTS: &str = "\u{ec20}";
 pub const SETTINGS_GEAR: &str = "\u{eb51}";
 pub const CHEVRON_RIGHT: &str = "\u{eab6}";
 pub const CHEVRON_DOWN: &str = "\u{eab4}";
