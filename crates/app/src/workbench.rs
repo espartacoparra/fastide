@@ -744,6 +744,7 @@ impl Workbench {
             let mut slow_poll_ms: u64 = 0;
             let mut reclaim_ms: u64 = 0;
             let mut update_check_ms: u64 = 0;
+            let mut agents_poll_ms: u64 = 0;
             let mut initial_update_checked = false;
             // Probe system monospace font in background so first paint never spawns fc-match.
             let font_changed = cx
@@ -761,6 +762,12 @@ impl Workbench {
                 slow_poll_ms = slow_poll_ms.saturating_add(sleep_ms);
                 reclaim_ms = reclaim_ms.saturating_add(sleep_ms);
                 update_check_ms = update_check_ms.saturating_add(sleep_ms);
+                agents_poll_ms = agents_poll_ms.saturating_add(sleep_ms);
+
+                let run_agents_poll = agents_poll_ms >= agents_panel::AGENTS_AUTO_REFRESH_MS;
+                if run_agents_poll {
+                    agents_poll_ms = 0;
+                }
 
                 let run_git_markers = git_markers_ms >= 80;
                 if run_git_markers {
@@ -804,6 +811,10 @@ impl Workbench {
                     }
                     if run_update_check {
                         wb.check_for_updates(false, cx);
+                    }
+                    if run_agents_poll {
+                        // Silent Herdr rescan; poll_agents_if_visible no-ops unless the Agents panel is open.
+                        wb.poll_agents_if_visible(cx);
                     }
                     if run_git_markers {
                         if let Some(editor) = wb.tabs.get(wb.active_tab).cloned() {

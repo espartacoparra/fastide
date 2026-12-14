@@ -26,6 +26,8 @@ use crate::theme::hsla;
 const AGENT_LAUNCH_SETTLE: Duration = Duration::from_millis(1500);
 /// Maximum characters shown for a working directory or command line in the sidebar.
 const AGENT_DETAIL_CHARS: usize = 38;
+/// Interval of the silent Herdr rescan while the Agents panel is visible.
+pub(super) const AGENTS_AUTO_REFRESH_MS: u64 = 5_000;
 
 /// Bytes written to the PTY to start a command with the platform line terminator.
 pub(super) fn command_input(command: &str, windows: bool) -> String {
@@ -164,6 +166,47 @@ pub(super) fn herdr_list_status(loading: bool, snapshot: &HerdrSnapshot, fallbac
     }
 }
 
+/// `#<number> <label>` of the Herdr workspace that owns an agent, if it is in the snapshot.
+pub(super) fn herdr_workspace_context(snapshot: &HerdrSnapshot, workspace_id: &str) -> Option<String> {
+    snapshot
+        .workspaces
+        .iter()
+        .find(|w| w.workspace_id == workspace_id)
+        .map(|w| format!("#{} {}", w.number, w.label))
+}
+
+/// Title and hint for the fallback card shown when Herdr is unavailable.
+/// Distinguishes a missing `herdr` binary from an inactive session and shows other errors verbatim.
+pub(super) fn herdr_unavailable_card(error: Option<&str>) -> (String, String) {
+    const START_HINT: &str = "Click \"Herdr\" above to start herdr inside the terminal.";
+    match error {
+        None => ("Herdr session not active".to_owned(), START_HINT.to_owned()),
+        Some(err) if err.to_ascii_lowercase().contains("not found") => (
+            "Herdr binary not found".to_owned(),
+            format!("{err}. Install herdr and make sure it is on PATH."),
+        ),
+        Some(err) if err.to_ascii_lowercase().contains("not running") => (
+            "Herdr session not active".to_owned(),
+            START_HINT.to_owned(),
+        ),
+        Some(err) => ("Herdr unavailable".to_owned(), err.to_owned()),
+    }
+}
+
+/// Locally launched terminal slots (`+ Pi`, `+ OpenCode`, `+ Agy`) that are still open, in tab order.
+pub(super) fn live_local_agents(
+    slots: &HashMap<usize, AgentHarness>,
+    terminal_count: usize,
+) -> Vec<(usize, AgentHarness)> {
+    let mut live: Vec<(usize, AgentHarness)> = slots
+        .iter()
+        .filter(|(idx, _)| **idx < terminal_count)
+        .map(|(idx, harness)| (*idx, *harness))
+        .collect();
+    live.sort_by_key(|(idx, _)| *idx);
+    live
+}
+
 impl Workbench {
     /// Shows the Agents sidebar and refreshes the live `herdr` snapshot.
     pub(super) fn show_agents_panel(&mut self, cx: &mut Context<Self>) {
@@ -175,6 +218,18 @@ impl Workbench {
     /// Queries `herdr` (and falls back to local process detection if `herdr` is unavailable)
     /// on the background executor. Generation-guarded so older scans never overwrite newer ones.
     pub(super) fn refresh_agents(&mut self, cx: &mut Context<Self>) {
+        self.start_agents_scan(true, cx);
+    }
+
+    /// Periodic rescan driven by the workbench poll loop: only while the Agents panel is visible,
+    /// and silent (no "Syncing" flicker) so the list simply updates in place.
+    pub(super) fn poll_agents_if_visible(&mut self, cx: &mut Context<Self>) {
+        if self.left_open && self.left_panel == LeftPanel::Agents {
+            self.start_agents_scan(false, cx);
+        }
+    }
+
+    fn start_agents_scan(&mut self, show_loading: bool, cx: &mut Context<Self>) {
         self.agents_refresh_gen = self.agents_refresh_gen.wrapping_add(1);
         let generation = self.agents_refresh_gen;
         let roots: Vec<PathBuf> = self
@@ -182,8 +237,10 @@ impl Workbench {
             .as_ref()
             .map(|t| t.roots().to_vec())
             .unwrap_or_default();
-        self.agents_loading = true;
-        cx.notify();
+        if show_loading {
+            self.agents_loading = true;
+            cx.notify();
+        }
 
         cx.spawn(async move |this, cx| {
             let (snapshot, fallback) = cx
@@ -621,6 +678,84 @@ impl Workbench {
         cx.notify();
     }
 
+    /// Focuses an open integrated terminal tab and brings the terminal area forward.
+    pub(super) fn focus_terminal_slot(
+        &mut self,
+        slot: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if slot >= self.terminals.len() {
+            return;
+        }
+        self.left_maximized = false;
+        self.right_maximized = false;
+        self.terminal_maximized = true;
+        self.active_terminal = slot;
+        self.terminal_open = true;
+        self.focus_terminal(window, cx);
+        self.sync_terminal_sizes(window);
+        cx.notify();
+    }
+
+    /// Starts the full `herdr` TUI in a dedicated terminal tab, or focuses it if already open.
+    pub(super) fn launch_herdr_tui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(slot) = self.herdr_tui_terminal {
+            if slot < self.terminals.len() {
+                self.focus_terminal_slot(slot, window, cx);
+                self.notice = Some("Focused herdr".to_string());
+                return;
+            }
+            self.herdr_tui_terminal = None;
+        }
+        self.left_maximized = false;
+        self.right_maximized = false;
+        self.terminal_maximized = true;
+        if let Some(slot) = self.run_command_in_terminal(workspace::herdr_launch_command(), window, cx)
+        {
+            self.herdr_tui_terminal = Some(slot);
+            self.sync_terminal_sizes(window);
+            self.notice = Some("Started herdr in terminal".to_string());
+            self.schedule_agents_rescan(cx);
+        }
+        cx.notify();
+    }
+
+    /// `Herdr` launcher button; highlighted while the herdr TUI terminal is open.
+    pub(super) fn herdr_launch_button(&self, id: &'static str, cx: &Context<Self>) -> Stateful<Div> {
+        let t = &self.theme;
+        let active = self
+            .herdr_tui_terminal
+            .is_some_and(|slot| slot < self.terminals.len());
+        div()
+            .id(id)
+            .px(px(6.0))
+            .py(px(5.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor(CursorStyle::PointingHand)
+            .bg(if active {
+                hsla(t.palette_selected_bg)
+            } else {
+                hsla(t.palette_input_bg)
+            })
+            .border_1()
+            .border_color(if active {
+                hsla(t.tab_active_top_border)
+            } else {
+                hsla(t.panel_border)
+            })
+            .text_size(px(11.0))
+            .text_color(hsla(t.tab_active_fg))
+            .hover(|s| s.bg(hsla(t.palette_selected_bg)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _e, w, cx| this.launch_herdr_tui(w, cx)),
+            )
+            .child("Herdr")
+    }
+
     fn schedule_agents_rescan(&mut self, cx: &mut Context<Self>) {
         self.refresh_agents(cx);
         let gen = self.agents_refresh_gen;
@@ -1019,6 +1154,8 @@ impl Workbench {
             .border_b_1()
             .border_color(hsla(t.panel_border));
 
+        launchers = launchers.child(self.herdr_launch_button("agent-launch-herdr", cx).flex_1());
+
         for (idx, &harness) in AgentHarness::ALL.iter().enumerate() {
             let preferred = harness == self.preferred_agent_harness;
             launchers = launchers.child(
@@ -1255,8 +1392,27 @@ impl Workbench {
                     list = list.child(self.render_herdr_agent_row(idx, agent, cx));
                 }
             }
+
+            // Locally launched harnesses stay visible next to Herdr agents.
+            let local = live_local_agents(&self.agent_terminals, self.terminals.len());
+            if !local.is_empty() {
+                list = list.child(
+                    div()
+                        .px(px(12.0))
+                        .pt(px(8.0))
+                        .pb(px(3.0))
+                        .text_size(px(10.0))
+                        .text_color(hsla(t.muted_fg))
+                        .child(format!("LOCAL ({}) · TERMINALS", local.len())),
+                );
+                for (idx, (slot, harness)) in local.into_iter().enumerate() {
+                    list = list.child(self.render_local_agent_row(idx, slot, harness, cx));
+                }
+            }
         } else {
-            // Fallback when herdr is not running or not installed
+            // Fallback when herdr is not running or not installed: show the real error detail.
+            let (card_title, card_hint) =
+                herdr_unavailable_card(self.herdr_snapshot.error.as_deref());
             list = list.child(
                 div()
                     .mx(px(10.0))
@@ -1273,14 +1429,15 @@ impl Workbench {
                         div()
                             .text_size(px(11.0))
                             .text_color(hsla(t.tab_active_fg))
-                            .child("Herdr session not active"),
+                            .child(card_title),
                     )
                     .child(
                         div()
                             .text_size(px(10.0))
                             .text_color(hsla(t.muted_fg))
-                            .child("Click \"Herdr\" above to start herdr inside the terminal."),
-                    ),
+                            .child(card_hint),
+                    )
+                    .child(self.herdr_launch_button("herdr-fallback-launch", cx)),
             );
             for (idx, agent) in self.running_agents.iter().enumerate() {
                 list = list.child(self.render_fallback_agent_row(idx, agent, cx));
@@ -1315,6 +1472,8 @@ impl Workbench {
         let status_col = herdr_status_color(agent.status);
         let badge = herdr_kind_badge(&agent.agent);
         let detail = agent_location_text(agent.cwd.as_deref(), &agent.pane_id, AGENT_DETAIL_CHARS);
+        let workspace_ctx = herdr_workspace_context(&self.herdr_snapshot, &agent.workspace_id)
+            .unwrap_or_else(|| "unknown workspace".to_owned());
         let display_label = match &agent.name {
             Some(name) => format!("{name} · {}", agent.title),
             None => agent.title.clone(),
@@ -1413,6 +1572,18 @@ impl Workbench {
                     .whitespace_nowrap()
                     .child(
                         div()
+                            .flex_shrink_0()
+                            .max_w(px(120.0))
+                            .overflow_hidden()
+                            .text_size(px(10.0))
+                            .text_color(hsla(t.tab_active_fg))
+                            .child(workspace_ctx),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
                             .text_size(px(10.0))
                             .text_color(hsla(t.muted_fg))
                             .child(detail),
@@ -1424,6 +1595,92 @@ impl Workbench {
                             .text_color(hsla(t.muted_fg))
                             .child(agent.pane_id.clone()),
                     ),
+            )
+    }
+
+    /// Row for a locally launched harness terminal; click focuses its integrated tab.
+    fn render_local_agent_row(
+        &self,
+        idx: usize,
+        slot: usize,
+        harness: AgentHarness,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let t = &self.theme;
+        let selected = self.terminal_open && self.active_terminal == slot;
+        let workspace_name = self
+            .workspace_dir()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "local".to_owned());
+        let detail = format!(
+            "{} · terminal {}",
+            truncate_middle(&workspace_name, AGENT_DETAIL_CHARS),
+            slot + 1
+        );
+
+        div()
+            .id(("local-agent-row", idx))
+            .px(px(10.0))
+            .py(px(6.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .flex_shrink_0()
+            .cursor(CursorStyle::PointingHand)
+            .bg(if selected {
+                hsla(t.palette_selected_bg)
+            } else {
+                hsla(t.sidebar_bg)
+            })
+            .border_b_1()
+            .border_color(hsla(t.panel_border))
+            .hover(|s| s.bg(hsla(t.current_line_bg)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _e, w, cx| this.focus_terminal_slot(slot, w, cx)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(4.0))
+                            .bg(hsla(t.palette_input_bg))
+                            .text_size(px(10.0))
+                            .text_color(hsla(t.tab_active_fg))
+                            .child(harness.badge()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_size(px(12.0))
+                            .text_color(hsla(t.tab_active_fg))
+                            .child(harness.display_name()),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(10.0))
+                            .text_color(hsla(t.muted_fg))
+                            .child("local"),
+                    ),
+            )
+            .child(
+                div()
+                    .pl(px(16.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_size(px(10.0))
+                    .text_color(hsla(t.muted_fg))
+                    .child(detail),
             )
     }
 
@@ -1526,6 +1783,81 @@ mod tests {
         assert_eq!(slots.get(&1), None);
         assert_eq!(slots.get(&2), Some(&AgentHarness::Agy));
         assert_eq!(slots.len(), 2);
+    }
+
+    #[test]
+    fn removing_a_terminal_shifts_herdr_slots_exactly_once() {
+        let mut panes: HashMap<String, usize> = HashMap::from([
+            ("p0".to_string(), 0),
+            ("p1".to_string(), 1),
+            ("p2".to_string(), 2),
+            ("p3".to_string(), 3),
+        ]);
+        let mut tui = Some(4);
+        shift_herdr_terminals_after_removal(&mut panes, &mut tui, 1);
+        assert_eq!(panes.get("p0"), Some(&0));
+        assert_eq!(panes.get("p1"), None);
+        assert_eq!(panes.get("p2"), Some(&1));
+        assert_eq!(panes.get("p3"), Some(&2));
+        assert_eq!(panes.len(), 3);
+        assert_eq!(tui, Some(3));
+    }
+
+    #[test]
+    fn removing_the_herdr_tui_slot_clears_it_and_keeps_pane_slots() {
+        let mut panes: HashMap<String, usize> =
+            HashMap::from([("p0".to_string(), 0), ("p2".to_string(), 2)]);
+        let mut tui = Some(1);
+        shift_herdr_terminals_after_removal(&mut panes, &mut tui, 1);
+        assert_eq!(tui, None);
+        assert_eq!(panes.get("p0"), Some(&0));
+        assert_eq!(panes.get("p2"), Some(&1));
+    }
+
+    #[test]
+    fn herdr_workspace_context_names_owning_workspace() {
+        let snap = HerdrSnapshot {
+            available: true,
+            workspaces: vec![workspace::HerdrWorkspace {
+                workspace_id: "w10".to_string(),
+                label: "api".to_string(),
+                number: 2,
+                agent_status: HerdrAgentStatus::Idle,
+                focused: false,
+                pane_count: 1,
+                tab_count: 1,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(herdr_workspace_context(&snap, "w10").as_deref(), Some("#2 api"));
+        assert_eq!(herdr_workspace_context(&snap, "w99"), None);
+    }
+
+    #[test]
+    fn herdr_unavailable_card_distinguishes_missing_binary_and_inactive_session() {
+        let (title, _) = herdr_unavailable_card(Some("herdr not found in PATH"));
+        assert_eq!(title, "Herdr binary not found");
+        let (title, hint) = herdr_unavailable_card(Some("herdr server not running"));
+        assert_eq!(title, "Herdr session not active");
+        assert!(hint.contains("Herdr"));
+        let (title, hint) = herdr_unavailable_card(Some("herdr failed: permission denied"));
+        assert_eq!(title, "Herdr unavailable");
+        assert_eq!(hint, "herdr failed: permission denied");
+        let (title, _) = herdr_unavailable_card(None);
+        assert_eq!(title, "Herdr session not active");
+    }
+
+    #[test]
+    fn live_local_agents_lists_open_slots_in_tab_order() {
+        let slots = HashMap::from([
+            (3, AgentHarness::Agy),
+            (0, AgentHarness::Pi),
+            (7, AgentHarness::OpenCode),
+        ]);
+        assert_eq!(
+            live_local_agents(&slots, 4),
+            vec![(0, AgentHarness::Pi), (3, AgentHarness::Agy)]
+        );
     }
 
     #[test]

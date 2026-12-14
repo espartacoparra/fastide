@@ -6,6 +6,9 @@
 //! - Other Unix runs `ps -eo pid=,args=` (no working directory is reported).
 //! - Windows runs a PowerShell CIM query with `CREATE_NO_WINDOW` (no working directory is reported).
 
+use std::ffi::OsString;
+#[cfg(any(test, windows))]
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use crate::config::canonicalize_dir;
@@ -899,7 +902,7 @@ pub fn focus_herdr_tab(tab_id: &str) -> Result<(), String> {
 
 fn herdr_command() -> std::process::Command {
     #[allow(unused_mut)]
-    let mut cmd = std::process::Command::new("herdr");
+    let mut cmd = std::process::Command::new(herdr_program());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -907,6 +910,97 @@ fn herdr_command() -> std::process::Command {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
     cmd
+}
+
+/// Program to spawn for `herdr`. On Windows a bare `herdr` does not match npm-style
+/// `herdr.cmd` shims (Rust only appends `.exe`), so resolve the full path via PATH/PATHEXT.
+/// Passing a `.cmd` path keeps Rust's own batch-argument safety checks in effect.
+fn herdr_program() -> OsString {
+    #[cfg(windows)]
+    {
+        let pathext = std::env::var("PATHEXT").unwrap_or_default();
+        if let Some(path_var) = std::env::var_os("PATH") {
+            if let Some(found) =
+                resolve_herdr_on_path(&path_var, &pathext, |candidate| candidate.is_file())
+            {
+                return found.into_os_string();
+            }
+        }
+    }
+    OsString::from("herdr")
+}
+
+/// Finds `herdr` in `path_var`: for each directory in order, `herdr.exe` first, then each
+/// `PATHEXT` extension in its listed order. `is_file` is injected so the lookup is testable.
+#[cfg(any(test, windows))]
+fn resolve_herdr_on_path(
+    path_var: &OsStr,
+    pathext: &str,
+    is_file: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    let extensions: Vec<&str> = std::iter::once(".exe")
+        .chain(pathext.split(';').map(str::trim).filter(|ext| !ext.is_empty()))
+        .collect();
+    std::env::split_paths(path_var).find_map(|dir| {
+        extensions
+            .iter()
+            .map(|ext| dir.join(format!("herdr{ext}")))
+            .find(|candidate| is_file(candidate))
+    })
+}
+
+/// Turns a failed `herdr` spawn into a user-facing message.
+fn herdr_spawn_error(err: &std::io::Error) -> String {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        "herdr not found in PATH".to_string()
+    } else {
+        format!("herdr failed: {err}")
+    }
+}
+
+/// Classifies a non-zero `herdr` exit from its stderr: an empty stderr or a daemon/socket
+/// connection problem means the session server is not running; otherwise the first
+/// non-empty stderr line is reported verbatim.
+fn classify_herdr_failure(stderr: &str) -> String {
+    const DAEMON_HINTS: &[&str] = &[
+        "not running",
+        "no server",
+        "connection refused",
+        "failed to connect",
+        "could not connect",
+        "cannot connect",
+    ];
+    let Some(line) = stderr.lines().map(str::trim).find(|line| !line.is_empty()) else {
+        return HERDR_SERVER_NOT_RUNNING.to_string();
+    };
+    let lower = line.to_ascii_lowercase();
+    if DAEMON_HINTS.iter().any(|hint| lower.contains(hint)) {
+        HERDR_SERVER_NOT_RUNNING.to_string()
+    } else {
+        line.to_string()
+    }
+}
+
+const HERDR_SERVER_NOT_RUNNING: &str = "herdr server not running";
+
+/// Checks that `raw` is well-formed JSON before it is used as enrichment input.
+fn validate_herdr_json(raw: &str, kind: &str) -> Result<(), String> {
+    serde_json::from_str::<serde_json::Value>(raw)
+        .map(|_| ())
+        .map_err(|e| format!("invalid herdr {kind} JSON: {e}"))
+}
+
+/// Runs `herdr <args>` and returns stdout, or a classified error message.
+fn run_herdr_cli(args: &[&str]) -> Result<String, String> {
+    let out = herdr_command()
+        .args(args)
+        .output()
+        .map_err(|e| herdr_spawn_error(&e))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        Err(classify_herdr_failure(&String::from_utf8_lossy(&out.stderr)))
+    }
 }
 
 /// Parses JSON output from `herdr workspace list`.
@@ -1077,10 +1171,10 @@ pub fn parse_herdr_tabs(
     tabs_json: &str,
     panes_json: Option<&str>,
 ) -> Result<Vec<HerdrTab>, String> {
-    let mut pane_by_tab: std::collections::HashMap<
-        String,
-        (String, Option<String>, Option<String>, Option<String>),
-    > = std::collections::HashMap::new();
+    // Per tab: (title, agent, pane_id, terminal_id) of the chosen pane.
+    type PaneEnrichment = (String, Option<String>, Option<String>, Option<String>);
+    let mut pane_by_tab: std::collections::HashMap<String, PaneEnrichment> =
+        std::collections::HashMap::new();
     if let Some(pj) = panes_json {
         if let Ok(pv) = serde_json::from_str::<serde_json::Value>(pj) {
             if let Some(arr) = pv
@@ -1210,40 +1304,20 @@ pub fn parse_herdr_tabs(
 /// Queries the local `herdr` CLI for live workspaces, tabs, and agents.
 /// Must be called from a background thread, never the UI thread.
 pub fn fetch_herdr_snapshot(workspace_roots: &[PathBuf]) -> HerdrSnapshot {
-    let agents_out = match herdr_command().args(["agent", "list"]).output() {
-        Ok(out) => out,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return HerdrSnapshot {
-                available: false,
-                error: Some("herdr not found in PATH".to_string()),
-                ..Default::default()
-            };
-        }
-        Err(err) => {
-            return HerdrSnapshot {
-                available: false,
-                error: Some(format!("herdr failed: {err}")),
-                ..Default::default()
-            };
-        }
-    };
+    fetch_herdr_snapshot_with(workspace_roots, run_herdr_cli)
+}
 
-    if !agents_out.status.success() {
-        let stderr = String::from_utf8_lossy(&agents_out.stderr).trim().to_string();
-        let msg = if stderr.is_empty() {
-            "herdr server not running".to_string()
-        } else {
-            stderr.lines().next().unwrap_or("herdr unavailable").to_string()
-        };
-        return HerdrSnapshot {
-            available: false,
-            error: Some(msg),
-            ..Default::default()
-        };
-    }
-
-    let agents_str = String::from_utf8_lossy(&agents_out.stdout);
-    let agents = match parse_herdr_agents(&agents_str, workspace_roots) {
+/// Snapshot logic over an injectable CLI runner (`args` -> stdout or classified error).
+///
+/// `agent list` is the availability probe: if it fails the snapshot is unavailable and no
+/// further queries run. Afterwards each query degrades independently: a failure or bad JSON
+/// yields empty data for that query plus a warning in `error`, while `available` stays true.
+fn fetch_herdr_snapshot_with(
+    workspace_roots: &[PathBuf],
+    run: impl Fn(&[&str]) -> Result<String, String>,
+) -> HerdrSnapshot {
+    let agents = match run(&["agent", "list"]).and_then(|s| parse_herdr_agents(&s, workspace_roots))
+    {
         Ok(list) => list,
         Err(err) => {
             return HerdrSnapshot {
@@ -1254,31 +1328,265 @@ pub fn fetch_herdr_snapshot(workspace_roots: &[PathBuf]) -> HerdrSnapshot {
         }
     };
 
-    let workspaces = match herdr_command().args(["workspace", "list"]).output() {
-        Ok(out) if out.status.success() => {
-            let ws_str = String::from_utf8_lossy(&out.stdout);
-            parse_herdr_workspaces(&ws_str).unwrap_or_default()
-        }
-        _ => Vec::new(),
-    };
+    let mut warnings: Vec<String> = Vec::new();
+    let workspaces = run(&["workspace", "list"])
+        .and_then(|s| parse_herdr_workspaces(&s))
+        .map_err(|e| format!("herdr workspace list: {e}"))
+        .unwrap_or_else(|e| {
+            warnings.push(e);
+            Vec::new()
+        });
 
-    let panes_str = match herdr_command().args(["pane", "list"]).output() {
-        Ok(out) if out.status.success() => Some(String::from_utf8_lossy(&out.stdout).into_owned()),
-        _ => None,
-    };
-    let tabs = match herdr_command().args(["tab", "list"]).output() {
-        Ok(out) if out.status.success() => {
-            let tabs_str = String::from_utf8_lossy(&out.stdout);
-            parse_herdr_tabs(&tabs_str, panes_str.as_deref()).unwrap_or_default()
-        }
-        _ => Vec::new(),
-    };
+    // Pane data only enriches tabs, so an unusable pane list is a warning, not a failure.
+    let panes = run(&["pane", "list"])
+        .and_then(|s| validate_herdr_json(&s, "pane").map(|()| s))
+        .map_err(|e| format!("herdr pane list: {e}"))
+        .map_err(|e| warnings.push(e))
+        .ok();
+    let tabs = run(&["tab", "list"])
+        .and_then(|s| parse_herdr_tabs(&s, panes.as_deref()))
+        .map_err(|e| format!("herdr tab list: {e}"))
+        .unwrap_or_else(|e| {
+            warnings.push(e);
+            Vec::new()
+        });
 
     HerdrSnapshot {
         available: true,
-        error: None,
+        error: (!warnings.is_empty()).then(|| warnings.join("; ")),
         workspaces,
         tabs,
         agents,
+    }
+}
+
+#[cfg(test)]
+mod herdr_tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::HashSet;
+    use std::ffi::OsString;
+    use std::io::{Error, ErrorKind};
+
+    const AGENTS_OK: &str = r#"{"result":{"type":"agent_list","agents":[{"pane_id":"w1:p1","tab_id":"w1:t1","workspace_id":"w1","agent":"pi","agent_status":"idle","cwd":"/tmp/none"}]}}"#;
+    const WS_OK: &str = r#"{"result":{"type":"workspace_list","workspaces":[{"workspace_id":"w1","label":"main","number":1,"agent_status":"idle"}]}}"#;
+    const TABS_OK: &str = r#"{"result":{"type":"tab_list","tabs":[{"tab_id":"w1:t1","workspace_id":"w1","number":1,"label":"1","agent_status":"idle","focused":true,"pane_count":1}]}}"#;
+    const PANES_OK: &str = r#"{"result":{"type":"pane_list","panes":[{"pane_id":"w1:p1","tab_id":"w1:t1","agent":"pi","terminal_id":"term_1","terminal_title_stripped":"pi - main"}]}}"#;
+
+    /// Fake CLI: maps each subcommand to a canned result and records every call.
+    fn fake_cli<'a>(
+        answers: &'a [(&'a str, Result<&'a str, &'a str>)],
+        calls: &'a RefCell<Vec<String>>,
+    ) -> impl Fn(&[&str]) -> Result<String, String> + 'a {
+        move |args: &[&str]| {
+            let key = args.join(" ");
+            calls.borrow_mut().push(key.clone());
+            match answers.iter().find(|(k, _)| *k == key) {
+                Some((_, Ok(out))) => Ok((*out).to_owned()),
+                Some((_, Err(err))) => Err((*err).to_owned()),
+                None => Err(format!("unexpected call: {key}")),
+            }
+        }
+    }
+
+    #[test]
+    fn classifies_daemon_inactive_and_unknown_stderr() {
+        assert_eq!(classify_herdr_failure(""), "herdr server not running");
+        assert_eq!(classify_herdr_failure("   \n  \n"), "herdr server not running");
+        assert_eq!(
+            classify_herdr_failure("Error: server not running. Start it with `herdr server`"),
+            "herdr server not running"
+        );
+        assert_eq!(
+            classify_herdr_failure("connection refused (/run/user/1000/herdr.sock)"),
+            "herdr server not running"
+        );
+        assert_eq!(
+            classify_herdr_failure("\n  unknown flag --bogus\nusage: herdr ..."),
+            "unknown flag --bogus"
+        );
+    }
+
+    #[test]
+    fn classifies_missing_binary_and_other_spawn_errors() {
+        let missing = Error::from(ErrorKind::NotFound);
+        assert_eq!(herdr_spawn_error(&missing), "herdr not found in PATH");
+        let denied = Error::from(ErrorKind::PermissionDenied);
+        assert!(herdr_spawn_error(&denied).starts_with("herdr failed: "));
+    }
+
+    #[test]
+    fn resolves_windows_shims_by_path_and_pathext_order() {
+        let npm = PathBuf::from("/npm");
+        let bin = PathBuf::from("/bin");
+        let path_var: OsString = std::env::join_paths([&bin, &npm]).unwrap();
+        // Windows file names are case-insensitive, so the fake filesystem matches that way.
+        let lookup = |files: &[PathBuf]| {
+            let set: HashSet<String> = files
+                .iter()
+                .map(|f| f.to_string_lossy().to_ascii_lowercase())
+                .collect();
+            move |p: &Path| set.contains(&p.to_string_lossy().to_ascii_lowercase())
+        };
+
+        // Bare npm shim only (`herdr.cmd`): resolved to its full path.
+        let cmd_only = [npm.join("herdr.cmd")];
+        assert_eq!(
+            resolve_herdr_on_path(&path_var, ".com;.exe;.bat;.cmd", lookup(&cmd_only)),
+            Some(npm.join("herdr.cmd"))
+        );
+        // `.exe` beats a shim in the same directory.
+        let both = [npm.join("herdr.cmd"), bin.join("herdr.exe")];
+        assert_eq!(
+            resolve_herdr_on_path(&path_var, ".com;.exe;.bat;.cmd", lookup(&both)),
+            Some(bin.join("herdr.exe"))
+        );
+        // PATHEXT order decides between `.bat` and `.cmd` in the same directory.
+        let bat_and_cmd = [npm.join("herdr.cmd"), npm.join("herdr.bat")];
+        assert_eq!(
+            resolve_herdr_on_path(&path_var, ".bat;.cmd", lookup(&bat_and_cmd)),
+            Some(npm.join("herdr.bat"))
+        );
+        // Earlier PATH directory wins.
+        let first_dir = [npm.join("herdr.cmd"), bin.join("herdr.cmd")];
+        assert_eq!(
+            resolve_herdr_on_path(&path_var, ".cmd", lookup(&first_dir)),
+            Some(bin.join("herdr.cmd"))
+        );
+        assert_eq!(resolve_herdr_on_path(&path_var, ".cmd", lookup(&[])), None);
+    }
+
+    #[test]
+    fn json_validation_reports_invalid_pane_output() {
+        assert!(validate_herdr_json(PANES_OK, "pane").is_ok());
+        let err = validate_herdr_json("<html>", "pane").unwrap_err();
+        assert!(err.starts_with("invalid herdr pane JSON: "), "{err}");
+    }
+
+    #[test]
+    fn agent_json_edge_cases_skip_or_default_entries() {
+        assert!(parse_herdr_agents("not json", &[])
+            .unwrap_err()
+            .starts_with("invalid herdr agent JSON"));
+        assert_eq!(
+            parse_herdr_agents(r#"{"result":{}}"#, &[]).unwrap_err(),
+            "missing result.agents"
+        );
+        assert_eq!(
+            parse_herdr_agents(r#"{"error":{"message":"x"}}"#, &[]).unwrap_err(),
+            "missing result.agents"
+        );
+        let agents = parse_herdr_agents(
+            r#"{"result":{"agents":[{"pane_id":""},{"agent_status":"busy"},{"pane_id":"w2:p9","agent_status":"busy","terminal_id":""}]}}"#,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0].pane_id, "w2:p9");
+        assert_eq!(agents[0].agent, "agent");
+        assert_eq!(agents[0].status, HerdrAgentStatus::Working);
+        assert_eq!(agents[0].title, "agent");
+        assert_eq!(agents[0].terminal_id, None);
+        assert_eq!(agents[0].cwd, None);
+    }
+
+    #[test]
+    fn workspace_json_edge_cases_skip_unidentified_and_default_label() {
+        assert!(parse_herdr_workspaces("{")
+            .unwrap_err()
+            .starts_with("invalid herdr workspace JSON"));
+        let ws = parse_herdr_workspaces(
+            r#"{"result":{"workspaces":[{"label":"orphan"},{"workspace_id":"w7","label":""}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(ws.len(), 1);
+        assert_eq!(ws[0].workspace_id, "w7");
+        assert_eq!(ws[0].label, "w7");
+        assert_eq!(ws[0].agent_status, HerdrAgentStatus::Unknown);
+    }
+
+    #[test]
+    fn tabs_survive_invalid_pane_enrichment() {
+        let tabs = parse_herdr_tabs(TABS_OK, Some("garbage")).unwrap();
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].agent, None);
+        assert_eq!(tabs[0].title, "1");
+    }
+
+    #[test]
+    fn snapshot_short_circuits_when_agent_list_is_missing_binary() {
+        let calls = RefCell::new(Vec::new());
+        let answers = [("agent list", Err("herdr not found in PATH"))];
+        let snap = fetch_herdr_snapshot_with(&[], fake_cli(&answers, &calls));
+        assert!(!snap.available);
+        assert_eq!(snap.error.as_deref(), Some("herdr not found in PATH"));
+        assert_eq!(*calls.borrow(), vec!["agent list".to_string()]);
+    }
+
+    #[test]
+    fn snapshot_short_circuits_when_daemon_is_inactive() {
+        let calls = RefCell::new(Vec::new());
+        let answers = [("agent list", Err("herdr server not running"))];
+        let snap = fetch_herdr_snapshot_with(&[], fake_cli(&answers, &calls));
+        assert!(!snap.available);
+        assert_eq!(snap.error.as_deref(), Some("herdr server not running"));
+        assert_eq!(calls.borrow().len(), 1);
+    }
+
+    #[test]
+    fn snapshot_is_clean_when_every_query_succeeds() {
+        let calls = RefCell::new(Vec::new());
+        let answers = [
+            ("agent list", Ok(AGENTS_OK)),
+            ("workspace list", Ok(WS_OK)),
+            ("pane list", Ok(PANES_OK)),
+            ("tab list", Ok(TABS_OK)),
+        ];
+        let snap = fetch_herdr_snapshot_with(&[], fake_cli(&answers, &calls));
+        assert!(snap.available);
+        assert_eq!(snap.error, None);
+        assert_eq!(snap.workspaces.len(), 1);
+        assert_eq!(snap.tabs[0].agent.as_deref(), Some("pi"));
+        assert_eq!(snap.agents.len(), 1);
+        assert_eq!(calls.borrow().len(), 4);
+    }
+
+    #[test]
+    fn partial_failures_keep_available_data_and_report_each_warning() {
+        let calls = RefCell::new(Vec::new());
+        let answers = [
+            ("agent list", Ok(AGENTS_OK)),
+            ("workspace list", Err("herdr server not running")),
+            ("pane list", Ok("{broken")),
+            ("tab list", Ok(TABS_OK)),
+        ];
+        let snap = fetch_herdr_snapshot_with(&[], fake_cli(&answers, &calls));
+        assert!(snap.available, "agent data succeeded, so herdr stays available");
+        assert_eq!(snap.agents.len(), 1);
+        assert!(snap.workspaces.is_empty());
+        assert_eq!(snap.tabs.len(), 1);
+        assert_eq!(snap.tabs[0].agent, None, "pane enrichment dropped, tab kept");
+        let error = snap.error.expect("partial failures must be reported");
+        assert!(
+            error.starts_with("herdr workspace list: herdr server not running; "),
+            "{error}"
+        );
+        assert!(error.contains("; herdr pane list: invalid herdr pane JSON: "), "{error}");
+    }
+
+    #[test]
+    fn tab_failure_is_reported_without_dropping_workspaces() {
+        let calls = RefCell::new(Vec::new());
+        let answers = [
+            ("agent list", Ok(AGENTS_OK)),
+            ("workspace list", Ok(WS_OK)),
+            ("pane list", Ok(PANES_OK)),
+            ("tab list", Err("boom")),
+        ];
+        let snap = fetch_herdr_snapshot_with(&[], fake_cli(&answers, &calls));
+        assert!(snap.available);
+        assert_eq!(snap.workspaces.len(), 1);
+        assert!(snap.tabs.is_empty());
+        assert_eq!(snap.error.as_deref(), Some("herdr tab list: boom"));
     }
 }

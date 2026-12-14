@@ -11,10 +11,11 @@ use ratatui::Frame;
 use syntax::{advance_line_state, highlight_line_with_state, LineState};
 
 use crate::app::{
-    agent_strip_text, agents_quick_chips, agents_strip_chips, git_graph_panes,
-    git_graph_window_start, AgentsQuickAction, ConfirmAction, DraggablePanel, ExplorerPromptKind,
-    FocusPane, GitGraphView, MouseDrag, PaletteMode, SidebarTab, TuiApp, AGENTS_LIST_START_ROW,
-    AGENTS_REFRESH_LABEL,
+    agent_strip_text, agents_list_start_row, agents_quick_chips, agents_strip_chips,
+    git_graph_panes, git_graph_window_start, herdr_focused_workspace, herdr_top_bar_items,
+    AgentsQuickAction, ConfirmAction, DraggablePanel, ExplorerPromptKind, FocusPane, GitGraphView,
+    HerdrBarHit, MouseDrag, PaletteMode, SidebarTab, TuiApp, AGENTS_HERDR_CHIP_LABEL,
+    AGENTS_HERDR_TAB_ROWS, AGENTS_LIST_START_ROW, AGENTS_REFRESH_LABEL, AGENTS_WS_CHIP_LABEL,
 };
 use crate::layout::{PanelPosition, TerminalPosition};
 use crate::theme_ext::{is_light_theme, rgb, rgb_u32, token_color};
@@ -365,7 +366,7 @@ fn draw_tab_bar(frame: &mut Frame, app: &mut TuiApp, area: Rect) {
     let file_tab_count = if herdr_tabs_bar { 0 } else { app.tabs.len() };
 
     let mut used = 0usize;
-    if !agents_strip && app.tab_scroll > 0 && avail_w >= 2 {
+    if !agents_strip && !herdr_tabs_bar && app.tab_scroll > 0 && avail_w >= 2 {
         spans.push(Span::styled(
             "‹ ",
             Style::default()
@@ -406,7 +407,7 @@ fn draw_tab_bar(frame: &mut Frame, app: &mut TuiApp, area: Rect) {
         rendered_end = i + 1;
     }
 
-    if !agents_strip && rendered_end < app.tabs.len() && used + 2 <= avail_w {
+    if !agents_strip && !herdr_tabs_bar && rendered_end < app.tabs.len() && used + 2 <= avail_w {
         spans.push(Span::styled(
             " ›",
             Style::default()
@@ -422,53 +423,29 @@ fn draw_tab_bar(frame: &mut Frame, app: &mut TuiApp, area: Rect) {
     }
 
     if herdr_tabs_bar {
-        if let Some(ws) = app
-            .herdr_snapshot
-            .workspaces
-            .iter()
-            .find(|w| w.focused)
-            .or_else(|| app.herdr_snapshot.workspaces.first())
-        {
-            let ws_badge = format!(" #{} {} ", ws.number, ws.label);
-            let wb = ws_badge.chars().count();
-            if used + wb <= avail_w {
-                spans.push(Span::styled(
-                    ws_badge,
-                    Style::default()
-                        .fg(rgb(t.tab_active_fg))
-                        .bg(rgb(t.sidebar_bg))
-                        .add_modifier(Modifier::BOLD),
-                ));
-                used += wb;
-            }
-            for tab in app
-                .herdr_snapshot
-                .tabs
-                .iter()
-                .filter(|tab| tab.workspace_id == ws.workspace_id)
-            {
-                let label = format!(" {}. {} ", tab.number, truncate_str(&tab.title, 20));
-                let lw = label.chars().count();
-                if used + lw + 1 > avail_w {
-                    break;
-                }
-                let style = if tab.focused {
-                    Style::default()
-                        .fg(rgb(t.tab_active_fg))
-                        .bg(rgb(t.tab_active_bg))
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default()
-                        .fg(rgb(t.tab_inactive_fg))
-                        .bg(rgb(t.tab_inactive_bg))
-                };
-                spans.push(Span::styled(label, style));
+        // Same layout as the click hit-test in `TuiApp::handle_tab_bar_click`.
+        for item in herdr_top_bar_items(&app.herdr_snapshot, avail_w) {
+            let style = match item.hit {
+                HerdrBarHit::Workspace => Style::default()
+                    .fg(rgb(t.tab_active_fg))
+                    .bg(rgb(t.sidebar_bg))
+                    .add_modifier(Modifier::BOLD),
+                HerdrBarHit::Tab(idx) if app.herdr_snapshot.tabs[idx].focused => Style::default()
+                    .fg(rgb(t.tab_active_fg))
+                    .bg(rgb(t.tab_active_bg))
+                    .add_modifier(Modifier::BOLD),
+                HerdrBarHit::Tab(_) => Style::default()
+                    .fg(rgb(t.tab_inactive_fg))
+                    .bg(rgb(t.tab_inactive_bg)),
+            };
+            spans.push(Span::styled(item.label.clone(), style));
+            if matches!(item.hit, HerdrBarHit::Tab(_)) {
                 spans.push(Span::styled(
                     "│",
                     Style::default().fg(rgb(t.tab_border)).bg(bar_bg),
                 ));
-                used += lw + 1;
             }
+            used = item.start + item.width;
         }
     }
 
@@ -1106,6 +1083,27 @@ fn draw_sidebar_pane(frame: &mut Frame, app: &TuiApp, area: Rect, forced_tab: Op
     }
 }
 
+/// Lines explaining why Herdr is unavailable, as `(text, color)`. Empty when there is no error.
+/// A missing binary and an inactive server need different fixes, so they get different hints.
+fn herdr_error_lines(error: Option<&str>, title: Color, muted: Color) -> Vec<(String, Color)> {
+    let Some(error) = error else {
+        return Vec::new();
+    };
+    if error.contains("not found") {
+        vec![
+            (" Herdr not installed".to_string(), title),
+            (format!(" {error}"), muted),
+            (" Install herdr, then press r".to_string(), muted),
+        ]
+    } else {
+        vec![
+            (" Herdr server inactive".to_string(), title),
+            (format!(" {error}"), muted),
+            (" Press h to launch Herdr".to_string(), muted),
+        ]
+    }
+}
+
 /// Agents sidebar body: harness launch chips, refresh and status, then the running-agent list.
 fn draw_agents_sidebar(frame: &mut Frame, app: &TuiApp, body: Rect, focused: bool) {
     let t = &app.theme;
@@ -1155,9 +1153,9 @@ fn draw_agents_sidebar(frame: &mut Frame, app: &TuiApp, body: Rect, focused: boo
     };
     let loading_tag = if app.agents_loading { " · syncing…" } else { "" };
     let status = if herdr_ok {
-        format!(" [h]Herdr · {total} live{loading_tag}")
+        format!(" {AGENTS_HERDR_CHIP_LABEL} · {total} live{loading_tag}")
     } else {
-        format!(" [h]Herdr · {total} local{loading_tag}")
+        format!(" {AGENTS_HERDR_CHIP_LABEL} · {total} local{loading_tag}")
     };
     let refresh_w = AGENTS_REFRESH_LABEL.chars().count() + 1;
     lines.push(Line::from(vec![
@@ -1172,23 +1170,24 @@ fn draw_agents_sidebar(frame: &mut Frame, app: &TuiApp, body: Rect, focused: boo
         ),
     ]));
 
-    // Rows from AGENTS_LIST_START_ROW on: Herdr workspaces/tabs + ALL live agents (or fallback local processes).
-    let visible = (body.height as usize).saturating_sub(AGENTS_LIST_START_ROW).max(1);
+    // Rows from the list start on: Herdr workspace/tabs header + ALL live agents (or fallback local processes).
+    // The start row comes from the same helper the mouse hit-test uses.
+    let list_start = agents_list_start_row(app);
+    let visible = (body.height as usize).saturating_sub(list_start).max(1);
     if herdr_ok {
-        if let Some(ws) = app
-            .herdr_snapshot
-            .workspaces
-            .iter()
-            .find(|w| w.focused)
-            .or_else(|| app.herdr_snapshot.workspaces.first())
-        {
+        if let Some(ws) = herdr_focused_workspace(&app.herdr_snapshot) {
             let ws_tabs: Vec<&workspace::HerdrTab> = app
                 .herdr_snapshot
                 .tabs
                 .iter()
                 .filter(|tab| tab.workspace_id == ws.workspace_id)
                 .collect();
-            let ws_header = format!(" [w] WS #{}: {} ({}t)", ws.number, ws.label, ws_tabs.len());
+            let ws_header = format!(
+                " {AGENTS_WS_CHIP_LABEL} WS #{}: {} ({}t)",
+                ws.number,
+                ws.label,
+                ws_tabs.len()
+            );
             lines.push(Line::from(Span::styled(
                 pad_or_truncate(&ws_header, w),
                 Style::default()
@@ -1196,7 +1195,7 @@ fn draw_agents_sidebar(frame: &mut Frame, app: &TuiApp, body: Rect, focused: boo
                     .bg(bg)
                     .add_modifier(Modifier::BOLD),
             )));
-            for tab in ws_tabs.iter().take(4) {
+            for tab in ws_tabs.iter().take(AGENTS_HERDR_TAB_ROWS) {
                 let marker = if tab.focused { "▸" } else { " " };
                 let tab_line = format!(" {marker}{}. {}", tab.number, tab.title);
                 lines.push(Line::from(Span::styled(
@@ -1277,17 +1276,28 @@ fn draw_agents_sidebar(frame: &mut Frame, app: &TuiApp, body: Rect, focused: boo
             }
         }
     } else if app.running_agents.is_empty() {
-        let (first, second) = if app.agents_loading {
-            (" Syncing with herdr…", "")
+        let error_lines = herdr_error_lines(app.herdr_snapshot.error.as_deref(), accent, muted);
+        if !error_lines.is_empty() {
+            for (text, color) in error_lines {
+                lines.push(Line::from(Span::styled(
+                    pad_or_truncate(&text, w),
+                    Style::default().fg(color).bg(bg),
+                )));
+            }
         } else {
-            (" Herdr not active", " Press h for Herdr or 1-3")
-        };
-        lines.push(Line::from(Span::styled(first, Style::default().fg(muted).bg(bg))));
-        if !second.is_empty() {
-            lines.push(Line::from(Span::styled(second, Style::default().fg(muted).bg(bg))));
+            let (first, second) = if app.agents_loading {
+                (" Syncing with herdr…", "")
+            } else {
+                (" Herdr not active", " Press h for Herdr or 1-3")
+            };
+            lines.push(Line::from(Span::styled(first, Style::default().fg(muted).bg(bg))));
+            if !second.is_empty() {
+                lines.push(Line::from(Span::styled(second, Style::default().fg(muted).bg(bg))));
+            }
         }
     } else {
         let start = app.agents_scroll.min(total.saturating_sub(visible));
+        debug_assert_eq!(list_start, AGENTS_LIST_START_ROW);
         for (idx, agent) in app.running_agents.iter().enumerate().skip(start).take(visible) {
             let is_sel = idx == app.agents_selected;
             let line_bg = if is_sel && focused {
@@ -2731,7 +2741,7 @@ fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
     Rect::new(x, y, width, height)
 }
 
-fn truncate_str(s: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_str(s: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
     }
@@ -3201,6 +3211,32 @@ mod tests {
             cwd: cwd.map(std::path::PathBuf::from),
             workspace_match,
         }
+    }
+
+    #[test]
+    fn agents_sidebar_explains_herdr_error_states() {
+        let mut app = TuiApp::new_with_session_path(Vec::new(), None);
+        app.sidebar_open = true;
+        app.sidebar_tab = SidebarTab::Agents;
+
+        app.herdr_snapshot = workspace::HerdrSnapshot {
+            available: false,
+            error: Some("herdr server not running".to_string()),
+            ..Default::default()
+        };
+        let inactive = render_to_string(&mut app, 120, 36);
+        assert!(inactive.contains("Herdr server inactive"), "{inactive:?}");
+        assert!(inactive.contains("herdr server not running"), "{inactive:?}");
+        assert!(inactive.contains("Press h to launch Herdr"), "{inactive:?}");
+        assert!(!inactive.contains("Herdr not installed"));
+
+        app.herdr_snapshot.error = Some("herdr not found in PATH".to_string());
+        let missing = render_to_string(&mut app, 120, 36);
+        assert!(missing.contains("Herdr not installed"), "{missing:?}");
+        assert!(missing.contains("herdr not found in PATH"), "{missing:?}");
+        assert!(!missing.contains("Press h to launch Herdr"));
+        // The launch chip stays visible and clickable in both error states.
+        assert!(missing.contains("[h]Herdr"), "{missing:?}");
     }
 
     #[test]

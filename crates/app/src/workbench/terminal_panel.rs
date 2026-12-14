@@ -500,11 +500,6 @@ impl Workbench {
             &mut self.herdr_tui_terminal,
             idx,
         );
-        shift_herdr_terminals_after_removal(
-            &mut self.herdr_pane_terminals,
-            &mut self.herdr_tui_terminal,
-            idx,
-        );
         crate::memory::reclaim_memory();
         if self.terminals.is_empty() {
             self.active_terminal = 0;

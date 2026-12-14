@@ -161,16 +161,32 @@ const AGENTS_LAUNCH_CHIPS: [(&str, AgentHarness); 3] = [
     ("[3] Agy", AgentHarness::Agy),
 ];
 pub const AGENTS_REFRESH_LABEL: &str = "[r] Refresh";
+/// Herdr launch chip on the Agents status row (row 1), after the refresh chip.
+pub const AGENTS_HERDR_CHIP_LABEL: &str = "[h]Herdr";
+/// Workspace chip at the start of the Herdr workspace header row.
+pub const AGENTS_WS_CHIP_LABEL: &str = "[w]";
+/// Column of the workspace chip inside the Herdr workspace header row (after the leading space).
+pub const AGENTS_WS_CHIP_COL: usize = 1;
+/// Herdr tab rows listed under the workspace header in the Agents sidebar.
+pub const AGENTS_HERDR_TAB_ROWS: usize = 4;
 
 /// Action behind a clickable control in the Agents sidebar header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentsQuickAction {
     Launch(AgentHarness),
     Refresh,
+    Herdr,
+}
+
+/// Column where the `[h]Herdr` chip starts on the status row: a leading space, the refresh
+/// chip, then one space before the status text.
+pub fn agents_herdr_chip_col() -> usize {
+    1 + AGENTS_REFRESH_LABEL.chars().count() + 1
 }
 
 /// Clickable header controls as `(body row, start column, label, action)`.
-/// Row 0 holds the harness chips; row 1 holds refresh. Both fit a 28-column sidebar.
+/// Row 0 holds the harness chips; row 1 holds refresh and the Herdr chip.
+/// Both fit a 28-column sidebar.
 pub fn agents_quick_chips() -> Vec<(usize, usize, &'static str, AgentsQuickAction)> {
     let mut chips = Vec::new();
     let mut col = 1usize;
@@ -179,8 +195,125 @@ pub fn agents_quick_chips() -> Vec<(usize, usize, &'static str, AgentsQuickActio
         col += label.chars().count() + 1;
     }
     chips.push((1, 1, AGENTS_REFRESH_LABEL, AgentsQuickAction::Refresh));
+    chips.push((
+        1,
+        agents_herdr_chip_col(),
+        AGENTS_HERDR_CHIP_LABEL,
+        AgentsQuickAction::Herdr,
+    ));
     chips
 }
+
+/// The Herdr workspace shown in the Agents sidebar and top bar: the focused one, else the first.
+pub fn herdr_focused_workspace(snapshot: &HerdrSnapshot) -> Option<&workspace::HerdrWorkspace> {
+    snapshot
+        .workspaces
+        .iter()
+        .find(|w| w.focused)
+        .or_else(|| snapshot.workspaces.first())
+}
+
+/// Rows the Herdr workspace header takes above the agent list: the `[w]` header plus up to
+/// `AGENTS_HERDR_TAB_ROWS` tab rows. Zero when Herdr is unavailable or has no workspace.
+pub fn agents_herdr_header_rows(snapshot: &HerdrSnapshot) -> usize {
+    if !snapshot.available {
+        return 0;
+    }
+    herdr_focused_workspace(snapshot).map_or(0, |ws| {
+        let tabs = snapshot
+            .tabs
+            .iter()
+            .filter(|tab| tab.workspace_id == ws.workspace_id)
+            .count();
+        1 + tabs.min(AGENTS_HERDR_TAB_ROWS)
+    })
+}
+
+/// Body row where the agent list starts. Shared by rendering and mouse/selection math so
+/// they can never drift apart.
+pub fn agents_list_start_row(app: &TuiApp) -> usize {
+    AGENTS_LIST_START_ROW + agents_herdr_header_rows(&app.herdr_snapshot)
+}
+
+/// Agent index under a body row, or `None` when the row is a header row above the list.
+pub fn agents_row_to_index(app: &TuiApp, rel_idx: usize) -> Option<usize> {
+    let start = agents_list_start_row(app);
+    (rel_idx >= start).then(|| app.agents_scroll + (rel_idx - start))
+}
+
+/// Clickable item in the top bar while Herdr tabs are shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HerdrBarHit {
+    /// Workspace badge. Display only.
+    Workspace,
+    /// Index into `HerdrSnapshot::tabs`.
+    Tab(usize),
+}
+
+/// A laid-out top-bar item: `start` and `width` are columns from the tab bar's left edge.
+/// Tab items include their trailing `│` separator in `width`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HerdrBarItem {
+    pub hit: HerdrBarHit,
+    pub label: String,
+    pub start: usize,
+    pub width: usize,
+}
+
+/// Lays out the focused Herdr workspace badge and its tabs in `avail_w` columns.
+/// Both the top-bar renderer and its click hit-test use this, so they stay in sync.
+pub fn herdr_top_bar_items(snapshot: &HerdrSnapshot, avail_w: usize) -> Vec<HerdrBarItem> {
+    let mut items = Vec::new();
+    let Some(ws) = herdr_focused_workspace(snapshot) else {
+        return items;
+    };
+    let mut used = 0usize;
+    let badge = format!(" #{} {} ", ws.number, ws.label);
+    let badge_w = badge.chars().count();
+    if used + badge_w <= avail_w {
+        items.push(HerdrBarItem {
+            hit: HerdrBarHit::Workspace,
+            label: badge,
+            start: used,
+            width: badge_w,
+        });
+        used += badge_w;
+    }
+    for (idx, tab) in snapshot
+        .tabs
+        .iter()
+        .enumerate()
+        .filter(|(_, tab)| tab.workspace_id == ws.workspace_id)
+    {
+        let title = crate::ui::truncate_str(&tab.title, 20);
+        let label = format!(" {}. {} ", tab.number, title);
+        let width = label.chars().count() + 1;
+        if used + width > avail_w {
+            break;
+        }
+        items.push(HerdrBarItem {
+            hit: HerdrBarHit::Tab(idx),
+            label,
+            start: used,
+            width,
+        });
+        used += width;
+    }
+    items
+}
+
+/// Top-bar Herdr item under a column relative to the tab bar's left edge.
+pub fn herdr_top_bar_hit(
+    snapshot: &HerdrSnapshot,
+    avail_w: usize,
+    rel_col: usize,
+) -> Option<HerdrBarHit> {
+    herdr_top_bar_items(snapshot, avail_w)
+        .into_iter()
+        .find(|item| rel_col >= item.start && rel_col < item.start + item.width)
+        .map(|item| item.hit)
+}
+
 
 /// Quick-launch or refresh action under a body row and column (relative to the sidebar).
 pub fn agents_quick_action_at(row: usize, rel_col: usize) -> Option<AgentsQuickAction> {
@@ -211,13 +344,6 @@ pub fn agents_strip_chips(agents: &[RunningAgent], max_w: usize) -> Vec<(usize, 
         used += width + 1;
     }
     chips
-}
-
-/// Index of the running-agent chip under a column relative to the tab bar's left edge.
-pub fn agents_strip_hit(agents: &[RunningAgent], rel_col: usize, max_w: usize) -> Option<usize> {
-    agents_strip_chips(agents, max_w)
-        .iter()
-        .position(|(start, width)| rel_col >= *start && rel_col < start + width)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2085,7 +2211,7 @@ impl TuiApp {
                             .saturating_sub(1);
                         self.git_scroll = (self.git_scroll + 3).min(max_scroll);
                     } else if self.sidebar_tab == SidebarTab::Agents {
-                        let max_scroll = self.running_agents.len().saturating_sub(1);
+                        let max_scroll = self.agents_item_count().saturating_sub(1);
                         self.agents_scroll = (self.agents_scroll + 3).min(max_scroll);
                     } else {
                         self.explorer_scroll = self.explorer_scroll.saturating_add(3);
@@ -2159,13 +2285,18 @@ impl TuiApp {
             return;
         }
 
-        // The Agents sidebar replaces open-file tabs with running-agent chips.
-        if self.sidebar_open && self.sidebar_tab == SidebarTab::Agents {
+        // Agents mode with Herdr active: the top bar shows the focused workspace's Herdr tabs.
+        if self.sidebar_open
+            && self.sidebar_tab == SidebarTab::Agents
+            && self.herdr_snapshot.available
+        {
             let tab_bar = self.layout_rects.tab_bar;
             let max_w = (tab_bar.width as usize).saturating_sub(btn.width as usize);
             let rel_col = col.saturating_sub(tab_bar.x) as usize;
-            if let Some(idx) = agents_strip_hit(&self.running_agents, rel_col, max_w) {
-                self.select_agent(idx);
+            if let Some(HerdrBarHit::Tab(idx)) =
+                herdr_top_bar_hit(&self.herdr_snapshot, max_w, rel_col)
+            {
+                self.focus_herdr_top_tab(idx);
             }
             return;
         }
@@ -3635,8 +3766,18 @@ impl TuiApp {
 
     /// Opens the integrated terminal (if needed), maximizes it all the way to the top,
     /// and runs `command` inside it.
-    fn run_command_in_terminal(&mut self, command: &str, notice: String) {
+    ///
+    /// Returns `false` when the terminal could not be opened. When the PTY is attached to a
+    /// Herdr pane, it is replaced by a fresh shell first so the command never reaches the
+    /// attached agent's stdin.
+    fn run_command_in_terminal(&mut self, command: &str, notice: String) -> bool {
         self.sidebar_maximized = false;
+        if self.attached_herdr_pane.take().is_some() {
+            // Dropping the session kills the attach client.
+            self.terminal = None;
+            self.terminal_open = false;
+            self.terminal_selection = None;
+        }
         if self.terminal_open && self.terminal.is_none() {
             self.terminal_open = false;
         }
@@ -3644,7 +3785,7 @@ impl TuiApp {
             self.toggle_terminal();
         }
         if !self.terminal_open {
-            return;
+            return false;
         }
         self.terminal_maximized = true;
         let eol = if cfg!(windows) { "\r\n" } else { "\n" };
@@ -3657,6 +3798,7 @@ impl TuiApp {
         }
         self.focus = FocusPane::Terminal;
         self.agents_refresh_due = Some(Instant::now() + AGENT_LAUNCH_SETTLE);
+        true
     }
 
     /// Cycles to the next Herdr workspace via `herdr workspace focus <id>` in background.
@@ -3715,8 +3857,28 @@ impl TuiApp {
             self.notice = Some(format!("Focused {title}"));
             return;
         }
-        self.attached_herdr_pane = Some(key);
-        self.run_command_in_terminal(&cmd, format!("Attached to {title} in terminal"));
+        if self.run_command_in_terminal(&cmd, format!("Attached to {title} in terminal")) {
+            self.attached_herdr_pane = Some(key);
+        }
+    }
+
+    /// Top-bar click on a Herdr tab: focus it in Herdr in the background and attach to its pane.
+    fn focus_herdr_top_tab(&mut self, idx: usize) {
+        let Some(tab) = self.herdr_snapshot.tabs.get(idx).cloned() else {
+            return;
+        };
+        let Some(pane) = tab.pane_id.as_deref().or(tab.terminal_id.as_deref()) else {
+            self.notice = Some(format!("Herdr tab {} has no pane", tab.number));
+            return;
+        };
+        let tab_id = tab.tab_id.clone();
+        let _ = thread::Builder::new()
+            .name("tui-herdr-tab-focus".to_string())
+            .spawn(move || {
+                let _ = workspace::focus_herdr_tab(&tab_id);
+            });
+        self.agents_refresh_due = Some(Instant::now() + Duration::from_millis(300));
+        self.attach_herdr_agent(pane, tab.terminal_id.as_deref(), &tab.title);
     }
 
     pub fn new_herdr_tab(&mut self) {
@@ -3825,6 +3987,15 @@ impl TuiApp {
 
     /// Selects a running agent; with the terminal open, focuses it.
     fn select_agent(&mut self, idx: usize) {
+        if self.herdr_snapshot.available {
+            let Some(agent) = self.herdr_snapshot.agents.get(idx).cloned() else {
+                return;
+            };
+            self.agents_selected = idx;
+            self.ensure_agents_selected_visible();
+            self.attach_herdr_agent(&agent.pane_id, agent.terminal_id.as_deref(), &agent.title);
+            return;
+        }
         if idx >= self.running_agents.len() {
             return;
         }
@@ -3900,32 +4071,41 @@ impl TuiApp {
 
     /// Mouse on the Agents body: `rel_idx` is the row below the sidebar's tab header.
     fn handle_agents_row_click(&mut self, rel_idx: usize, col: u16, rect: Rect) {
+        let rel_col = col.saturating_sub(rect.x) as usize;
         if rel_idx < AGENTS_LIST_START_ROW {
-            let rel_col = col.saturating_sub(rect.x) as usize;
             match agents_quick_action_at(rel_idx, rel_col) {
                 Some(AgentsQuickAction::Launch(harness)) => self.launch_agent(harness),
                 Some(AgentsQuickAction::Refresh) => self.refresh_agents(),
+                Some(AgentsQuickAction::Herdr) => self.open_herdr_in_terminal(),
                 None => {}
             }
             return;
         }
-        let idx = self.agents_scroll + (rel_idx - AGENTS_LIST_START_ROW);
+        let Some(idx) = agents_row_to_index(self, rel_idx) else {
+            // Herdr workspace header row: its `[w]` chip cycles the workspace.
+            let ws_chip = AGENTS_WS_CHIP_COL..AGENTS_WS_CHIP_COL + AGENTS_WS_CHIP_LABEL.len();
+            if rel_idx == AGENTS_LIST_START_ROW && ws_chip.contains(&rel_col) {
+                self.cycle_herdr_workspace();
+            }
+            return;
+        };
         self.select_agent(idx);
     }
 
     fn clamp_agents_selection(&mut self) {
-        let last = self.running_agents.len().saturating_sub(1);
+        let last = self.agents_item_count().saturating_sub(1);
         self.agents_selected = self.agents_selected.min(last);
         self.ensure_agents_selected_visible();
     }
 
     fn ensure_agents_selected_visible(&mut self) {
         let sidebar_h = self.layout_rects.sidebar.height as usize;
+        let list_start = agents_list_start_row(self);
         let visible = if sidebar_h == 0 {
             AGENTS_FALLBACK_VISIBLE_ROWS
         } else {
             // Minus the sidebar tab header and the rows above the list.
-            sidebar_h.saturating_sub(1 + AGENTS_LIST_START_ROW).max(1)
+            sidebar_h.saturating_sub(1 + list_start).max(1)
         };
         self.agents_scroll =
             clamp_scroll_to_selection(self.agents_selected, self.agents_scroll, visible);
@@ -6368,14 +6548,152 @@ mod agents_tests {
             agents_quick_action_at(1, 11),
             Some(AgentsQuickAction::Refresh)
         );
-        assert_eq!(agents_quick_action_at(1, 13), None);
+        // Row 1: `[h]Herdr` starts after the refresh chip.
+        assert_eq!(
+            agents_quick_action_at(1, agents_herdr_chip_col()),
+            Some(AgentsQuickAction::Herdr)
+        );
+        assert_eq!(agents_quick_action_at(1, agents_herdr_chip_col() - 1), None);
+    }
 
-        let agents = vec![agent(1, AgentHarness::Pi), agent(2, AgentHarness::OpenCode)];
-        assert_eq!(agents_strip_hit(&agents, 0, 80), Some(0));
-        let (start, width) = agents_strip_chips(&agents, 80)[1];
-        assert_eq!(agents_strip_hit(&agents, start + width - 1, 80), Some(1));
-        assert_eq!(agents_strip_hit(&agents, start + width, 80), None, "separator");
-        assert_eq!(agents_strip_hit(&agents, 0, 5), None, "chips that do not fit are not hit");
+    fn herdr_ws(id: &str, number: usize, focused: bool) -> workspace::HerdrWorkspace {
+        workspace::HerdrWorkspace {
+            workspace_id: id.to_string(),
+            label: format!("proj{number}"),
+            number,
+            agent_status: workspace::HerdrAgentStatus::Idle,
+            focused,
+            pane_count: 1,
+            tab_count: 0,
+        }
+    }
+
+    fn herdr_tab(ws: &str, number: usize, title: &str, pane: Option<&str>) -> workspace::HerdrTab {
+        workspace::HerdrTab {
+            tab_id: format!("{ws}:t{number}"),
+            workspace_id: ws.to_string(),
+            number,
+            label: String::new(),
+            title: title.to_string(),
+            agent_status: workspace::HerdrAgentStatus::Idle,
+            agent: None,
+            pane_id: pane.map(str::to_string),
+            terminal_id: None,
+            focused: number == 1,
+            pane_count: 1,
+        }
+    }
+
+    fn herdr_agent_at(pane: &str) -> workspace::HerdrAgent {
+        workspace::HerdrAgent {
+            pane_id: pane.to_string(),
+            tab_id: "w1:t1".to_string(),
+            workspace_id: "w1".to_string(),
+            terminal_id: None,
+            agent: "pi".to_string(),
+            name: None,
+            status: workspace::HerdrAgentStatus::Idle,
+            title: pane.to_string(),
+            cwd: None,
+            focused: false,
+            workspace_match: false,
+        }
+    }
+
+    /// Herdr available: workspace `w1` (focused, 2 tabs), workspace `w2` (not shown), 3 agents.
+    fn herdr_app(agents: usize) -> TuiApp {
+        let mut app = TuiApp::new_with_session_path(Vec::new(), None);
+        app.sidebar_open = true;
+        app.sidebar_tab = SidebarTab::Agents;
+        app.herdr_snapshot = HerdrSnapshot {
+            available: true,
+            error: None,
+            workspaces: vec![herdr_ws("w1", 1, true), herdr_ws("w2", 2, false)],
+            tabs: vec![
+                herdr_tab("w1", 1, "shell", Some("w1:p1")),
+                herdr_tab("w1", 2, "pi", Some("w1:p2")),
+                herdr_tab("w2", 1, "other", Some("w2:p1")),
+            ],
+            agents: (0..agents).map(|i| herdr_agent_at(&format!("w1:p{i}"))).collect(),
+        };
+        app
+    }
+
+    #[test]
+    fn clamp_agents_selection_preserves_selection_in_herdr_mode() {
+        let mut app = herdr_app(3);
+        assert!(app.running_agents.is_empty());
+        app.agents_selected = 2;
+        app.clamp_agents_selection();
+        assert_eq!(app.agents_selected, 2, "a valid Herdr selection must survive a poll");
+
+        app.agents_selected = 9;
+        app.clamp_agents_selection();
+        assert_eq!(app.agents_selected, 2, "out-of-range selection clamps to the last Herdr agent");
+
+        app.herdr_snapshot.agents.clear();
+        app.clamp_agents_selection();
+        assert_eq!(app.agents_selected, 0);
+    }
+
+    #[test]
+    fn herdr_agent_click_rows_account_for_workspace_header_rows() {
+        let app = herdr_app(3);
+        // Rows 0-1 chips, row 2 workspace header, rows 3-4 its two tabs, list starts at row 5.
+        assert_eq!(agents_list_start_row(&app), 5);
+        assert_eq!(agents_row_to_index(&app, 2), None, "workspace header is not an agent");
+        assert_eq!(agents_row_to_index(&app, 4), None, "tab rows are not agents");
+        assert_eq!(agents_row_to_index(&app, 5), Some(0));
+        assert_eq!(agents_row_to_index(&app, 7), Some(2));
+
+        let mut scrolled = herdr_app(3);
+        scrolled.agents_scroll = 1;
+        assert_eq!(agents_row_to_index(&scrolled, 5), Some(1));
+
+        // Four tabs are the sidebar maximum, so the list starts at row 2 + 1 + 4.
+        let mut many = herdr_app(3);
+        for n in 3..=6 {
+            many.herdr_snapshot.tabs.push(herdr_tab("w1", n, "t", None));
+        }
+        assert_eq!(agents_list_start_row(&many), 7);
+
+        // Without Herdr the list starts right below the two chip rows.
+        let mut local = herdr_app(3);
+        local.herdr_snapshot.available = false;
+        assert_eq!(agents_list_start_row(&local), AGENTS_LIST_START_ROW);
+    }
+
+    #[test]
+    fn herdr_top_bar_tab_click_hit_tests_match_drawn_items() {
+        let snap = herdr_app(0).herdr_snapshot;
+        let items = herdr_top_bar_items(&snap, 80);
+        // Badge " #1 proj1 " (10 cols), then tab " 1. shell " + separator (11 cols), then " 2. pi " + separator (8 cols).
+        assert_eq!(items[0].label, " #1 proj1 ");
+        assert_eq!((items[0].start, items[0].width), (0, 10));
+        assert_eq!((items[1].start, items[1].width), (10, 11));
+        assert_eq!((items[2].start, items[2].width), (21, 8));
+        assert_eq!(items.len(), 3, "other workspaces' tabs are not shown");
+
+        assert_eq!(herdr_top_bar_hit(&snap, 80, 0), Some(HerdrBarHit::Workspace));
+        assert_eq!(herdr_top_bar_hit(&snap, 80, 10), Some(HerdrBarHit::Tab(0)));
+        assert_eq!(herdr_top_bar_hit(&snap, 80, 20), Some(HerdrBarHit::Tab(0)), "separator");
+        assert_eq!(herdr_top_bar_hit(&snap, 80, 21), Some(HerdrBarHit::Tab(1)));
+        assert_eq!(herdr_top_bar_hit(&snap, 80, 28), Some(HerdrBarHit::Tab(1)));
+        assert_eq!(herdr_top_bar_hit(&snap, 80, 29), None, "past the last tab");
+        // Tabs that do not fit are neither drawn nor hit.
+        assert_eq!(herdr_top_bar_hit(&snap, 12, 10), None);
+        assert_eq!(herdr_top_bar_hit(&snap, 12, 0), Some(HerdrBarHit::Workspace));
+    }
+
+    #[test]
+    fn top_bar_click_on_herdr_tab_without_pane_reports_instead_of_attaching() {
+        let mut app = herdr_app(0);
+        app.herdr_snapshot.tabs[0].pane_id = None;
+        app.layout_rects.tab_bar = Rect::new(0, 0, 80, 1);
+        app.handle_tab_bar_click(10);
+        assert_eq!(app.notice.as_deref(), Some("Herdr tab 1 has no pane"));
+        assert!(app.attached_herdr_pane.is_none());
+        assert!(app.terminal.is_none(), "no PTY is spawned for a paneless tab");
     }
 }
 
