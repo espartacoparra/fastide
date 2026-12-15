@@ -219,7 +219,8 @@ impl Workbench {
         match self.palette_mode {
             PaletteMode::OpenFolder
             | PaletteMode::OpenFolderNewWindow
-            | PaletteMode::AddFolder => 1 + usize::from(self.palette_query_is_dir),
+            | PaletteMode::AddFolder
+            | PaletteMode::NewAgentWorkspace => 1 + usize::from(self.palette_query_is_dir),
             PaletteMode::SaveAs => {
                 1 + usize::from(
                     !self.palette_query.as_str().trim().is_empty() && !self.palette_query_is_dir,
@@ -299,6 +300,7 @@ impl Workbench {
             PaletteMode::OpenFolder
                 | PaletteMode::OpenFolderNewWindow
                 | PaletteMode::AddFolder
+                | PaletteMode::NewAgentWorkspace
                 | PaletteMode::SaveAs
         ) {
             return;
@@ -400,6 +402,7 @@ impl Workbench {
                     PaletteMode::OpenFolder
                         | PaletteMode::OpenFolderNewWindow
                         | PaletteMode::AddFolder
+                        | PaletteMode::NewAgentWorkspace
                         | PaletteMode::SaveAs
                 ) =>
             {
@@ -487,6 +490,7 @@ impl Workbench {
             PaletteMode::OpenFolder
             | PaletteMode::OpenFolderNewWindow
             | PaletteMode::AddFolder
+            | PaletteMode::NewAgentWorkspace
             | PaletteMode::SaveAs => self.open_folder_matches().len(),
             PaletteMode::RemoveFolder => self.filtered_workspace_roots().len(),
             PaletteMode::PickProjectRoot => self.filtered_workspace_roots().len(),
@@ -611,7 +615,11 @@ impl Workbench {
                     self.with_active_editor(window, cx, |e, w, cx| e.goto_line(line, col, w, cx));
                 }
             }
-            PaletteMode::OpenFolder | PaletteMode::OpenFolderNewWindow | PaletteMode::AddFolder => {
+            PaletteMode::OpenFolder
+            | PaletteMode::OpenFolderNewWindow
+            | PaletteMode::AddFolder
+            | PaletteMode::NewAgentWorkspace => {
+                let is_agent = self.palette_mode == PaletteMode::NewAgentWorkspace;
                 let is_add = self.palette_mode == PaletteMode::AddFolder;
                 let is_new_win = self.palette_mode == PaletteMode::OpenFolderNewWindow;
                 let expanded = expand_folder_query(self.palette_query.as_str());
@@ -625,6 +633,7 @@ impl Workbench {
                 let typed = self.palette_query.as_str().trim().to_string();
                 self.close_palette(window, cx);
                 match target {
+                    Some(dir) if is_agent => self.create_agent_workspace(dir, cx),
                     Some(dir) if is_new_win => {
                         if let Err(err) = spawn_new_window(Some(&dir)) {
                             self.notice = Some(err);
@@ -825,6 +834,10 @@ impl Workbench {
             PaletteMode::AddFolder => (
                 "",
                 "Add folder to workspace: type path (Tab to complete, Enter to add, Esc to cancel)",
+            ),
+            PaletteMode::NewAgentWorkspace => (
+                "New Workspace → ",
+                "Type folder path for the agent workspace (Tab to complete, Enter to create)...",
             ),
             PaletteMode::RemoveFolder => (
                 "Remove Folder → ",
@@ -1129,9 +1142,11 @@ impl Workbench {
             PaletteMode::OpenFolder
             | PaletteMode::OpenFolderNewWindow
             | PaletteMode::AddFolder
+            | PaletteMode::NewAgentWorkspace
             | PaletteMode::SaveAs => {
                 let verb = match self.palette_mode {
                     PaletteMode::AddFolder => "add",
+                    PaletteMode::NewAgentWorkspace => "create workspace",
                     PaletteMode::SaveAs => "save as",
                     PaletteMode::OpenFolderNewWindow => "open in new window",
                     _ => "open",
@@ -1243,6 +1258,10 @@ impl Workbench {
                                     PaletteMode::AddFolder => {
                                         this.close_palette(w, cx);
                                         this.add_workspace_folder(target_dir.clone(), w, cx);
+                                    }
+                                    PaletteMode::NewAgentWorkspace => {
+                                        this.close_palette(w, cx);
+                                        this.create_agent_workspace(target_dir.clone(), cx);
                                     }
                                     _ => {
                                         this.close_palette(w, cx);

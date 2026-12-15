@@ -2,9 +2,10 @@
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Instant;
 
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 
@@ -129,14 +130,25 @@ fn map_color(c: vt100::Color) -> Option<u32> {
     }
 }
 
+/// `last_output_ms` value meaning no PTY output has arrived yet.
+const NO_OUTPUT_MS: u64 = u64::MAX;
+/// `exit_code` value meaning the child has not been observed to exit yet.
+const EXIT_UNKNOWN: i32 = i32::MIN;
+
 pub struct TerminalSession {
     title: String,
     master: Box<dyn MasterPty + Send>,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
-    child: Box<dyn Child + Send + Sync>,
+    child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
     parser: Arc<Mutex<vt100::Parser>>,
     dirty: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
+    /// Monotonic origin for `last_output_ms`.
+    start_instant: Instant,
+    /// Elapsed ms since `start_instant` of the last non-empty PTY read.
+    last_output_ms: Arc<AtomicU64>,
+    /// Child exit status, or `EXIT_UNKNOWN` while running.
+    exit_code: Arc<AtomicI32>,
     rows: u16,
     cols: u16,
     scroll_offset: usize,
@@ -303,9 +315,35 @@ impl QueryScanner {
 
 impl Drop for TerminalSession {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.try_wait();
+        if let Ok(mut child) = self.child.lock() {
+            let _ = child.kill();
+            let _ = child.try_wait();
+        }
     }
+}
+
+fn elapsed_ms(start: Instant) -> u64 {
+    u64::try_from(start.elapsed().as_millis()).unwrap_or(NO_OUTPUT_MS - 1)
+}
+
+/// Records the child's exit status once `try_wait` reports it. Non-blocking.
+fn poll_exit_code(
+    child: &Mutex<Box<dyn Child + Send + Sync>>,
+    exit_code: &AtomicI32,
+) -> Option<i32> {
+    let known = exit_code.load(Ordering::Acquire);
+    if known != EXIT_UNKNOWN {
+        return Some(known);
+    }
+    if let Ok(mut child) = child.lock() {
+        if let Ok(Some(status)) = child.try_wait() {
+            // Clamp so a real code can never collide with the unknown sentinel.
+            let code = status.exit_code().min(i32::MAX as u32) as i32;
+            exit_code.store(code, Ordering::Release);
+            return Some(code);
+        }
+    }
+    None
 }
 
 /// Resolves the shell executable, arguments, and native working directory for
@@ -385,6 +423,7 @@ impl TerminalSession {
             .slave
             .spawn_command(cmd)
             .map_err(|e| format!("could not start '{program}': {e}"))?;
+        let child = Arc::new(Mutex::new(child));
         drop(pair.slave);
 
         let mut reader = pair
@@ -400,11 +439,17 @@ impl TerminalSession {
         let parser = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, 2_000)));
         let dirty = Arc::new(AtomicBool::new(true));
         let alive = Arc::new(AtomicBool::new(true));
+        let start_instant = Instant::now();
+        let last_output_ms = Arc::new(AtomicU64::new(NO_OUTPUT_MS));
+        let exit_code = Arc::new(AtomicI32::new(EXIT_UNKNOWN));
 
         let parser_bg = Arc::clone(&parser);
         let writer_bg = Arc::clone(&writer);
         let dirty_bg = Arc::clone(&dirty);
         let alive_bg = Arc::clone(&alive);
+        let child_bg = Arc::clone(&child);
+        let exit_bg = Arc::clone(&exit_code);
+        let last_output_bg = Arc::clone(&last_output_ms);
 
         thread::spawn(move || {
             let mut buf = [0u8; 8192];
@@ -414,10 +459,12 @@ impl TerminalSession {
                 match reader.read(&mut buf) {
                     Ok(0) | Err(_) => {
                         alive_bg.store(false, Ordering::Release);
+                        poll_exit_code(&child_bg, &exit_bg);
                         dirty_bg.store(true, Ordering::Release);
                         break;
                     }
                     Ok(n) => {
+                        last_output_bg.store(elapsed_ms(start_instant), Ordering::Release);
                         replies.clear();
                         let mut start = 0usize;
                         for (i, &byte) in buf[..n].iter().enumerate() {
@@ -465,6 +512,9 @@ impl TerminalSession {
             parser,
             dirty,
             alive,
+            start_instant,
+            last_output_ms,
+            exit_code,
             rows,
             cols,
             scroll_offset: 0,
@@ -481,6 +531,45 @@ impl TerminalSession {
 
     pub fn is_alive(&self) -> bool {
         self.alive.load(Ordering::Acquire)
+    }
+
+    /// Milliseconds since the last non-empty PTY read, or `u64::MAX` if no output
+    /// has arrived yet. Uses a monotonic clock.
+    pub fn ms_since_last_output(&self) -> u64 {
+        let last = self.last_output_ms.load(Ordering::Acquire);
+        if last == NO_OUTPUT_MS {
+            return NO_OUTPUT_MS;
+        }
+        elapsed_ms(self.start_instant).saturating_sub(last)
+    }
+
+    /// Child exit status once it has exited, `None` while it is still running.
+    pub fn exit_code(&self) -> Option<i32> {
+        poll_exit_code(&self.child, &self.exit_code)
+    }
+
+    /// Up to `max_lines` non-empty, trimmed lines from the bottom of the current
+    /// VT100 screen, returned top to bottom.
+    pub fn recent_non_empty_lines(&self, max_lines: usize) -> Vec<String> {
+        if max_lines == 0 {
+            return Vec::new();
+        }
+        let Ok(parser) = self.parser.lock() else {
+            return Vec::new();
+        };
+        let screen = parser.screen();
+        let (_, cols) = screen.size();
+        let rows: Vec<String> = screen.rows(0, cols).collect();
+        let mut lines: Vec<String> = rows
+            .iter()
+            .rev()
+            .map(|row| row.trim())
+            .filter(|row| !row.is_empty())
+            .take(max_lines)
+            .map(str::to_string)
+            .collect();
+        lines.reverse();
+        lines
     }
 
     /// Whether the app asked for application cursor keys (`ESC O A` arrows).
@@ -841,6 +930,91 @@ mod tests {
             .find(|s| s.text == "red")
             .expect("span with exactly the red output");
         assert_eq!(red_span.fg, Some(0xcd3131));
+    }
+
+    fn wait_for_exit(session: &TerminalSession) -> Option<i32> {
+        for _ in 0..200 {
+            if let Some(code) = session.exit_code() {
+                return Some(code);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        None
+    }
+
+    #[test]
+    fn running_session_has_no_output_and_no_exit_code() {
+        let session =
+            TerminalSession::spawn_program("/bin/sh", &["-c", "sleep 30"], None, 12, 80).unwrap();
+        assert!(session.is_alive());
+        assert_eq!(session.exit_code(), None);
+        assert_eq!(session.ms_since_last_output(), u64::MAX);
+    }
+
+    #[test]
+    fn output_updates_activity_clock_and_exit_code_reports_status() {
+        let session = TerminalSession::spawn_program(
+            "/bin/sh",
+            &["-c", "echo fastide-activity; exit 3"],
+            None,
+            12,
+            80,
+        )
+        .unwrap();
+        assert_eq!(wait_for_exit(&session), Some(3));
+        // The reader thread flips `alive` on EOF, which may land after the exit is seen.
+        let mut alive = session.is_alive();
+        for _ in 0..200 {
+            if !alive {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            alive = session.is_alive();
+        }
+        assert!(!alive);
+        assert!(wait_for(&session, "fastide-activity"));
+        assert!(session.ms_since_last_output() < 10_000);
+    }
+
+    #[test]
+    fn activity_clock_grows_while_output_is_idle() {
+        let session = TerminalSession::spawn_program(
+            "/bin/sh",
+            &["-c", "printf ping; sleep 30"],
+            None,
+            12,
+            80,
+        )
+        .unwrap();
+        assert!(wait_for(&session, "ping"));
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert!(session.ms_since_last_output() >= 100);
+    }
+
+    #[test]
+    fn clean_exit_reports_zero() {
+        let session =
+            TerminalSession::spawn_program("/bin/sh", &["-c", "true"], None, 12, 80).unwrap();
+        assert_eq!(wait_for_exit(&session), Some(0));
+    }
+
+    #[test]
+    fn recent_non_empty_lines_returns_bottom_lines_in_order() {
+        let session = TerminalSession::spawn_program(
+            "/bin/sh",
+            &["-c", "printf 'alpha\\n\\n  beta  \\n\\ngamma\\n'; sleep 30"],
+            None,
+            12,
+            80,
+        )
+        .unwrap();
+        assert!(wait_for(&session, "gamma"));
+        assert_eq!(session.recent_non_empty_lines(2), vec!["beta", "gamma"]);
+        assert_eq!(
+            session.recent_non_empty_lines(10),
+            vec!["alpha", "beta", "gamma"]
+        );
+        assert!(session.recent_non_empty_lines(0).is_empty());
     }
 
     #[test]

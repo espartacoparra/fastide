@@ -11,11 +11,11 @@ use ratatui::Frame;
 use syntax::{advance_line_state, highlight_line_with_state, LineState};
 
 use crate::app::{
-    agent_strip_text, agents_list_start_row, agents_quick_chips, agents_strip_chips,
-    git_graph_panes, git_graph_window_start, herdr_focused_workspace, herdr_top_bar_items,
-    AgentsQuickAction, ConfirmAction, DraggablePanel, ExplorerPromptKind, FocusPane, GitGraphView,
-    HerdrBarHit, MouseDrag, PaletteMode, SidebarTab, TuiApp, AGENTS_HERDR_CHIP_LABEL,
-    AGENTS_HERDR_TAB_ROWS, AGENTS_LIST_START_ROW, AGENTS_REFRESH_LABEL, AGENTS_WS_CHIP_LABEL,
+    agent_status_icon, agents_blocked_label, agents_list_start_row, agents_quick_chips,
+    agents_ws_header, git_graph_panes, git_graph_window_start, terminal_tab_items,
+    ConfirmAction, DraggablePanel, ExplorerPromptKind, FocusPane, GitGraphView, MouseDrag,
+    PaletteMode, SidebarTab, TerminalTabHit, TuiApp, AGENTS_BLOCKED_ROW, AGENTS_CHIP_ROWS,
+    AGENTS_WS_FIRST_ROW,
 };
 use crate::layout::{PanelPosition, TerminalPosition};
 use crate::theme_ext::{is_light_theme, rgb, rgb_u32, token_color};
@@ -357,16 +357,10 @@ fn draw_tab_bar(frame: &mut Frame, app: &mut TuiApp, area: Rect) {
         }
     }
 
-    // In Agents mode with Herdr active, show the selected Herdr workspace's tabs in the top bar;
-    // leaving Agents immediately returns to open-file tabs.
-    let herdr_tabs_bar = app.sidebar_open
-        && app.sidebar_tab == SidebarTab::Agents
-        && app.herdr_snapshot.available;
-    let agents_strip = false;
-    let file_tab_count = if herdr_tabs_bar { 0 } else { app.tabs.len() };
+    let file_tab_count = app.tabs.len();
 
     let mut used = 0usize;
-    if !agents_strip && !herdr_tabs_bar && app.tab_scroll > 0 && avail_w >= 2 {
+    if app.tab_scroll > 0 && avail_w >= 2 {
         spans.push(Span::styled(
             "‹ ",
             Style::default()
@@ -407,7 +401,7 @@ fn draw_tab_bar(frame: &mut Frame, app: &mut TuiApp, area: Rect) {
         rendered_end = i + 1;
     }
 
-    if !agents_strip && !herdr_tabs_bar && rendered_end < app.tabs.len() && used + 2 <= avail_w {
+    if rendered_end < app.tabs.len() && used + 2 <= avail_w {
         spans.push(Span::styled(
             " ›",
             Style::default()
@@ -416,37 +410,6 @@ fn draw_tab_bar(frame: &mut Frame, app: &mut TuiApp, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         ));
         used += 2;
-    }
-
-    if agents_strip {
-        used += push_agents_strip(&mut spans, app, avail_w.saturating_sub(used), bar_bg);
-    }
-
-    if herdr_tabs_bar {
-        // Same layout as the click hit-test in `TuiApp::handle_tab_bar_click`.
-        for item in herdr_top_bar_items(&app.herdr_snapshot, avail_w) {
-            let style = match item.hit {
-                HerdrBarHit::Workspace => Style::default()
-                    .fg(rgb(t.tab_active_fg))
-                    .bg(rgb(t.sidebar_bg))
-                    .add_modifier(Modifier::BOLD),
-                HerdrBarHit::Tab(idx) if app.herdr_snapshot.tabs[idx].focused => Style::default()
-                    .fg(rgb(t.tab_active_fg))
-                    .bg(rgb(t.tab_active_bg))
-                    .add_modifier(Modifier::BOLD),
-                HerdrBarHit::Tab(_) => Style::default()
-                    .fg(rgb(t.tab_inactive_fg))
-                    .bg(rgb(t.tab_inactive_bg)),
-            };
-            spans.push(Span::styled(item.label.clone(), style));
-            if matches!(item.hit, HerdrBarHit::Tab(_)) {
-                spans.push(Span::styled(
-                    "│",
-                    Style::default().fg(rgb(t.tab_border)).bg(bar_bg),
-                ));
-            }
-            used = item.start + item.width;
-        }
     }
 
     if let Some(diff) = &app.diff_view {
@@ -502,54 +465,6 @@ fn draw_tab_bar(frame: &mut Frame, app: &mut TuiApp, area: Rect) {
 
     let para = Paragraph::new(Line::from(spans)).style(Style::default().bg(bar_bg));
     frame.render_widget(para, area);
-}
-
-/// Running-agent chips for the open-files strip. Returns the columns used.
-fn push_agents_strip<'a>(
-    spans: &mut Vec<Span<'a>>,
-    app: &TuiApp,
-    avail_w: usize,
-    bar_bg: Color,
-) -> usize {
-    let t = &app.theme;
-    if app.running_agents.is_empty() {
-        let hint = if app.agents_loading {
-            "Scanning agents… · [1] Pi  [2] OpenCode  [3] Agy"
-        } else {
-            "No running agents · [1] Pi  [2] OpenCode  [3] Agy"
-        };
-        let text = truncate_str(hint, avail_w);
-        let width = text.chars().count();
-        spans.push(Span::styled(
-            text,
-            Style::default().fg(rgb(t.muted_fg)).bg(bar_bg),
-        ));
-        return width;
-    }
-
-    let mut used = 0usize;
-    for (idx, (_, width)) in agents_strip_chips(&app.running_agents, avail_w)
-        .into_iter()
-        .enumerate()
-    {
-        let style = if idx == app.agents_selected {
-            Style::default()
-                .fg(rgb(t.tab_active_fg))
-                .bg(rgb(t.tab_active_bg))
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default()
-                .fg(rgb(t.tab_inactive_fg))
-                .bg(rgb(t.tab_inactive_bg))
-        };
-        spans.push(Span::styled(agent_strip_text(&app.running_agents[idx]), style));
-        spans.push(Span::styled(
-            "│",
-            Style::default().fg(rgb(t.tab_border)).bg(bar_bg),
-        ));
-        used += width + 1;
-    }
-    used
 }
 
 fn draw_sidebar_pane(frame: &mut Frame, app: &TuiApp, area: Rect, forced_tab: Option<SidebarTab>) {
@@ -665,7 +580,8 @@ fn draw_sidebar_pane(frame: &mut Frame, app: &TuiApp, area: Rect, forced_tab: Op
                 let label = match prompt.kind {
                     ExplorerPromptKind::NewFile { .. } => "New file: ",
                     ExplorerPromptKind::NewFolder { .. } => "New dir: ",
-                    ExplorerPromptKind::Rename { .. } => "Rename: ",
+                    ExplorerPromptKind::Rename { .. }
+                    | ExplorerPromptKind::RenameAgentWorkspace { .. } => "Rename: ",
                 };
                 let text = pad_or_truncate(&format!(" {label}{}", prompt.value.as_str()), w);
                 lines.push(Line::from(Span::styled(
@@ -1083,28 +999,18 @@ fn draw_sidebar_pane(frame: &mut Frame, app: &TuiApp, area: Rect, forced_tab: Op
     }
 }
 
-/// Lines explaining why Herdr is unavailable, as `(text, color)`. Empty when there is no error.
-/// A missing binary and an inactive server need different fixes, so they get different hints.
-fn herdr_error_lines(error: Option<&str>, title: Color, muted: Color) -> Vec<(String, Color)> {
-    let Some(error) = error else {
-        return Vec::new();
-    };
-    if error.contains("not found") {
-        vec![
-            (" Herdr not installed".to_string(), title),
-            (format!(" {error}"), muted),
-            (" Install herdr, then press r".to_string(), muted),
-        ]
-    } else {
-        vec![
-            (" Herdr server inactive".to_string(), title),
-            (format!(" {error}"), muted),
-            (" Press h to launch Herdr".to_string(), muted),
-        ]
+/// Status color of an agent in the sidebar and terminal header.
+fn agent_status_color(status: workspace::AgentStatus) -> Color {
+    match status {
+        workspace::AgentStatus::Working | workspace::AgentStatus::Done => Color::Green,
+        workspace::AgentStatus::Blocked => Color::Yellow,
+        workspace::AgentStatus::Idle => Color::DarkGray,
+        workspace::AgentStatus::Failed => Color::Red,
     }
 }
 
-/// Agents sidebar body: harness launch chips, refresh and status, then the running-agent list.
+/// Agents sidebar body: quick-launch chips, the blocked jump, the workspace list, then the
+/// active workspace's agents. Row positions come from the same helpers the mouse uses.
 fn draw_agents_sidebar(frame: &mut Frame, app: &TuiApp, body: Rect, focused: bool) {
     let t = &app.theme;
     let bg = rgb(t.sidebar_bg);
@@ -1117,188 +1023,129 @@ fn draw_agents_sidebar(frame: &mut Frame, app: &TuiApp, body: Rect, focused: boo
     let w = body.width as usize;
     let mut lines: Vec<Line> = Vec::new();
 
-    // Row 0: harness chips; the preferred harness is highlighted.
-    let mut launch_spans: Vec<Span> = Vec::new();
-    let mut col = 0usize;
-    for (row, start, label, action) in agents_quick_chips() {
-        if row != 0 {
-            continue;
-        }
-        if start > col {
-            launch_spans.push(Span::styled(" ".repeat(start - col), Style::default().bg(bg)));
-        }
-        let style = match action {
-            AgentsQuickAction::Launch(harness) if harness == app.preferred_agent_harness => {
-                Style::default()
-                    .fg(active_fg)
-                    .bg(row_bg)
-                    .add_modifier(Modifier::BOLD)
+    // Quick Launch: two rows of three chips.
+    let chips = agents_quick_chips();
+    for chip_row in 0..AGENTS_CHIP_ROWS {
+        let mut spans: Vec<Span> = Vec::new();
+        let mut col = 0usize;
+        for (row, start, label, _) in chips.iter().copied() {
+            if row != chip_row {
+                continue;
             }
-            _ => Style::default().fg(fg).bg(bg),
+            if start > col {
+                spans.push(Span::styled(" ".repeat(start - col), Style::default().bg(bg)));
+            }
+            spans.push(Span::styled(
+                label,
+                Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD),
+            ));
+            col = start + label.chars().count();
+        }
+        if col < w {
+            spans.push(Span::styled(" ".repeat(w - col), Style::default().bg(bg)));
+        }
+        lines.push(Line::from(spans));
+    }
+
+    // Blocked jump: highlighted while any agent waits on the user.
+    let counts = app.agent_manager.counts();
+    lines.push(match agents_blocked_label(counts.blocked) {
+        Some(label) => Line::from(Span::styled(
+            pad_or_truncate(&format!(" {label}"), w),
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )),
+        None => Line::from(Span::styled(
+            pad_or_truncate(" No agents blocked", w),
+            Style::default().fg(muted).bg(bg),
+        )),
+    });
+    debug_assert_eq!(lines.len(), AGENTS_BLOCKED_ROW + 1);
+
+    // Workspaces.
+    // The header row becomes the inline rename prompt while one is open.
+    let rename = app
+        .explorer_prompt
+        .as_ref()
+        .filter(|p| matches!(p.kind, ExplorerPromptKind::RenameAgentWorkspace { .. }));
+    if let Some(prompt) = rename {
+        let label = " Rename: ";
+        let text = pad_or_truncate(&format!("{label}{}", prompt.value.as_str()), w);
+        lines.push(Line::from(Span::styled(
+            text,
+            Style::default()
+                .fg(rgb(t.tab_active_fg))
+                .bg(rgb(t.palette_input_bg)),
+        )));
+        let cx = body.x
+            + (label.chars().count() + prompt.value.cursor_chars()).min(w.saturating_sub(1))
+                as u16;
+        let cy = body.y + (AGENTS_WS_FIRST_ROW - 1) as u16;
+        frame.set_cursor_position(Position::new(cx, cy));
+    } else {
+        lines.push(Line::from(Span::styled(
+            pad_or_truncate(&agents_ws_header(app), w),
+            Style::default()
+                .fg(accent)
+                .bg(bg)
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
+    debug_assert_eq!(lines.len(), AGENTS_WS_FIRST_ROW);
+    let workspaces = app.agent_manager.workspaces();
+    let active_ws = app.agent_manager.active_workspace_id();
+    if workspaces.is_empty() {
+        lines.push(Line::from(Span::styled(
+            pad_or_truncate(" No workspace · press w", w),
+            Style::default().fg(muted).bg(bg),
+        )));
+    }
+    // Zero rows when there are no workspaces: the placeholder above is the only line.
+    for ws_idx in app.visible_agent_workspace_indices() {
+        let ws = &workspaces[ws_idx];
+        let is_active = Some(ws.id) == active_ws;
+        let count = app.agent_manager.workspace_agents(ws.id).len();
+        let marker = if is_active { "▸" } else { " " };
+        let style = if is_active {
+            Style::default()
+                .fg(if focused { active_fg } else { fg })
+                .bg(row_bg)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(muted).bg(bg)
         };
-        launch_spans.push(Span::styled(label, style));
-        col = start + label.chars().count();
+        lines.push(Line::from(Span::styled(
+            pad_or_truncate(&format!(" {marker}{} ({count})", ws.name), w),
+            style,
+        )));
     }
-    if col < w {
-        launch_spans.push(Span::styled(" ".repeat(w - col), Style::default().bg(bg)));
-    }
-    lines.push(Line::from(launch_spans));
 
-    // Row 1: [h] Herdr, refresh chip, then the herdr/local scan status.
-    let herdr_ok = app.herdr_snapshot.available;
-    let total = if herdr_ok {
-        app.herdr_snapshot.agents.len()
-    } else {
-        app.running_agents.len()
-    };
-    let loading_tag = if app.agents_loading { " · syncing…" } else { "" };
-    let status = if herdr_ok {
-        format!(" {AGENTS_HERDR_CHIP_LABEL} · {total} live{loading_tag}")
-    } else {
-        format!(" {AGENTS_HERDR_CHIP_LABEL} · {total} local{loading_tag}")
-    };
-    let refresh_w = AGENTS_REFRESH_LABEL.chars().count() + 1;
-    lines.push(Line::from(vec![
-        Span::styled(" ", Style::default().bg(bg)),
-        Span::styled(
-            AGENTS_REFRESH_LABEL,
-            Style::default().fg(muted).bg(bg).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            pad_or_truncate(&status, w.saturating_sub(refresh_w)),
-            Style::default().fg(fg).bg(bg),
-        ),
-    ]));
+    // Agents of the active workspace.
+    let agents = app.active_workspace_agents();
+    lines.push(Line::from(Span::styled(
+        pad_or_truncate(&format!(" AGENTS · {}", agents.len()), w),
+        Style::default()
+            .fg(accent)
+            .bg(bg)
+            .add_modifier(Modifier::BOLD),
+    )));
+    debug_assert_eq!(lines.len(), agents_list_start_row(app));
 
-    // Rows from the list start on: Herdr workspace/tabs header + ALL live agents (or fallback local processes).
-    // The start row comes from the same helper the mouse hit-test uses.
-    let list_start = agents_list_start_row(app);
-    let visible = (body.height as usize).saturating_sub(list_start).max(1);
-    if herdr_ok {
-        if let Some(ws) = herdr_focused_workspace(&app.herdr_snapshot) {
-            let ws_tabs: Vec<&workspace::HerdrTab> = app
-                .herdr_snapshot
-                .tabs
-                .iter()
-                .filter(|tab| tab.workspace_id == ws.workspace_id)
-                .collect();
-            let ws_header = format!(
-                " {AGENTS_WS_CHIP_LABEL} WS #{}: {} ({}t)",
-                ws.number,
-                ws.label,
-                ws_tabs.len()
-            );
-            lines.push(Line::from(Span::styled(
-                pad_or_truncate(&ws_header, w),
-                Style::default()
-                    .fg(accent)
-                    .bg(bg)
-                    .add_modifier(Modifier::BOLD),
-            )));
-            for tab in ws_tabs.iter().take(AGENTS_HERDR_TAB_ROWS) {
-                let marker = if tab.focused { "▸" } else { " " };
-                let tab_line = format!(" {marker}{}. {}", tab.number, tab.title);
-                lines.push(Line::from(Span::styled(
-                    pad_or_truncate(&tab_line, w),
-                    Style::default()
-                        .fg(if tab.focused { active_fg } else { muted })
-                        .bg(bg),
-                )));
-            }
-        }
-        if app.herdr_snapshot.agents.is_empty() {
-            lines.push(Line::from(Span::styled(
-                " No live herdr agents",
-                Style::default().fg(muted).bg(bg),
-            )));
-            lines.push(Line::from(Span::styled(
-                " Press h for Herdr or 1-3",
-                Style::default().fg(muted).bg(bg),
-            )));
-        } else {
-            let start = app.agents_scroll.min(total.saturating_sub(visible));
-            for (idx, agent) in app
-                .herdr_snapshot
-                .agents
-                .iter()
-                .enumerate()
-                .skip(start)
-                .take(visible)
-            {
-                let is_sel = idx == app.agents_selected;
-                let line_bg = if is_sel && focused {
-                    sel_bg
-                } else if is_sel {
-                    row_bg
-                } else {
-                    bg
-                };
-                let name_fg = if is_sel && focused { active_fg } else { fg };
-                let st_color = match agent.status {
-                    workspace::HerdrAgentStatus::Working => Color::Cyan,
-                    workspace::HerdrAgentStatus::Blocked => Color::Yellow,
-                    workspace::HerdrAgentStatus::Done => Color::Green,
-                    workspace::HerdrAgentStatus::Idle => accent,
-                    workspace::HerdrAgentStatus::Unknown => muted,
-                };
-                let prefix = format!(" {} [{}] ", agent.status.icon(), agent.agent);
-                let label = format!("{} ", agent.title);
-                let pane = format!("{} ", agent.pane_id);
-                let ws_tag = if agent.workspace_match { "[ws] " } else { "" };
-                let fixed_w = prefix.chars().count()
-                    + label.chars().count()
-                    + pane.chars().count()
-                    + ws_tag.chars().count();
-                let mut row_spans = vec![
-                    Span::styled(
-                        prefix,
-                        Style::default()
-                            .fg(st_color)
-                            .bg(line_bg)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(label, Style::default().fg(name_fg).bg(line_bg)),
-                    Span::styled(pane, Style::default().fg(muted).bg(line_bg)),
-                ];
-                if !ws_tag.is_empty() {
-                    row_spans.push(Span::styled(
-                        ws_tag,
-                        Style::default().fg(accent).bg(line_bg),
-                    ));
-                }
-                if fixed_w < w {
-                    row_spans.push(Span::styled(
-                        " ".repeat(w - fixed_w),
-                        Style::default().bg(line_bg),
-                    ));
-                }
-                lines.push(Line::from(row_spans));
-            }
-        }
-    } else if app.running_agents.is_empty() {
-        let error_lines = herdr_error_lines(app.herdr_snapshot.error.as_deref(), accent, muted);
-        if !error_lines.is_empty() {
-            for (text, color) in error_lines {
-                lines.push(Line::from(Span::styled(
-                    pad_or_truncate(&text, w),
-                    Style::default().fg(color).bg(bg),
-                )));
-            }
-        } else {
-            let (first, second) = if app.agents_loading {
-                (" Syncing with herdr…", "")
-            } else {
-                (" Herdr not active", " Press h for Herdr or 1-3")
-            };
-            lines.push(Line::from(Span::styled(first, Style::default().fg(muted).bg(bg))));
-            if !second.is_empty() {
-                lines.push(Line::from(Span::styled(second, Style::default().fg(muted).bg(bg))));
-            }
-        }
+    if agents.is_empty() {
+        lines.push(Line::from(Span::styled(
+            pad_or_truncate(" No agents here", w),
+            Style::default().fg(muted).bg(bg),
+        )));
+        lines.push(Line::from(Span::styled(
+            pad_or_truncate(" Press 1-6 or t to launch", w),
+            Style::default().fg(muted).bg(bg),
+        )));
     } else {
-        let start = app.agents_scroll.min(total.saturating_sub(visible));
-        debug_assert_eq!(list_start, AGENTS_LIST_START_ROW);
-        for (idx, agent) in app.running_agents.iter().enumerate().skip(start).take(visible) {
+        let visible = (body.height as usize).saturating_sub(lines.len()).max(1);
+        let start = app.agents_scroll.min(agents.len().saturating_sub(visible));
+        for (idx, agent) in agents.iter().enumerate().skip(start).take(visible) {
             let is_sel = idx == app.agents_selected;
             let line_bg = if is_sel && focused {
                 sel_bg
@@ -1308,70 +1155,33 @@ fn draw_agents_sidebar(frame: &mut Frame, app: &TuiApp, body: Rect, focused: boo
                 bg
             };
             let name_fg = if is_sel && focused { active_fg } else { fg };
-            let badge = format!(" [{}] ", agent.harness.badge());
-            let name = format!("{} ", agent.name);
-            let pid = format!("#{} ", agent.pid);
-            let ws_tag = if agent.workspace_match { "[ws] " } else { "" };
-            let fixed_w = badge.chars().count()
-                + name.chars().count()
-                + pid.chars().count()
-                + ws_tag.chars().count();
-            let location = agent
-                .cwd
-                .as_ref()
-                .map(|cwd| cwd.display().to_string())
-                .unwrap_or_else(|| agent.command_line.clone());
-            let detail = truncate_middle(&location, w.saturating_sub(fixed_w));
-            let used = fixed_w + detail.chars().count();
-
-            let mut spans = vec![
+            let icon = format!(" {} ", agent_status_icon(agent.status));
+            let icon_w = icon.chars().count();
+            let rest = format!("{} {}", agent.harness.short_badge(), agent.name);
+            lines.push(Line::from(vec![
                 Span::styled(
-                    badge,
+                    icon,
                     Style::default()
-                        .fg(accent)
+                        .fg(agent_status_color(agent.status))
                         .bg(line_bg)
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
-                    name,
-                    Style::default().fg(name_fg).bg(line_bg).add_modifier(if is_sel {
-                        Modifier::BOLD
-                    } else {
-                        Modifier::empty()
-                    }),
+                    pad_or_truncate(&rest, w.saturating_sub(icon_w)),
+                    Style::default()
+                        .fg(name_fg)
+                        .bg(line_bg)
+                        .add_modifier(if is_sel {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
                 ),
-                Span::styled(pid, Style::default().fg(muted).bg(line_bg)),
-            ];
-            if agent.workspace_match {
-                spans.push(Span::styled(ws_tag, Style::default().fg(accent).bg(line_bg)));
-            }
-            spans.push(Span::styled(detail, Style::default().fg(muted).bg(line_bg)));
-            spans.push(Span::styled(
-                " ".repeat(w.saturating_sub(used)),
-                Style::default().bg(line_bg),
-            ));
-            lines.push(Line::from(spans));
+            ]));
         }
     }
 
     frame.render_widget(Paragraph::new(lines).style(Style::default().bg(bg)), body);
-}
-
-/// Shortens `s` to `max_chars` by eliding the middle, keeping both ends (paths read best this way).
-fn truncate_middle(s: &str, max_chars: usize) -> String {
-    let count = s.chars().count();
-    if count <= max_chars {
-        return s.to_string();
-    }
-    if max_chars <= 1 {
-        return truncate_str(s, max_chars);
-    }
-    let keep = max_chars - 1;
-    let tail = keep / 2;
-    let head = keep - tail;
-    let head_text: String = s.chars().take(head).collect();
-    let tail_text: String = s.chars().skip(count - tail).collect();
-    format!("{head_text}…{tail_text}")
 }
 
 fn git_status_color(code: char, staged: bool) -> ratatui::style::Color {
@@ -2235,8 +2045,7 @@ fn draw_terminal(frame: &mut Frame, app: &TuiApp, area: Rect) {
         .split(area);
 
     let title = app
-        .terminal
-        .as_ref()
+        .active_terminal()
         .map(|s| s.title())
         .unwrap_or("terminal");
     let hdr_style = if focused {
@@ -2247,17 +2056,48 @@ fn draw_terminal(frame: &mut Frame, app: &TuiApp, area: Rect) {
     } else {
         Style::default().fg(rgb(t.muted_fg)).bg(rgb(t.tabs_bg))
     };
-    let header = pad_or_truncate(
-        &format!(" TERMINAL · {title}  (drag/Shift+drag: copy  Ctrl+Shift+C/V  Alt+Up: editor)"),
-        rows[0].width as usize,
-    );
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(header, hdr_style))),
-        rows[0],
-    );
+    // Header: one tab per agent of the active workspace (`[Shell]` first), then the hints.
+    let header_w = rows[0].width as usize;
+    let tab_items = terminal_tab_items(app, header_w);
+    let mut header_spans: Vec<Span> = Vec::new();
+    let mut used = 0usize;
+    for item in &tab_items {
+        let is_active = match item.hit {
+            TerminalTabHit::Shell => app.active_agent_terminal.is_none(),
+            TerminalTabHit::Agent(id) => app.active_agent_terminal == Some(id),
+            TerminalTabHit::NewTerminal => false,
+        };
+        let style = if is_active {
+            Style::default()
+                .fg(rgb(t.tab_active_fg))
+                .bg(rgb(t.tab_active_bg))
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+                .fg(rgb(t.tab_inactive_fg))
+                .bg(rgb(t.tab_inactive_bg))
+        };
+        header_spans.push(Span::styled(item.label.clone(), style));
+        header_spans.push(Span::styled(
+            "│",
+            Style::default().fg(rgb(t.tab_border)).bg(rgb(t.tabs_bg)),
+        ));
+        used = item.start + item.width;
+    }
+    // Without agent tabs the header names the PTY; with them, the tabs take its place.
+    let hint = if tab_items.is_empty() {
+        format!(" TERMINAL · {title}  (drag/Shift+drag: copy  Ctrl+Shift+C/V  Alt+Up: editor)")
+    } else {
+        "  drag/Shift+drag: copy · Ctrl+Shift+C/V · Alt+Up: editor".to_string()
+    };
+    header_spans.push(Span::styled(
+        pad_or_truncate(&hint, header_w.saturating_sub(used)),
+        hdr_style,
+    ));
+    frame.render_widget(Paragraph::new(Line::from(header_spans)), rows[0]);
 
     let body = rows[1];
-    let Some(term) = &app.terminal else {
+    let Some(term) = app.active_terminal() else {
         frame.render_widget(Paragraph::new("").style(Style::default().bg(bg)), body);
         return;
     };
@@ -2456,7 +2296,13 @@ fn draw_status_bar(frame: &mut Frame, app: &TuiApp, area: Rect) {
         })
         .unwrap_or((1, 1, "plaintext"));
 
-    let left = format!("{mode_tag}{branch}{diags}{notice}");
+    let counts = app.agent_manager.counts();
+    let agents_tag = if counts.total > 0 {
+        format!(" Agents: {}/{} │", counts.working, counts.blocked)
+    } else {
+        String::new()
+    };
+    let left = format!("{mode_tag}{branch}{diags}{agents_tag}{notice}");
     let right = format!("Ln {ln}, Col {col} │ {lang} │ F6 Pane ^P Open F1 Cmds F4 Term ^Q Quit ");
 
     let total_w = area.width as usize;
@@ -2494,6 +2340,7 @@ fn draw_palette(frame: &mut Frame, app: &TuiApp, area: Rect) {
         PaletteMode::SaveAs => " Save As ",
         PaletteMode::OpenFolder => " Open Folder ",
         PaletteMode::AddFolder => " Add Folder to Workspace ",
+        PaletteMode::NewAgentWorkspace => " New Agent Workspace ",
         PaletteMode::GitMenu => " Git Options ",
         PaletteMode::GitBranches => " Switch Branch ",
         PaletteMode::FileHistory => " Git File History ",
@@ -2774,7 +2621,7 @@ mod tests {
 
     use super::*;
     use crate::app::{FocusPane, PaletteMode, SidebarTab, TuiApp};
-    use workspace::{AgentHarness, RunningAgent};
+    use workspace::AgentHarness;
 
     fn render_to_string(app: &mut TuiApp, width: u16, height: u16) -> String {
         let backend = TestBackend::new(width, height);
@@ -3197,63 +3044,15 @@ mod tests {
         assert!(frame.contains("‹"), "left scroll indicator must be shown");
     }
 
-    fn running_agent(
-        pid: u32,
-        harness: AgentHarness,
-        workspace_match: bool,
-        cwd: Option<&str>,
-    ) -> RunningAgent {
-        RunningAgent {
-            pid,
-            harness,
-            name: harness.launch_command().to_string(),
-            command_line: format!("{} --resume", harness.launch_command()),
-            cwd: cwd.map(std::path::PathBuf::from),
-            workspace_match,
-        }
-    }
-
     #[test]
-    fn agents_sidebar_explains_herdr_error_states() {
-        let mut app = TuiApp::new_with_session_path(Vec::new(), None);
-        app.sidebar_open = true;
-        app.sidebar_tab = SidebarTab::Agents;
-
-        app.herdr_snapshot = workspace::HerdrSnapshot {
-            available: false,
-            error: Some("herdr server not running".to_string()),
-            ..Default::default()
-        };
-        let inactive = render_to_string(&mut app, 120, 36);
-        assert!(inactive.contains("Herdr server inactive"), "{inactive:?}");
-        assert!(inactive.contains("herdr server not running"), "{inactive:?}");
-        assert!(inactive.contains("Press h to launch Herdr"), "{inactive:?}");
-        assert!(!inactive.contains("Herdr not installed"));
-
-        app.herdr_snapshot.error = Some("herdr not found in PATH".to_string());
-        let missing = render_to_string(&mut app, 120, 36);
-        assert!(missing.contains("Herdr not installed"), "{missing:?}");
-        assert!(missing.contains("herdr not found in PATH"), "{missing:?}");
-        assert!(!missing.contains("Press h to launch Herdr"));
-        // The launch chip stays visible and clickable in both error states.
-        assert!(missing.contains("[h]Herdr"), "{missing:?}");
-    }
-
-    #[test]
-    fn agents_sidebar_renders_herdr_and_keeps_open_file_tabs() {
+    fn agents_sidebar_lists_quick_launch_workspaces_and_agents() {
         let mut app = TuiApp::new_with_session_path(Vec::new(), None);
         app.sidebar_open = true;
         app.sidebar_tab = SidebarTab::Agents;
 
         let empty = render_to_string(&mut app, 120, 36);
         let empty_top = empty.lines().next().unwrap_or_default();
-        for label in [
-            "[1] Pi",
-            "[2] OpenCode",
-            "[3] Agy",
-            "[r] Refresh",
-            "Herdr not active",
-        ] {
+        for label in ["[1]Pi", "[5]Codex", "[t]Term", "WORKSPACES", "AGENTS · 0", "No agents here"] {
             assert!(empty.contains(label), "missing {label:?} in empty sidebar");
         }
         assert!(
@@ -3261,38 +3060,38 @@ mod tests {
             "open-file tabs must stay visible in Agents mode: {empty_top:?}"
         );
 
-        app.herdr_snapshot = workspace::HerdrSnapshot {
-            available: true,
-            error: None,
-            workspaces: Vec::new(),
-            tabs: Vec::new(),
-            agents: vec![workspace::HerdrAgent {
-                pane_id: "w10:p1".to_string(),
-                tab_id: "w10:t1".to_string(),
-                workspace_id: "w10".to_string(),
-                terminal_id: Some("term_1".to_string()),
-                agent: "pi".to_string(),
-                name: None,
-                status: workspace::HerdrAgentStatus::Working,
-                title: "fastide".to_string(),
-                cwd: Some(std::path::PathBuf::from("/work/fastide")),
-                focused: true,
-                workspace_match: true,
-            }],
-        };
+        let ws = app.agent_manager.active_workspace_id().expect("workspace");
+        let id = app.agent_manager.add_agent(ws, AgentHarness::Pi, "/work/fastide".into());
+        app.agent_manager.update_status(id, workspace::AgentStatus::Blocked);
         let populated = render_to_string(&mut app, 120, 36);
-        assert!(populated.contains("[pi]"), "herdr agent kind: {populated:?}");
-        assert!(populated.contains("w10:p1"), "herdr pane id");
-        assert!(populated.contains("[ws]"), "workspace badge on matching agent");
+        assert!(populated.contains("PI Pi"), "agent badge and name: {populated:?}");
+        assert!(populated.contains("[b] 1 blocked"), "blocked jump: {populated:?}");
+        assert!(populated.contains("Agents: 0/1"), "status bar summary: {populated:?}");
 
-        // Full-expand sidebar and terminal render cleanly.
+        // Full-expand sidebar and a narrow viewport render cleanly.
         app.sidebar_maximized = true;
         let max_sb = render_to_string(&mut app, 100, 30);
-        assert!(max_sb.contains("w10:p1"));
+        assert!(max_sb.contains("PI Pi"));
         app.sidebar_maximized = false;
-
         let narrow = render_to_string(&mut app, 50, 18);
         assert!(!narrow.trim().is_empty());
+    }
+
+    #[test]
+    fn terminal_header_shows_agent_tabs_for_the_active_workspace() {
+        let mut app = TuiApp::new_with_session_path(Vec::new(), None);
+        app.sidebar_open = true;
+        app.sidebar_tab = SidebarTab::Agents;
+        app.layout.set_terminal_position(crate::layout::TerminalPosition::Bottom);
+        app.terminal_open = true;
+        let ws = app.agent_manager.active_workspace_id().expect("workspace");
+        app.agent_manager.add_agent(ws, AgentHarness::Claude, ".".into());
+
+        let frame = render_to_string(&mut app, 120, 36);
+        assert!(frame.contains("[Shell]"), "shell tab: {frame:?}");
+        assert!(frame.contains("[+]"), "new terminal chip: {frame:?}");
+        assert!(frame.contains("CL Claude"), "agent tab: {frame:?}");
+        assert!(!frame.contains("drag/Shift+drag: copy  Ctrl"), "hints move behind tabs");
     }
 
     #[test]
@@ -3303,15 +3102,5 @@ mod tests {
         app.git_graph_view = Some(GitGraphView::default());
         let frame = render_to_string(&mut app, 120, 36);
         assert!(frame.lines().next().unwrap_or_default().contains("Git Graph"));
-    }
-
-    #[test]
-    fn truncate_middle_keeps_both_ends_within_budget() {
-        let shortened = truncate_middle("/home/dev/work/app", 10);
-        assert_eq!(shortened.chars().count(), 10);
-        assert!(shortened.starts_with("/home"));
-        assert!(shortened.ends_with("/app"));
-        assert_eq!(truncate_middle("short", 10), "short");
-        assert_eq!(truncate_middle("anything", 0), "");
     }
 }

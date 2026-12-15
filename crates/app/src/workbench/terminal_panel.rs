@@ -13,9 +13,10 @@ use gpui::{
     Window,
 };
 use terminal::{MouseButtonCode, MouseEventKind, MouseModifiers, TermScreen, TerminalSession};
+use workspace::AgentHarness;
 
 use super::agents_panel::{
-    shift_agent_terminals_after_removal, shift_herdr_terminals_after_removal,
+    shift_agent_terminals_after_removal, truncate_middle, workspace_terminal_slots,
 };
 use super::{InputFocus, Workbench, ACTIVITY_BAR_WIDTH};
 use crate::editor::EditorView;
@@ -455,6 +456,16 @@ impl Workbench {
         self.spawn_terminal_in_dir(cwd.as_deref(), window, cx);
     }
 
+    /// `+` in the terminal header: opens a Terminal inside the active agent workspace, or a plain
+    /// terminal when no workspace is active.
+    pub(super) fn open_terminal_from_header(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.agent_manager.active_workspace_id().is_some() {
+            self.launch_agent(AgentHarness::Shell, window, cx);
+        } else {
+            self.spawn_terminal_tab(window, cx);
+        }
+    }
+
     pub(super) fn focus_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.input_focus = InputFocus::Terminal;
         window.focus(&self.focus_handle, cx);
@@ -484,6 +495,17 @@ impl Workbench {
         }
     }
 
+    /// Removes terminal `idx` from the tab list and keeps `agent_terminals` in step.
+    /// Returns the agent that was bound to it, if any. Callers decide that agent's fate.
+    pub(super) fn remove_terminal_slot(&mut self, idx: usize) -> Option<u64> {
+        if idx >= self.terminals.len() {
+            return None;
+        }
+        self.terminals.remove(idx);
+        shift_agent_terminals_after_removal(&mut self.agent_terminals, idx)
+    }
+
+    /// Closes terminal `idx` on user request. Its agent, if any, leaves the agent list too.
     pub(super) fn kill_terminal(
         &mut self,
         idx: usize,
@@ -493,13 +515,23 @@ impl Workbench {
         if idx >= self.terminals.len() {
             return;
         }
-        self.terminals.remove(idx);
-        shift_agent_terminals_after_removal(&mut self.agent_terminals, idx);
-        shift_herdr_terminals_after_removal(
-            &mut self.herdr_pane_terminals,
-            &mut self.herdr_tui_terminal,
-            idx,
-        );
+        if let Some(agent_id) = self.remove_terminal_slot(idx) {
+            self.agent_manager.remove_agent(agent_id);
+        }
+        self.finish_terminal_removal(window, cx);
+    }
+
+    /// Drops shells that exited (`exit`, Ctrl+D) so the panel behaves like VSCode.
+    /// An exited agent keeps its list entry, so its final Done/Failed status stays visible.
+    pub(super) fn reap_exited_terminals(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(idx) = self.terminals.iter().position(|t| !t.is_alive()) {
+            self.record_agent_status_at(idx);
+            self.remove_terminal_slot(idx);
+            self.finish_terminal_removal(window, cx);
+        }
+    }
+
+    fn finish_terminal_removal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         crate::memory::reclaim_memory();
         if self.terminals.is_empty() {
             self.active_terminal = 0;
@@ -507,13 +539,6 @@ impl Workbench {
         } else {
             self.active_terminal = self.active_terminal.min(self.terminals.len() - 1);
             cx.notify();
-        }
-    }
-
-    /// Drops shells that exited (`exit`, Ctrl+D) so the panel behaves like VSCode.
-    pub(super) fn reap_exited_terminals(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(idx) = self.terminals.iter().position(|t| !t.is_alive()) {
-            self.kill_terminal(idx, window, cx);
         }
     }
 
@@ -707,7 +732,7 @@ impl Workbench {
     }
 
     /// Renders ONLY the pure terminal surface without the internal `TERMINAL | bash 1 ×` header bar.
-    /// Used in Agents mode so the Herdr workspace tabs sit directly over the terminal.
+    /// Used in Agents mode so the agent tabs sit directly over the terminal.
     pub(super) fn render_terminal_body_only(&self, cx: &Context<Self>) -> impl IntoElement {
         self.render_terminal_panel_inner(None, false, cx)
     }
@@ -721,8 +746,41 @@ impl Workbench {
         let t = &self.theme;
         let focused = self.input_focus == InputFocus::Terminal;
 
+        // With a live session in the active workspace, the tab bar shows only that workspace's
+        // terminals plus standalone ones, labelled with the workspace name.
+        let (visible_slots, workspace_badge) = match self.agent_manager.active_workspace() {
+            Some(ws) => match workspace_terminal_slots(
+                &self.agent_terminals,
+                self.agent_manager.agents(),
+                ws.id,
+                self.terminals.len(),
+            ) {
+                Some(slots) => (slots, Some(ws.name.clone())),
+                None => ((0..self.terminals.len()).collect(), None),
+            },
+            None => ((0..self.terminals.len()).collect(), None),
+        };
+
         let mut tabs = div().flex().items_center().gap(px(2.0));
-        for (idx, term) in self.terminals.iter().enumerate() {
+        if let Some(name) = &workspace_badge {
+            tabs = tabs.child(
+                div()
+                    .h(px(22.0))
+                    .px(px(6.0))
+                    .mr(px(4.0))
+                    .flex()
+                    .items_center()
+                    .whitespace_nowrap()
+                    .bg(hsla(t.palette_input_bg))
+                    .text_size(px(11.0))
+                    .text_color(hsla(t.tab_active_fg))
+                    .child(truncate_middle(name, 24)),
+            );
+        }
+        for idx in visible_slots {
+            let Some(term) = self.terminals.get(idx) else {
+                continue;
+            };
             let active = idx == self.active_terminal;
             tabs = tabs.child(
                 div()
@@ -901,7 +959,7 @@ impl Workbench {
                             .gap(px(2.0))
                             .child(header_button("terminal-new", icons::ADD).on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|this, _e, w, cx| this.spawn_terminal_tab(w, cx)),
+                                cx.listener(|this, _e, w, cx| this.open_terminal_from_header(w, cx)),
                             ))
                             .child(
                                 div()

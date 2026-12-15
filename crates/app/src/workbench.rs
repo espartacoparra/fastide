@@ -22,7 +22,7 @@ use lsp_client::{
 use syntax::DocumentSymbol;
 use terminal::TerminalSession;
 use theme::Theme;
-use workspace::{AgentHarness, FileTree, RunningAgent, SearchMatch, WorkspaceWatcher};
+use workspace::{AgentManagerState, FileTree, SearchMatch, WorkspaceWatcher};
 
 use crate::editor::{EditorEvent, EditorView};
 use crate::icons;
@@ -92,6 +92,7 @@ enum PaletteMode {
     OpenFolder,
     OpenFolderNewWindow,
     AddFolder,
+    NewAgentWorkspace,
     RemoveFolder,
     PickProjectRoot,
     MoveToFolder,
@@ -141,6 +142,11 @@ enum ExplorerPrompt {
         value: TextInputState,
     },
     ImportTheme {
+        value: TextInputState,
+    },
+    /// Inline rename of an agent workspace, started from the Agents sidebar.
+    RenameAgentWorkspace {
+        workspace_id: u64,
         value: TextInputState,
     },
 }
@@ -498,20 +504,9 @@ pub struct Workbench {
     git_init_feedback: Option<(String, bool)>,
     git_repo_context_menu: Option<(usize, gpui::Point<gpui::Pixels>)>,
     ignored_git_repos: HashSet<PathBuf>,
-    // Agents sidebar: herdr live workspaces/tabs/agents + fallback local process detection
-    herdr_snapshot: workspace::HerdrSnapshot,
-    selected_herdr_workspace: Option<String>,
-    selected_herdr_pane: Option<String>,
-    herdr_pane_terminals: HashMap<String, usize>,
-    herdr_tui_terminal: Option<usize>,
-    herdr_ws_prompt: Option<TextInputState>,
-    herdr_tab_prompt: Option<(String, TextInputState)>,
-    running_agents: Vec<RunningAgent>,
-    agents_loading: bool,
-    agents_refresh_gen: u64,
-    selected_agent_pid: Option<u32>,
-    preferred_agent_harness: AgentHarness,
-    agent_terminals: HashMap<usize, AgentHarness>,
+    // Native agents: workspaces and agent sessions, plus agent id -> index into `terminals`
+    agent_manager: AgentManagerState,
+    agent_terminals: HashMap<u64, usize>,
     terminal_maximized: bool,
     left_maximized: bool,
     right_maximized: bool,
@@ -744,7 +739,6 @@ impl Workbench {
             let mut slow_poll_ms: u64 = 0;
             let mut reclaim_ms: u64 = 0;
             let mut update_check_ms: u64 = 0;
-            let mut agents_poll_ms: u64 = 0;
             let mut initial_update_checked = false;
             // Probe system monospace font in background so first paint never spawns fc-match.
             let font_changed = cx
@@ -762,12 +756,6 @@ impl Workbench {
                 slow_poll_ms = slow_poll_ms.saturating_add(sleep_ms);
                 reclaim_ms = reclaim_ms.saturating_add(sleep_ms);
                 update_check_ms = update_check_ms.saturating_add(sleep_ms);
-                agents_poll_ms = agents_poll_ms.saturating_add(sleep_ms);
-
-                let run_agents_poll = agents_poll_ms >= agents_panel::AGENTS_AUTO_REFRESH_MS;
-                if run_agents_poll {
-                    agents_poll_ms = 0;
-                }
 
                 let run_git_markers = git_markers_ms >= 80;
                 if run_git_markers {
@@ -812,10 +800,6 @@ impl Workbench {
                     if run_update_check {
                         wb.check_for_updates(false, cx);
                     }
-                    if run_agents_poll {
-                        // Silent Herdr rescan; poll_agents_if_visible no-ops unless the Agents panel is open.
-                        wb.poll_agents_if_visible(cx);
-                    }
                     if run_git_markers {
                         if let Some(editor) = wb.tabs.get(wb.active_tab).cloned() {
                             if editor.update(cx, |e, cx| e.sync_live_git_markers(cx)) {
@@ -829,6 +813,10 @@ impl Workbench {
                         }
                     }
                     if run_slow_poll {
+                        // Agent status comes straight from PTY state; no subprocesses.
+                        if wb.sync_agent_statuses() {
+                            changed = true;
+                        }
                         // Debounced live LSP did_change sync while typing for real-time diagnostics.
                         if let Some(editor) = wb.tabs.get(wb.active_tab).cloned() {
                             let ver = editor.read(cx).edit_version();
@@ -908,6 +896,16 @@ impl Workbench {
         })
         .detach();
 
+        let mut agent_manager = AgentManagerState::new();
+        if let Some(tree) = &file_tree {
+            let roots: Vec<(String, PathBuf)> = tree
+                .roots()
+                .iter()
+                .map(|r| (agents_panel::workspace_display_name(r), r.clone()))
+                .collect();
+            agent_manager.sync_editor_roots(&roots);
+        }
+
         let app_logo = Arc::new(Image::from_bytes(
             ImageFormat::Png,
             include_bytes!("../assets/fastide.png").to_vec(),
@@ -963,18 +961,7 @@ impl Workbench {
             git_init_feedback: None,
             git_repo_context_menu: None,
             ignored_git_repos: saved_session.ignored_git_repos.iter().cloned().collect(),
-            herdr_snapshot: workspace::HerdrSnapshot::default(),
-            selected_herdr_workspace: None,
-            selected_herdr_pane: None,
-            herdr_pane_terminals: HashMap::new(),
-            herdr_tui_terminal: None,
-            herdr_ws_prompt: None,
-            herdr_tab_prompt: None,
-            running_agents: Vec::new(),
-            agents_loading: false,
-            agents_refresh_gen: 0,
-            selected_agent_pid: None,
-            preferred_agent_harness: AgentHarness::Pi,
+            agent_manager,
             agent_terminals: HashMap::new(),
             terminal_maximized: false,
             left_maximized: false,
@@ -2102,18 +2089,11 @@ impl Workbench {
         self.active_terminal = 0;
         self.terminal_open = false;
         self.terminal_error = None;
+        // Every agent terminal was just dropped, so the agent list starts over for the new folder.
         self.agent_terminals.clear();
-        self.herdr_snapshot = workspace::HerdrSnapshot::default();
-        self.selected_herdr_workspace = None;
-        self.selected_herdr_pane = None;
-        self.herdr_pane_terminals.clear();
-        self.herdr_tui_terminal = None;
-        self.herdr_ws_prompt = None;
-        self.herdr_tab_prompt = None;
-        self.running_agents.clear();
-        self.selected_agent_pid = None;
-        self.agents_loading = false;
-        self.agents_refresh_gen = self.agents_refresh_gen.wrapping_add(1);
+        self.agent_manager = AgentManagerState::new();
+        self.agent_manager
+            .ensure_workspace(agents_panel::workspace_display_name(&root), root.clone());
         self.terminal_maximized = false;
         self.left_maximized = false;
         self.right_maximized = false;
@@ -2165,9 +2145,6 @@ impl Workbench {
         self.focus_active_editor(window, cx);
         self.sync_title(window, cx);
         self.save_session(cx);
-        if self.left_open && self.left_panel == LeftPanel::Agents {
-            self.refresh_agents(cx);
-        }
         cx.notify();
     }
 
@@ -2183,6 +2160,10 @@ impl Workbench {
                 Ok(true) => {
                     self.start_background_extra_root_load(root.clone(), cx);
                     self.invalidate_quick_open_index(cx);
+                    self.agent_manager.sync_editor_roots(&[(
+                        agents_panel::workspace_display_name(&root),
+                        root.clone(),
+                    )]);
                     self.left_open = true;
                     self.left_panel = LeftPanel::Explorer;
                     self.clamp_explorer_scroll();
@@ -2766,6 +2747,10 @@ impl Workbench {
             cx.notify();
             return;
         }
+        if let ExplorerPrompt::RenameAgentWorkspace { workspace_id, value } = prompt {
+            self.finish_agent_workspace_rename(workspace_id, value.as_str(), window, cx);
+            return;
+        }
         let Some(tree) = &mut self.file_tree else {
             return;
         };
@@ -2801,7 +2786,8 @@ impl Workbench {
                     Err(err) => self.notice = Some(format!("Rename failed: {err}")),
                 }
             }
-            ExplorerPrompt::ImportTheme { .. } => unreachable!(),
+            ExplorerPrompt::ImportTheme { .. }
+            | ExplorerPrompt::RenameAgentWorkspace { .. } => unreachable!(),
         }
         self.clamp_explorer_scroll();
         if !changed_paths.is_empty() {
@@ -3102,11 +3088,6 @@ impl Workbench {
         }
         if self.explorer_prompt.is_some() {
             self.handle_explorer_prompt_key(event, window, cx);
-            cx.stop_propagation();
-            return;
-        }
-        if self.herdr_ws_prompt.is_some() || self.herdr_tab_prompt.is_some() {
-            self.handle_herdr_prompt_key(event, window, cx);
             cx.stop_propagation();
             return;
         }
@@ -4031,6 +4012,9 @@ impl Workbench {
                         ExplorerPrompt::NewFolder { value, .. } => ("New Folder:", value),
                         ExplorerPrompt::Rename { value, .. } => ("Rename:", value),
                         ExplorerPrompt::ImportTheme { value } => ("Theme (.vsix/.json):", value),
+                        ExplorerPrompt::RenameAgentWorkspace { value, .. } => {
+                            ("Workspace name:", value)
+                        }
                     };
                     content = content.child(
                         div()
@@ -5088,6 +5072,9 @@ impl Workbench {
             };
 
         let mut right_bar = div().flex().items_center().gap(px(12.0));
+        if let Some(agents_item) = self.render_agents_status_item(cx) {
+            right_bar = right_bar.child(agents_item);
+        }
         if !pos_label.is_empty() {
             right_bar = right_bar.child(
                 div()
@@ -5436,7 +5423,7 @@ impl Render for Workbench {
                 .flex_col()
                 .overflow_hidden()
                 .bg(hsla(t.panel_bg))
-                .child(self.render_herdr_tabs_bar(cx))
+                .child(self.render_agent_tabs_bar(cx))
                 .child(self.render_terminal_body_only(cx));
         } else if self.terminal_open && self.layout.terminal == TerminalSlot::Bottom {
             if self.terminal_maximized {
@@ -5683,6 +5670,7 @@ fn prompt_value_mut(prompt: &mut ExplorerPrompt) -> &mut TextInputState {
         ExplorerPrompt::NewFile { value, .. }
         | ExplorerPrompt::NewFolder { value, .. }
         | ExplorerPrompt::Rename { value, .. }
+        | ExplorerPrompt::RenameAgentWorkspace { value, .. }
         | ExplorerPrompt::ImportTheme { value } => value,
     }
 }
@@ -5936,7 +5924,7 @@ mod tests {
 
     #[test]
     fn terminal_forwards_ctrl_b_to_pty_while_keeping_workbench_shortcuts() {
-        // Ctrl+B must reach terminal apps (e.g. herdr, tmux, readline) instead of toggling sidebar.
+        // Ctrl+B must reach terminal apps (e.g. tmux, readline) instead of toggling sidebar.
         assert!(!terminal_skips_shell(true, false, false, "b", None));
         // Existing workbench shortcuts continue to bypass the shell.
         assert!(terminal_skips_shell(true, false, false, "p", None));

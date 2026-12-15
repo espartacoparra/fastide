@@ -1,92 +1,98 @@
-//! Agents sidebar backed by `herdr` (with process-table fallback) and terminal integration.
-//!
-//! Agents are terminal-native tools (`pi`, `opencode`, `agy`, etc.), so selecting an agent
-//! opens/attaches to it inside the integrated terminal (`herdr agent attach <pane_id>`),
-//! and "Open Herdr" launches the full `herdr` TUI directly in the integrated terminal.
+//! Native agents sidebar: workspaces, quick-launch harness chips, the agent list, and the
+//! agent tab strip. Every agent is a `terminal::TerminalSession` PTY tracked by
+//! `workspace::AgentManagerState`; no external process manager is involved.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use gpui::{
-    div, px, rgb, Context, CursorStyle, Div, Hsla, InteractiveElement, KeyDownEvent, MouseButton,
+    div, px, rgb, Context, CursorStyle, Div, Hsla, InteractiveElement, MouseButton,
     ParentElement, Stateful, StatefulInteractiveElement, Styled, Window,
 };
+use terminal::TerminalSession;
 use workspace::{
-    herdr_attach_command, herdr_terminal_attach_command, AgentHarness, HerdrAgent,
-    HerdrAgentStatus, HerdrSnapshot, RunningAgent,
+    classify_agent_status, AgentHarness, AgentManagerState, AgentSessionMeta, AgentStatus,
+    AgentStatusCounts,
 };
 
-use super::text_input::{TextInputOutcome, TextInputState};
-use super::{LeftPanel, Workbench, TABS_BAR_HEIGHT};
+use super::text_input::TextInputState;
+use super::{ExplorerPrompt, LeftPanel, PaletteMode, Workbench, TABS_BAR_HEIGHT};
 use crate::icons;
 use crate::theme::hsla;
 
-/// Delay before the post-launch rescan so a newly started agent appears in the list.
-const AGENT_LAUNCH_SETTLE: Duration = Duration::from_millis(1500);
-/// Maximum characters shown for a working directory or command line in the sidebar.
+/// Maximum characters shown for a working directory or workspace name in the sidebar.
 const AGENT_DETAIL_CHARS: usize = 38;
-/// Interval of the silent Herdr rescan while the Agents panel is visible.
-pub(super) const AGENTS_AUTO_REFRESH_MS: u64 = 5_000;
+/// Trailing screen lines handed to the status classifier (its prompt scan window).
+const STATUS_SCAN_LINES: usize = 4;
 
-/// Bytes written to the PTY to start a command with the platform line terminator.
-pub(super) fn command_input(command: &str, windows: bool) -> String {
-    let eol = if windows { "\r\n" } else { "\n" };
-    format!("{command}{eol}")
+/// Display name of a workspace root: its folder name, or the full path for filesystem roots.
+pub(super) fn workspace_display_name(root: &Path) -> String {
+    root.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| root.display().to_string())
 }
 
-/// Bytes written to the PTY to start a harness.
-pub(super) fn launch_input(harness: AgentHarness, windows: bool) -> String {
-    command_input(harness.launch_command(), windows)
-}
-
-/// Drops the slot for a closed terminal and shifts every later slot down by one,
-/// mirroring `Vec::remove` on the terminal list.
+/// Drops the slot of terminal `removed`, shifting every later slot down by one to mirror
+/// `Vec::remove`. Returns the agent that owned the removed slot, if any; its entry is unlinked.
 pub(super) fn shift_agent_terminals_after_removal(
-    slots: &mut HashMap<usize, AgentHarness>,
+    slots: &mut HashMap<u64, usize>,
     removed: usize,
-) {
-    slots.remove(&removed);
-    let shifted: Vec<(usize, AgentHarness)> = slots
-        .drain()
-        .map(|(idx, harness)| (if idx > removed { idx - 1 } else { idx }, harness))
-        .collect();
-    slots.extend(shifted);
-}
-
-/// Drops closed terminal slots from `herdr_pane_terminals` and `herdr_tui_terminal`,
-/// shifting every higher slot index down by one to mirror `Vec::remove`.
-pub(super) fn shift_herdr_terminals_after_removal(
-    pane_slots: &mut HashMap<String, usize>,
-    tui_slot: &mut Option<usize>,
-    removed: usize,
-) {
-    pane_slots.retain(|_, slot| *slot != removed);
-    for slot in pane_slots.values_mut() {
+) -> Option<u64> {
+    let owner = slots
+        .iter()
+        .find(|(_, slot)| **slot == removed)
+        .map(|(id, _)| *id);
+    if let Some(id) = owner {
+        slots.remove(&id);
+    }
+    for slot in slots.values_mut() {
         if *slot > removed {
             *slot -= 1;
         }
     }
-    if let Some(slot) = *tui_slot {
-        if slot == removed {
-            *tui_slot = None;
-        } else if slot > removed {
-            *tui_slot = Some(slot - 1);
-        }
+    owner
+}
+
+/// Status summary for the sidebar and status bar, e.g. `Agents: 2 working · 1 blocked`.
+/// Lists only non-zero buckets, most urgent first. Empty when there are no agents.
+pub(super) fn agent_status_summary(counts: AgentStatusCounts) -> String {
+    if counts.total == 0 {
+        return String::new();
+    }
+    let parts: Vec<String> = [
+        (counts.working, "working"),
+        (counts.blocked, "blocked"),
+        (counts.failed, "failed"),
+        (counts.idle, "idle"),
+        (counts.done, "done"),
+    ]
+    .into_iter()
+    .filter(|(count, _)| *count > 0)
+    .map(|(count, label)| format!("{count} {label}"))
+    .collect();
+    if parts.is_empty() {
+        return String::new();
+    }
+    format!("Agents: {}", parts.join(" · "))
+}
+
+/// Dot color per status: green working and done, amber blocked, red failed, muted idle.
+pub(super) fn status_color(status: AgentStatus, idle: Hsla) -> Hsla {
+    match status {
+        AgentStatus::Working | AgentStatus::Done => Hsla::from(rgb(0x89d185)),
+        AgentStatus::Blocked => Hsla::from(rgb(0xffb86c)),
+        AgentStatus::Failed => Hsla::from(rgb(0xf48771)),
+        AgentStatus::Idle => idle,
     }
 }
 
-/// Lowest live terminal slot that was launched for `harness`, if any.
-pub(super) fn find_agent_terminal(
-    slots: &HashMap<usize, AgentHarness>,
-    harness: AgentHarness,
-    terminal_count: usize,
-) -> Option<usize> {
-    slots
-        .iter()
-        .filter(|(idx, h)| **idx < terminal_count && **h == harness)
-        .map(|(idx, _)| *idx)
-        .min()
+/// Glyph beside an agent name: a dot for live states, a check for done, a cross for failed.
+pub(super) fn status_glyph(status: AgentStatus) -> &'static str {
+    match status {
+        AgentStatus::Done => "✓",
+        AgentStatus::Failed => "✕",
+        _ => "●",
+    }
 }
 
 /// Shortens `text` to at most `max_chars` characters, keeping both ends and
@@ -109,582 +115,259 @@ pub(super) fn truncate_middle(text: &str, max_chars: usize) -> String {
     }
 }
 
-/// Working directory when reported, otherwise the command line.
-pub(super) fn agent_location_text(
-    cwd: Option<&Path>,
-    command_line: &str,
-    max_chars: usize,
-) -> String {
-    let text = match cwd {
-        Some(cwd) => cwd.display().to_string(),
-        None => command_line.to_owned(),
-    };
-    truncate_middle(&text, max_chars)
-}
-
-/// Color matching Herdr's lifecycle status semantics.
-pub(super) fn herdr_status_color(status: HerdrAgentStatus) -> Hsla {
-    match status {
-        HerdrAgentStatus::Working => Hsla::from(rgb(0x4fc1ff)),
-        HerdrAgentStatus::Blocked => Hsla::from(rgb(0xffb86c)),
-        HerdrAgentStatus::Done => Hsla::from(rgb(0x89d185)),
-        HerdrAgentStatus::Idle => Hsla::from(rgb(0x9cdcfe)),
-        HerdrAgentStatus::Unknown => Hsla::from(rgb(0x858585)),
-    }
-}
-
-/// Short badge text for any Herdr agent kind.
-pub(super) fn herdr_kind_badge(kind: &str) -> String {
-    match kind.to_ascii_lowercase().as_str() {
-        "pi" => "PI".to_string(),
-        "opencode" => "OC".to_string(),
-        "agy" => "AGY".to_string(),
-        "claude" => "CL".to_string(),
-        "codex" => "CX".to_string(),
-        "gemini" => "GM".to_string(),
-        other => other.chars().take(3).collect::<String>().to_ascii_uppercase(),
-    }
-}
-
-/// Status line shown above the agent list.
-pub(super) fn herdr_list_status(loading: bool, snapshot: &HerdrSnapshot, fallback_count: usize) -> String {
-    if loading {
-        return "Syncing with herdr…".to_owned();
-    }
-    if snapshot.available {
-        return match snapshot.agents.len() {
-            0 => "herdr connected · 0 agents".to_owned(),
-            1 => "herdr connected · 1 agent".to_owned(),
-            n => format!("herdr connected · {n} agents"),
-        };
-    }
-    let reason = snapshot.error.as_deref().unwrap_or("herdr unavailable");
-    if fallback_count > 0 {
-        format!("{reason} · {fallback_count} local")
-    } else {
-        reason.to_owned()
-    }
-}
-
-/// `#<number> <label>` of the Herdr workspace that owns an agent, if it is in the snapshot.
-pub(super) fn herdr_workspace_context(snapshot: &HerdrSnapshot, workspace_id: &str) -> Option<String> {
-    snapshot
-        .workspaces
-        .iter()
-        .find(|w| w.workspace_id == workspace_id)
-        .map(|w| format!("#{} {}", w.number, w.label))
-}
-
-/// Title and hint for the fallback card shown when Herdr is unavailable.
-/// Distinguishes a missing `herdr` binary from an inactive session and shows other errors verbatim.
-pub(super) fn herdr_unavailable_card(error: Option<&str>) -> (String, String) {
-    const START_HINT: &str = "Click \"Herdr\" above to start herdr inside the terminal.";
-    match error {
-        None => ("Herdr session not active".to_owned(), START_HINT.to_owned()),
-        Some(err) if err.to_ascii_lowercase().contains("not found") => (
-            "Herdr binary not found".to_owned(),
-            format!("{err}. Install herdr and make sure it is on PATH."),
-        ),
-        Some(err) if err.to_ascii_lowercase().contains("not running") => (
-            "Herdr session not active".to_owned(),
-            START_HINT.to_owned(),
-        ),
-        Some(err) => ("Herdr unavailable".to_owned(), err.to_owned()),
-    }
-}
-
-/// Locally launched terminal slots (`+ Pi`, `+ OpenCode`, `+ Agy`) that are still open, in tab order.
-pub(super) fn live_local_agents(
-    slots: &HashMap<usize, AgentHarness>,
+/// Terminal slots the terminal tab bar lists for workspace `workspace_id`: the live slots of its
+/// own agents plus standalone terminals (slots no agent owns). Slots owned by another workspace's
+/// agent are hidden. Returns `None` when the workspace has no live session, so the tab bar keeps
+/// listing every terminal.
+pub(super) fn workspace_terminal_slots(
+    agent_terminals: &HashMap<u64, usize>,
+    agents: &[AgentSessionMeta],
+    workspace_id: u64,
     terminal_count: usize,
-) -> Vec<(usize, AgentHarness)> {
-    let mut live: Vec<(usize, AgentHarness)> = slots
-        .iter()
-        .filter(|(idx, _)| **idx < terminal_count)
-        .map(|(idx, harness)| (*idx, *harness))
+) -> Option<Vec<usize>> {
+    let workspace_of = |agent_id: u64| {
+        agents
+            .iter()
+            .find(|agent| agent.id == agent_id)
+            .map(|agent| agent.workspace_id)
+    };
+    let has_live_session = agent_terminals.iter().any(|(agent_id, slot)| {
+        *slot < terminal_count && workspace_of(*agent_id) == Some(workspace_id)
+    });
+    if !has_live_session {
+        return None;
+    }
+    let visible = (0..terminal_count)
+        .filter(|slot| {
+            let owner = agent_terminals
+                .iter()
+                .find(|(_, bound)| **bound == *slot)
+                .map(|(agent_id, _)| *agent_id);
+            owner
+                .and_then(workspace_of)
+                .is_none_or(|owner_ws| owner_ws == workspace_id)
+        })
         .collect();
-    live.sort_by_key(|(idx, _)| *idx);
-    live
+    Some(visible)
+}
+
+/// Trimmed workspace name typed by the user, or `None` when nothing is left.
+pub(super) fn validated_workspace_name(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// Renames workspace `id` to the trimmed `input`. Returns the stored name, or the reason it was
+/// rejected.
+pub(super) fn rename_agent_workspace_to(
+    manager: &mut AgentManagerState,
+    id: u64,
+    input: &str,
+) -> Result<String, &'static str> {
+    let name = validated_workspace_name(input).ok_or("Workspace name cannot be empty")?;
+    if manager.rename_workspace(id, name.clone()) {
+        Ok(name)
+    } else {
+        Err("Workspace no longer exists")
+    }
+}
+
+/// Makes `dir` an agent workspace named after its folder. A workspace already bound to `dir` is
+/// reused and selected, never duplicated. Returns `true` when a new workspace was created.
+pub(super) fn add_agent_workspace_for_dir(manager: &mut AgentManagerState, dir: PathBuf) -> bool {
+    let existed = manager.workspaces().iter().any(|ws| ws.cwd == dir);
+    let name = workspace_display_name(&dir);
+    manager.ensure_workspace(name, dir);
+    !existed
 }
 
 impl Workbench {
-    /// Shows the Agents sidebar and refreshes the live `herdr` snapshot.
+    /// Shows the Agents sidebar.
     pub(super) fn show_agents_panel(&mut self, cx: &mut Context<Self>) {
         self.left_panel = LeftPanel::Agents;
         self.left_open = true;
-        self.refresh_agents(cx);
-    }
-
-    /// Queries `herdr` (and falls back to local process detection if `herdr` is unavailable)
-    /// on the background executor. Generation-guarded so older scans never overwrite newer ones.
-    pub(super) fn refresh_agents(&mut self, cx: &mut Context<Self>) {
-        self.start_agents_scan(true, cx);
-    }
-
-    /// Periodic rescan driven by the workbench poll loop: only while the Agents panel is visible,
-    /// and silent (no "Syncing" flicker) so the list simply updates in place.
-    pub(super) fn poll_agents_if_visible(&mut self, cx: &mut Context<Self>) {
-        if self.left_open && self.left_panel == LeftPanel::Agents {
-            self.start_agents_scan(false, cx);
-        }
-    }
-
-    fn start_agents_scan(&mut self, show_loading: bool, cx: &mut Context<Self>) {
-        self.agents_refresh_gen = self.agents_refresh_gen.wrapping_add(1);
-        let generation = self.agents_refresh_gen;
-        let roots: Vec<PathBuf> = self
-            .file_tree
-            .as_ref()
-            .map(|t| t.roots().to_vec())
-            .unwrap_or_default();
-        if show_loading {
-            self.agents_loading = true;
-            cx.notify();
-        }
-
-        cx.spawn(async move |this, cx| {
-            let (snapshot, fallback) = cx
-                .background_executor()
-                .spawn(async move {
-                    let snapshot = workspace::fetch_herdr_snapshot(&roots);
-                    let fallback = if snapshot.available {
-                        Vec::new()
-                    } else {
-                        workspace::detect_running_agents(&roots)
-                    };
-                    (snapshot, fallback)
-                })
-                .await;
-
-            let _ = this.update(cx, |this, cx| {
-                if this.agents_refresh_gen != generation {
-                    return;
-                }
-                this.herdr_snapshot = snapshot;
-                this.running_agents = fallback;
-                this.agents_loading = false;
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    /// Opens a fresh integrated terminal tab and executes `command` inside it.
-    fn run_command_in_terminal(
-        &mut self,
-        command: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<usize> {
-        let before = self.terminals.len();
-        self.spawn_terminal_tab(window, cx);
-        if self.terminals.len() <= before {
-            return None;
-        }
-        let slot = self.active_terminal;
-        let input = command_input(command, cfg!(windows));
-        if let Some(term) = self.terminals.get_mut(slot) {
-            let _ = term.write_input(input.as_bytes());
-        }
-        self.focus_terminal(window, cx);
-        Some(slot)
-    }
-
-    /// Switches the active Herdr workspace via `herdr workspace focus <workspace_id>`
-    /// and shows that workspace's tabs right below `WORKSPACES` (while keeping all running agents visible).
-    pub(super) fn select_herdr_workspace(
-        &mut self,
-        workspace_id: String,
-        label: String,
-        cx: &mut Context<Self>,
-    ) {
-        self.selected_herdr_workspace = Some(workspace_id.clone());
-        self.notice = Some(format!("Herdr workspace: {label}"));
-        cx.notify();
-
-        cx.spawn(async move |this, cx| {
-            let ws_id = workspace_id.clone();
-            let result = cx
-                .background_executor()
-                .spawn(async move { workspace::focus_herdr_workspace(&ws_id) })
-                .await;
-
-            let _ = this.update(cx, |this, cx| {
-                match result {
-                    Ok(()) => this.refresh_agents(cx),
-                    Err(err) => {
-                        this.notice = Some(err);
-                        cx.notify();
-                    }
-                }
-            });
-        })
-        .detach();
-    }
-
-    /// Focuses a Herdr tab and attaches directly to its pure terminal (`herdr terminal attach <id>`)
-    /// without showing the Herdr TUI chrome.
-    pub(super) fn open_herdr_tab(
-        &mut self,
-        tab_id: String,
-        title: String,
-        terminal_id: Option<String>,
-        pane_id: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let id_bg = tab_id.clone();
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { workspace::focus_herdr_tab(&id_bg) })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                if let Err(err) = res {
-                    this.notice = Some(err);
-                } else {
-                    this.refresh_agents(cx);
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-
-        if let Some(tid) = terminal_id {
-            self.attach_herdr_terminal(tid, pane_id, title, window, cx);
-        } else if let Some(pid) = pane_id {
-            self.attach_herdr_agent(pid, None, title, window, cx);
-        }
-    }
-
-    /// Starts the inline prompt to create a named Herdr workspace.
-    pub(super) fn start_new_herdr_workspace_prompt(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.herdr_tab_prompt = None;
-        self.herdr_ws_prompt = Some(TextInputState::new());
-        window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
-    /// Starts the inline prompt to create a named Herdr tab inside `workspace_id`.
-    pub(super) fn start_new_herdr_tab_prompt(
+    /// Workspace that the next agent launches into, with its folder.
+    fn active_agent_workspace(&self) -> Option<(u64, PathBuf)> {
+        self.agent_manager
+            .active_workspace()
+            .map(|ws| (ws.id, ws.cwd.clone()))
+    }
+
+    /// `+ Workspace`: opens the folder browser to choose the folder of a new agent workspace,
+    /// seeded with the active workspace's folder or the current project folder.
+    pub(super) fn open_new_agent_workspace_palette(
         &mut self,
-        workspace_id: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.herdr_ws_prompt = None;
-        self.herdr_tab_prompt = Some((workspace_id, TextInputState::new()));
-        window.focus(&self.focus_handle, cx);
+        let seed = self
+            .agent_manager
+            .active_workspace()
+            .map(|ws| ws.cwd.clone())
+            .or_else(|| self.workspace_dir().map(Path::to_path_buf));
+        self.open_palette(PaletteMode::NewAgentWorkspace, window, cx);
+        if let Some(dir) = seed {
+            self.palette_query
+                .set_text(format!("{}{}", dir.display(), std::path::MAIN_SEPARATOR));
+            self.refresh_folder_matches(cx);
+        }
+    }
+
+    /// Folder confirmed in the `NewAgentWorkspace` palette: makes it the active agent workspace
+    /// and shows the Agents sidebar.
+    pub(super) fn create_agent_workspace(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        let label = workspace_display_name(&dir);
+        let created = add_agent_workspace_for_dir(&mut self.agent_manager, dir);
+        self.left_open = true;
+        self.left_panel = LeftPanel::Agents;
+        self.notice = Some(if created {
+            format!("Created agent workspace {label}")
+        } else {
+            format!("Agent workspace {label} already exists")
+        });
         cx.notify();
     }
 
-    /// Handles keyboard input for the inline Herdr workspace / tab creation prompts.
-    pub(super) fn handle_herdr_prompt_key(
+    /// Edit button on a workspace row: shows the inline rename prompt in that row.
+    pub(super) fn start_agent_workspace_rename(
         &mut self,
-        event: &KeyDownEvent,
+        workspace_id: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(prompt) = self.herdr_ws_prompt.as_mut() {
-            match prompt.handle_key(event, cx) {
-                TextInputOutcome::Escape => {
-                    self.herdr_ws_prompt = None;
-                    cx.notify();
-                }
-                TextInputOutcome::Enter | TextInputOutcome::EnterBackward => {
-                    let label = self
-                        .herdr_ws_prompt
-                        .take()
-                        .map(|p| p.as_str().trim().to_string())
-                        .filter(|s| !s.is_empty());
-                    self.new_herdr_workspace(label, cx);
-                }
-                TextInputOutcome::Changed | TextInputOutcome::Handled => cx.notify(),
-                TextInputOutcome::Tab | TextInputOutcome::Ignored => {}
-            }
-            return;
-        }
-        if let Some((_, prompt)) = self.herdr_tab_prompt.as_mut() {
-            match prompt.handle_key(event, cx) {
-                TextInputOutcome::Escape => {
-                    self.herdr_tab_prompt = None;
-                    cx.notify();
-                }
-                TextInputOutcome::Enter | TextInputOutcome::EnterBackward => {
-                    if let Some((ws_id, p)) = self.herdr_tab_prompt.take() {
-                        let label = Some(p.as_str().trim().to_string()).filter(|s| !s.is_empty());
-                        self.new_herdr_tab_in_workspace(ws_id, label, cx);
-                        let _ = window;
-                    }
-                }
-                TextInputOutcome::Changed | TextInputOutcome::Handled => cx.notify(),
-                TextInputOutcome::Tab | TextInputOutcome::Ignored => {}
-            }
-        }
-    }
-
-    /// Creates a new Herdr workspace (defaults to the current project root) and refreshes.
-    pub(super) fn new_herdr_workspace(&mut self, label: Option<String>, cx: &mut Context<Self>) {
-        let root = self
-            .file_tree
-            .as_ref()
-            .and_then(|t| t.roots().first().cloned());
-        self.notice = Some("Creating herdr workspace…".to_string());
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    workspace::create_herdr_workspace(root.as_deref(), label.as_deref())
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                match res {
-                    Ok(()) => {
-                        this.selected_herdr_workspace = None;
-                        this.notice = Some("Created herdr workspace".to_string());
-                        this.refresh_agents(cx);
-                    }
-                    Err(err) => {
-                        this.notice = Some(err);
-                        cx.notify();
-                    }
-                }
-            });
-        })
-        .detach();
-    }
-
-    /// Closes a Herdr workspace AND kills every fastIde integrated terminal attached to it.
-    pub(super) fn delete_herdr_workspace(
-        &mut self,
-        workspace_id: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.selected_herdr_workspace.as_deref() == Some(workspace_id.as_str()) {
-            self.selected_herdr_workspace = None;
-        }
-        // Collect all fastIde terminal slots associated with tabs/agents in this workspace.
-        let mut keys_to_close: Vec<String> = Vec::new();
-        for tab in &self.herdr_snapshot.tabs {
-            if tab.workspace_id == workspace_id {
-                if let Some(tid) = &tab.terminal_id {
-                    keys_to_close.push(tid.clone());
-                }
-                if let Some(pid) = &tab.pane_id {
-                    keys_to_close.push(pid.clone());
-                }
-            }
-        }
-        for agent in &self.herdr_snapshot.agents {
-            if agent.workspace_id == workspace_id {
-                if let Some(tid) = &agent.terminal_id {
-                    keys_to_close.push(tid.clone());
-                }
-                keys_to_close.push(agent.pane_id.clone());
-            }
-        }
-        let mut slots: Vec<usize> = keys_to_close
+        let Some(name) = self
+            .agent_manager
+            .workspaces()
             .iter()
-            .filter_map(|k| self.herdr_pane_terminals.get(k).copied())
+            .find(|ws| ws.id == workspace_id)
+            .map(|ws| ws.name.clone())
+        else {
+            return;
+        };
+        self.palette_open = false;
+        self.explorer_prompt = Some(ExplorerPrompt::RenameAgentWorkspace {
+            workspace_id,
+            value: TextInputState::from_text(name),
+        });
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    /// Enter in the rename prompt: stores the new name or reports why it was rejected.
+    pub(super) fn finish_agent_workspace_rename(
+        &mut self,
+        workspace_id: u64,
+        input: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.notice = Some(
+            match rename_agent_workspace_to(&mut self.agent_manager, workspace_id, input) {
+                Ok(name) => format!("Renamed workspace to {name}"),
+                Err(message) => message.to_owned(),
+            },
+        );
+        self.focus_active_editor(window, cx);
+        cx.notify();
+    }
+
+    /// Live terminal slot bound to `agent_id`, if its PTY is still open.
+    fn live_agent_slot(&self, agent_id: u64) -> Option<usize> {
+        self.agent_terminals
+            .get(&agent_id)
+            .copied()
+            .filter(|slot| *slot < self.terminals.len())
+    }
+
+    /// Selects a workspace. Its selected agent's terminal becomes the active tab when it is live.
+    pub(super) fn select_agent_workspace(&mut self, workspace_id: u64, cx: &mut Context<Self>) {
+        if self.agent_manager.select_workspace(workspace_id) {
+            if let Some(slot) = self
+                .agent_manager
+                .active_agent_id()
+                .and_then(|agent_id| self.live_agent_slot(agent_id))
+            {
+                self.active_terminal = slot;
+            }
+        }
+        cx.notify();
+    }
+
+    /// `×` on a workspace: closes it and kills every agent terminal that belongs to it.
+    pub(super) fn close_agent_workspace(
+        &mut self,
+        workspace_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let agent_ids = self.agent_manager.remove_workspace(workspace_id);
+        let mut slots: Vec<usize> = agent_ids
+            .iter()
+            .filter_map(|id| self.agent_terminals.get(id).copied())
             .collect();
         slots.sort_unstable();
         slots.dedup();
+        // Highest slot first so earlier indices stay valid while terminals are removed.
         for slot in slots.into_iter().rev() {
             self.kill_terminal(slot, window, cx);
         }
-
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { workspace::close_herdr_workspace(&workspace_id) })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                match res {
-                    Ok(()) => {
-                        this.notice = Some("Closed herdr workspace".to_string());
-                        this.refresh_agents(cx);
-                    }
-                    Err(err) => {
-                        this.notice = Some(err);
-                        cx.notify();
-                    }
-                }
-            });
-        })
-        .detach();
-    }
-
-    /// Closes a Herdr tab AND kills its matching fastIde integrated terminal if open.
-    pub(super) fn delete_herdr_tab(
-        &mut self,
-        tab_id: String,
-        terminal_id: Option<String>,
-        pane_id: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let slot = terminal_id
-            .as_deref()
-            .and_then(|tid| self.herdr_pane_terminals.get(tid).copied())
-            .or_else(|| {
-                pane_id
-                    .as_deref()
-                    .and_then(|pid| self.herdr_pane_terminals.get(pid).copied())
-            });
-        if let Some(slot) = slot {
-            self.kill_terminal(slot, window, cx);
-        }
-
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { workspace::close_herdr_tab(&tab_id) })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                match res {
-                    Ok(()) => {
-                        this.notice = Some("Closed herdr tab".to_string());
-                        this.refresh_agents(cx);
-                    }
-                    Err(err) => {
-                        this.notice = Some(err);
-                        cx.notify();
-                    }
-                }
-            });
-        })
-        .detach();
-    }
-
-    /// Attaches directly to any Herdr terminal (`herdr terminal attach <terminal_id>`) —
-    /// showing ONLY the pure terminal (no Herdr TUI chrome) and reusing any already-open tab!
-    pub(super) fn attach_herdr_terminal(
-        &mut self,
-        terminal_id: String,
-        pane_id: Option<String>,
-        title: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(cmd) = herdr_terminal_attach_command(&terminal_id) else {
-            self.notice = Some(format!("Invalid herdr terminal id: {terminal_id}"));
-            cx.notify();
-            return;
-        };
-        if let Some(pid) = pane_id {
-            self.selected_herdr_pane = Some(pid);
-        }
-        self.left_maximized = false;
-        self.right_maximized = false;
-        self.terminal_maximized = true;
-
-        if let Some(&slot) = self.herdr_pane_terminals.get(&terminal_id) {
-            if slot < self.terminals.len() {
-                self.active_terminal = slot;
-                self.terminal_open = true;
-                self.focus_terminal(window, cx);
-                self.sync_terminal_sizes(window);
-                self.notice = Some(format!("Focused {title}"));
-                cx.notify();
-                return;
-            }
-            self.herdr_pane_terminals.remove(&terminal_id);
-        }
-
-        if let Some(slot) = self.run_command_in_terminal(&cmd, window, cx) {
-            self.herdr_pane_terminals.insert(terminal_id, slot);
-            self.sync_terminal_sizes(window);
-            self.notice = Some(format!("Attached to {title}"));
-        }
+        self.notice = Some("Closed agent workspace".to_owned());
         cx.notify();
     }
 
-    /// Attaches an integrated terminal tab to a live Herdr agent (pure terminal, no Herdr chrome),
-    /// reusing the existing terminal tab if this agent is already open!
-    pub(super) fn attach_herdr_agent(
+    /// Spawns `harness` (or the user's shell) in `cwd`, bound to `agent_id`. A live slot already
+    /// bound to this agent is replaced in place (restart); otherwise a new tab is appended.
+    /// Returns the slot, or `None` after recording the failure in `notice`.
+    fn spawn_agent_session(
         &mut self,
-        pane_id: String,
-        terminal_id: Option<String>,
-        title: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(tid) = terminal_id {
-            self.attach_herdr_terminal(tid, Some(pane_id), title, window, cx);
-            return;
-        }
-        let Some(cmd) = herdr_attach_command(&pane_id) else {
-            self.notice = Some(format!("Invalid herdr pane id: {pane_id}"));
-            cx.notify();
-            return;
-        };
-        self.selected_herdr_pane = Some(pane_id.clone());
-        self.left_maximized = false;
-        self.right_maximized = false;
-        self.terminal_maximized = true;
-
-        if let Some(&slot) = self.herdr_pane_terminals.get(&pane_id) {
-            if slot < self.terminals.len() {
-                self.active_terminal = slot;
-                self.terminal_open = true;
-                self.focus_terminal(window, cx);
-                self.sync_terminal_sizes(window);
-                self.notice = Some(format!("Focused {title} ({pane_id})"));
-                cx.notify();
-                return;
-            }
-            self.herdr_pane_terminals.remove(&pane_id);
-        }
-
-        if let Some(slot) = self.run_command_in_terminal(&cmd, window, cx) {
-            self.herdr_pane_terminals.insert(pane_id.clone(), slot);
-            self.sync_terminal_sizes(window);
-            self.notice = Some(format!("Attached to {title} ({pane_id}) in terminal"));
-        }
-        cx.notify();
-    }
-
-    /// Starts `harness` (`pi`, `opencode`, `agy`) in a new integrated terminal tab (expanded to full height).
-    pub(super) fn launch_agent(
-        &mut self,
+        agent_id: u64,
         harness: AgentHarness,
+        cwd: &Path,
         window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.preferred_agent_harness = harness;
-        self.left_maximized = false;
-        self.right_maximized = false;
-        self.terminal_maximized = true;
-        let before = self.terminals.len();
-        self.spawn_terminal_tab(window, cx);
-        if self.terminals.len() > before {
-            let slot = self.active_terminal;
-            let cmd = launch_input(harness, cfg!(windows));
-            if let Some(term) = self.terminals.get_mut(slot) {
-                let _ = term.write_input(cmd.as_bytes());
+    ) -> Option<usize> {
+        let (rows, cols) = self.terminal_grid(window);
+        let spawned = match harness.program() {
+            Some(program) => {
+                TerminalSession::spawn_program(program, harness.args(), Some(cwd), rows, cols)
             }
-            self.agent_terminals.insert(slot, harness);
-            self.sync_terminal_sizes(window);
-            self.notice = Some(format!("Launched {} in terminal", harness.display_name()));
-            self.focus_terminal(window, cx);
-            self.schedule_agents_rescan(cx);
-        }
-        cx.notify();
+            None => TerminalSession::spawn(Some(cwd), rows, cols),
+        };
+        let session = match spawned {
+            Ok(session) => session,
+            Err(err) => {
+                self.notice = Some(format!("Could not start {}: {err}", harness.label()));
+                self.terminal_error = Some(err);
+                return None;
+            }
+        };
+        let live_slot = self
+            .agent_terminals
+            .get(&agent_id)
+            .copied()
+            .filter(|slot| *slot < self.terminals.len());
+        let slot = match live_slot {
+            Some(slot) => {
+                // Assigning drops the previous session, which kills its child process.
+                self.terminals[slot] = session;
+                slot
+            }
+            None => {
+                self.terminals.push(session);
+                self.terminals.len() - 1
+            }
+        };
+        self.agent_terminals.insert(agent_id, slot);
+        self.active_terminal = slot;
+        self.terminal_error = None;
+        self.terminal_open = true;
+        Some(slot)
     }
 
-    /// Focuses an open integrated terminal tab and brings the terminal area forward.
-    pub(super) fn focus_terminal_slot(
-        &mut self,
-        slot: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// Focuses an open terminal tab and brings the terminal area forward.
+    pub(super) fn focus_terminal_slot(&mut self, slot: usize, window: &mut Window, cx: &mut Context<Self>) {
         if slot >= self.terminals.len() {
             return;
         }
@@ -698,181 +381,189 @@ impl Workbench {
         cx.notify();
     }
 
-    /// Starts the full `herdr` TUI in a dedicated terminal tab, or focuses it if already open.
-    pub(super) fn launch_herdr_tui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(slot) = self.herdr_tui_terminal {
-            if slot < self.terminals.len() {
-                self.focus_terminal_slot(slot, window, cx);
-                self.notice = Some("Focused herdr".to_string());
-                return;
-            }
-            self.herdr_tui_terminal = None;
-        }
-        self.left_maximized = false;
-        self.right_maximized = false;
-        self.terminal_maximized = true;
-        if let Some(slot) = self.run_command_in_terminal(workspace::herdr_launch_command(), window, cx)
-        {
-            self.herdr_tui_terminal = Some(slot);
-            self.sync_terminal_sizes(window);
-            self.notice = Some("Started herdr in terminal".to_string());
-            self.schedule_agents_rescan(cx);
-        }
-        cx.notify();
-    }
-
-    /// `Herdr` launcher button; highlighted while the herdr TUI terminal is open.
-    pub(super) fn herdr_launch_button(&self, id: &'static str, cx: &Context<Self>) -> Stateful<Div> {
-        let t = &self.theme;
-        let active = self
-            .herdr_tui_terminal
-            .is_some_and(|slot| slot < self.terminals.len());
-        div()
-            .id(id)
-            .px(px(6.0))
-            .py(px(5.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor(CursorStyle::PointingHand)
-            .bg(if active {
-                hsla(t.palette_selected_bg)
-            } else {
-                hsla(t.palette_input_bg)
-            })
-            .border_1()
-            .border_color(if active {
-                hsla(t.tab_active_top_border)
-            } else {
-                hsla(t.panel_border)
-            })
-            .text_size(px(11.0))
-            .text_color(hsla(t.tab_active_fg))
-            .hover(|s| s.bg(hsla(t.palette_selected_bg)))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _e, w, cx| this.launch_herdr_tui(w, cx)),
-            )
-            .child("Herdr")
-    }
-
-    fn schedule_agents_rescan(&mut self, cx: &mut Context<Self>) {
-        self.refresh_agents(cx);
-        let gen = self.agents_refresh_gen;
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(AGENT_LAUNCH_SETTLE).await;
-            let _ = this.update(cx, |this, cx| {
-                if this.agents_refresh_gen == gen {
-                    this.refresh_agents(cx);
-                }
-            });
-        })
-        .detach();
-    }
-
-    /// Selects a fallback local process row and focuses its terminal if one was launched from fastIde.
-    pub(super) fn select_agent(
+    /// Quick Launch chip: adds an agent to the active workspace, starts it in a new terminal
+    /// tab, and focuses that tab immediately.
+    pub(super) fn launch_agent(
         &mut self,
-        pid: u32,
         harness: AgentHarness,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.selected_agent_pid = Some(pid);
-        self.preferred_agent_harness = harness;
-        if let Some(slot) = find_agent_terminal(&self.agent_terminals, harness, self.terminals.len())
-        {
-            self.active_terminal = slot;
-            self.terminal_open = true;
-            self.focus_terminal(window, cx);
-            self.notice = Some(format!(
-                "Focused {} terminal (PID {pid})",
-                harness.display_name()
-            ));
-        } else {
-            self.notice = Some(format!("Selected {} (PID {pid})", harness.display_name()));
-        }
-        cx.notify();
-    }
-
-    /// Returns the currently selected Herdr workspace ID, falling back to Herdr's focused workspace.
-    pub(super) fn active_herdr_workspace_id(&self) -> Option<&str> {
-        self.selected_herdr_workspace
-            .as_deref()
-            .or_else(|| {
-                self.herdr_snapshot
-                    .workspaces
-                    .iter()
-                    .find(|w| w.focused)
-                    .map(|w| w.workspace_id.as_str())
-            })
-            .or_else(|| {
-                self.herdr_snapshot
-                    .workspaces
-                    .first()
-                    .map(|w| w.workspace_id.as_str())
-            })
-    }
-
-    /// Creates a new tab in the selected Herdr workspace and refreshes the snapshot
-    /// (without launching Herdr's own TUI chrome).
-    pub(super) fn new_herdr_tab_in_workspace(
-        &mut self,
-        workspace_id: String,
-        label: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        let ws_bg = workspace_id.clone();
-        self.notice = Some("Creating tab in herdr workspace…".to_string());
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { workspace::create_herdr_tab(&ws_bg, label.as_deref()) })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                match res {
-                    Ok(()) => {
-                        this.notice = Some("Created tab in herdr workspace".to_string());
-                        this.refresh_agents(cx);
-                    }
-                    Err(err) => {
-                        this.notice = Some(err);
-                        cx.notify();
-                    }
-                }
-            });
-        })
-        .detach();
-    }
-
-    /// Top tab bar shown in the central area while in Agents mode: renders ALL tabs of the
-    /// Herdr workspace selected in the left sidebar (absorbing Herdr's tab bar into fastIde).
-    pub(super) fn render_herdr_tabs_bar(&self, cx: &Context<Self>) -> Div {
-        let t = &self.theme;
-        let active_ws_id = self.active_herdr_workspace_id();
-        let ws_label = active_ws_id
-            .and_then(|id| {
-                self.herdr_snapshot
-                    .workspaces
-                    .iter()
-                    .find(|w| w.workspace_id == id)
-                    .map(|w| format!("#{} {}", w.number, w.label))
-            })
-            .unwrap_or_else(|| "Herdr".to_string());
-
-        let ws_tabs: Vec<&workspace::HerdrTab> = match active_ws_id {
-            Some(ws_id) => self
-                .herdr_snapshot
-                .tabs
-                .iter()
-                .filter(|tab| tab.workspace_id == ws_id)
-                .collect(),
-            None => Vec::new(),
+        let Some((workspace_id, cwd)) = self.active_agent_workspace() else {
+            self.notice = Some("Open a folder to launch agents".to_owned());
+            cx.notify();
+            return;
         };
+        let agent_id = self.agent_manager.add_agent(workspace_id, harness, cwd.clone());
+        let Some(slot) = self.spawn_agent_session(agent_id, harness, &cwd, window) else {
+            self.agent_manager.remove_agent(agent_id);
+            cx.notify();
+            return;
+        };
+        self.notice = Some(format!("Launched {}", harness.label()));
+        self.focus_terminal_slot(slot, window, cx);
+    }
+
+    /// Restart button: re-spawns the same harness in the same tab, keeping the agent id.
+    pub(super) fn restart_agent(&mut self, agent_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(meta) = self
+            .agent_manager
+            .agents()
+            .iter()
+            .find(|agent| agent.id == agent_id)
+            .cloned()
+        else {
+            return;
+        };
+        let Some(slot) = self.spawn_agent_session(agent_id, meta.harness, &meta.cwd, window) else {
+            cx.notify();
+            return;
+        };
+        self.agent_manager.update_status(agent_id, AgentStatus::Idle);
+        self.agent_manager.select_agent(agent_id);
+        self.notice = Some(format!("Restarted {}", meta.name));
+        self.focus_terminal_slot(slot, window, cx);
+    }
+
+    /// Row click / agent tab: selects the agent and shows its terminal.
+    pub(super) fn focus_agent(&mut self, agent_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.agent_manager.select_agent(agent_id);
+        match self.agent_terminals.get(&agent_id).copied() {
+            Some(slot) if slot < self.terminals.len() => {
+                self.focus_terminal_slot(slot, window, cx);
+            }
+            _ => {
+                self.notice = Some("Agent has no live terminal; press Restart".to_owned());
+                cx.notify();
+            }
+        }
+    }
+
+    /// Close button: kills the agent's PTY and removes the agent.
+    pub(super) fn close_agent(&mut self, agent_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(slot) = self.agent_terminals.get(&agent_id).copied() {
+            self.kill_terminal(slot, window, cx);
+        }
+        self.agent_manager.remove_agent(agent_id);
+        cx.notify();
+    }
+
+    /// `N blocked →`: focuses the next agent waiting on a prompt.
+    pub(super) fn jump_to_blocked_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.agent_manager.next_blocked_agent() {
+            Some(agent_id) => self.focus_agent(agent_id, window, cx),
+            None => {
+                self.notice = Some("No agents are waiting for input".to_owned());
+                cx.notify();
+            }
+        }
+    }
+
+    fn agent_id_for_slot(&self, slot: usize) -> Option<u64> {
+        self.agent_terminals
+            .iter()
+            .find(|(_, bound)| **bound == slot)
+            .map(|(id, _)| *id)
+    }
+
+    /// Reads one agent's terminal and stores its classified status. Returns `true` only when
+    /// the stored status changed.
+    fn observe_agent_status(&mut self, agent_id: u64, slot: usize) -> bool {
+        let Some(term) = self.terminals.get(slot) else {
+            return false;
+        };
+        let lines = term.recent_non_empty_lines(STATUS_SCAN_LINES);
+        let status = classify_agent_status(
+            term.is_alive(),
+            term.exit_code(),
+            term.ms_since_last_output(),
+            &lines,
+        );
+        let current = self
+            .agent_manager
+            .agents()
+            .iter()
+            .find(|agent| agent.id == agent_id)
+            .map(|agent| agent.status);
+        match current {
+            Some(previous) if previous != status => {
+                self.agent_manager.update_status(agent_id, status);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Polling tick: refreshes every live agent's status from its PTY. Returns `true` only when
+    /// at least one status changed, so the UI repaints only on real transitions.
+    pub(super) fn sync_agent_statuses(&mut self) -> bool {
+        let bindings: Vec<(u64, usize)> = self
+            .agent_terminals
+            .iter()
+            .map(|(id, slot)| (*id, *slot))
+            .collect();
+        let mut changed = false;
+        for (agent_id, slot) in bindings {
+            changed |= self.observe_agent_status(agent_id, slot);
+        }
+        changed
+    }
+
+    /// Captures the final status of the agent bound to `slot` before its exited terminal is
+    /// dropped, so `Done`/`Failed` stays visible in the list.
+    pub(super) fn record_agent_status_at(&mut self, slot: usize) {
+        if let Some(agent_id) = self.agent_id_for_slot(slot) {
+            self.observe_agent_status(agent_id, slot);
+        }
+    }
+
+    /// Status-bar item: live summary, clickable to jump to the next blocked agent or open the
+    /// Agents panel. `None` when there are no agents.
+    pub(super) fn render_agents_status_item(&self, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        let counts = self.agent_manager.counts();
+        if counts.total == 0 {
+            return None;
+        }
+        let t = &self.theme;
+        let color = if counts.blocked > 0 {
+            status_color(AgentStatus::Blocked, hsla(t.status_bar_fg))
+        } else {
+            hsla(t.status_bar_fg)
+        };
+        Some(
+            div()
+                .id("status-agents")
+                .flex_shrink_0()
+                .cursor(CursorStyle::PointingHand)
+                .text_color(color)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _e, w, cx| {
+                        if counts.blocked > 0 {
+                            this.jump_to_blocked_agent(w, cx);
+                        } else {
+                            this.show_agents_panel(cx);
+                        }
+                    }),
+                )
+                .child(agent_status_summary(counts)),
+        )
+    }
+
+    /// Top tab strip in Agents mode: one pill per agent of the active workspace.
+    pub(super) fn render_agent_tabs_bar(&self, cx: &Context<Self>) -> Div {
+        let t = &self.theme;
+        let active_ws = self.agent_manager.active_workspace();
+        let ws_label = active_ws
+            .map(|ws| truncate_middle(&ws.name, 24))
+            .unwrap_or_else(|| "Agents".to_owned());
+        let agents: Vec<&AgentSessionMeta> = active_ws
+            .map(|ws| self.agent_manager.workspace_agents(ws.id))
+            .unwrap_or_default();
+        let active_agent = self.agent_manager.active_agent_id();
 
         let mut strip = div()
-            .id("herdr-tabs-strip")
+            .id("agent-tabs-strip")
             .flex_1()
             .min_w_0()
             .h_full()
@@ -894,37 +585,23 @@ impl Workbench {
                     .child(ws_label),
             );
 
-        if !self.herdr_snapshot.available {
+        if agents.is_empty() {
             strip = strip.child(
                 div()
                     .px(px(12.0))
                     .text_size(px(12.0))
                     .text_color(hsla(t.muted_fg))
-                    .child("Herdr not active — click \"Herdr\" or a harness to start in terminal"),
+                    .child("No agents in this workspace. Launch one from the sidebar."),
             );
-        } else if ws_tabs.is_empty() {
-            strip = strip.child(
-                div()
-                    .px(px(12.0))
-                    .text_size(px(12.0))
-                    .text_color(hsla(t.muted_fg))
-                    .child("No tabs in this workspace"),
-            );
-        } else {
-            for (idx, tab) in ws_tabs.iter().enumerate() {
-                let is_active = tab.focused
-                    || (tab.pane_id.is_some() && tab.pane_id == self.selected_herdr_pane);
-                let st_col = herdr_status_color(tab.agent_status);
-                let tab_id = tab.tab_id.clone();
-                let tab_id_close = tab.tab_id.clone();
-                let tab_title = tab.title.clone();
-                let term_id = tab.terminal_id.clone();
-                let term_id_close = tab.terminal_id.clone();
-                let pane_id = tab.pane_id.clone();
-                let pane_id_close = tab.pane_id.clone();
+        }
 
-                let mut pill = div()
-                    .id(("herdr-top-tab", idx))
+        for (idx, agent) in agents.iter().enumerate() {
+            let is_active = active_agent == Some(agent.id);
+            let agent_id = agent.id;
+            let close_id = agent.id;
+            strip = strip.child(
+                div()
+                    .id(("agent-tab", idx))
                     .h_full()
                     .flex_shrink_0()
                     .whitespace_nowrap()
@@ -954,68 +631,43 @@ impl Workbench {
                     .hover(|s| s.bg(hsla(t.current_line_bg)))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _e, w, cx| {
-                            this.open_herdr_tab(
-                                tab_id.clone(),
-                                tab_title.clone(),
-                                term_id.clone(),
-                                pane_id.clone(),
-                                w,
-                                cx,
-                            );
-                        }),
+                        cx.listener(move |this, _e, w, cx| this.focus_agent(agent_id, w, cx)),
                     )
                     .child(
                         div()
                             .text_size(px(10.0))
-                            .text_color(st_col)
-                            .child(tab.agent_status.icon()),
+                            .text_color(status_color(agent.status, hsla(t.muted_fg)))
+                            .child(status_glyph(agent.status)),
                     )
+                    .child(agent.name.clone())
                     .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(hsla(t.muted_fg))
-                            .child(format!("{}.", tab.number)),
-                    )
-                    .child(truncate_middle(&tab.title, 26));
-
-                if let Some(kind) = &tab.agent {
-                    pill = pill.child(
                         div()
                             .px(px(4.0))
                             .bg(hsla(t.palette_input_bg))
                             .text_size(px(9.0))
                             .text_color(hsla(t.tab_active_fg))
-                            .child(herdr_kind_badge(kind)),
-                    );
-                }
-                pill = pill.child(
-                    div()
-                        .id(("herdr-top-tab-close", idx))
-                        .px(px(3.0))
-                        .text_size(px(11.0))
-                        .text_color(hsla(t.muted_fg))
-                        .hover(|s| s.text_color(hsla(t.tab_active_fg)))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _e, w, cx| {
-                                cx.stop_propagation();
-                                this.delete_herdr_tab(
-                                    tab_id_close.clone(),
-                                    term_id_close.clone(),
-                                    pane_id_close.clone(),
-                                    w,
-                                    cx,
-                                );
-                            }),
-                        )
-                        .child(icons::icon(icons::CLOSE, 11.0)),
-                );
-                strip = strip.child(pill);
-            }
+                            .child(agent.harness.short_badge()),
+                    )
+                    .child(
+                        div()
+                            .id(("agent-tab-close", idx))
+                            .px(px(3.0))
+                            .text_size(px(11.0))
+                            .text_color(hsla(t.muted_fg))
+                            .hover(|s| s.text_color(hsla(t.tab_active_fg)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _e, w, cx| {
+                                    cx.stop_propagation();
+                                    this.close_agent(close_id, w, cx);
+                                }),
+                            )
+                            .child(icons::icon(icons::CLOSE, 11.0)),
+                    ),
+            );
         }
 
-        let mut bar = div()
+        div()
             .h(px(TABS_BAR_HEIGHT))
             .w_full()
             .flex_shrink_0()
@@ -1025,58 +677,14 @@ impl Workbench {
             .border_b_1()
             .border_color(hsla(t.panel_border))
             .overflow_hidden()
-            .child(strip);
-
-        if let Some((_, prompt)) = &self.herdr_tab_prompt {
-            bar = bar.child(
-                div()
-                    .w(px(200.0))
-                    .mx(px(6.0))
-                    .px(px(6.0))
-                    .py(px(3.0))
-                    .bg(hsla(t.palette_input_bg))
-                    .border_1()
-                    .border_color(hsla(t.tab_active_top_border))
-                    .text_size(px(11.0))
-                    .child(prompt.render_inline(
-                        true,
-                        "Tab name (Enter)…",
-                        hsla(t.editor_fg),
-                        hsla(t.muted_fg),
-                        hsla(t.selection_bg),
-                        hsla(t.tab_active_top_border),
-                    )),
-            );
-        }
-
-        if let Some(ws_id) = active_ws_id.map(ToString::to_string) {
-            bar = bar.child(
-                div()
-                    .id("herdr-top-tab-new")
-                    .h_full()
-                    .px(px(10.0))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .cursor(CursorStyle::PointingHand)
-                    .text_color(hsla(t.sidebar_fg))
-                    .hover(|s| s.bg(hsla(t.current_line_bg)))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _e, w, cx| {
-                            this.start_new_herdr_tab_prompt(ws_id.clone(), w, cx);
-                        }),
-                    )
-                    .child(icons::icon(icons::ADD, 14.0)),
-            );
-        }
-
-        bar
+            .child(strip)
     }
 
-    /// Left sidebar view for `LeftPanel::Agents`, replicating Herdr's workspaces & agents view.
+    /// Left sidebar for `LeftPanel::Agents`: header, workspaces, quick launch, blocked jump,
+    /// status line, and the agent list of the active workspace.
     pub(super) fn render_agents_sidebar(&self, cx: &Context<Self>) -> Div {
         let t = &self.theme;
+        let counts = self.agent_manager.counts();
         let max_icon = if self.left_maximized { "⤓" } else { "⤢" };
 
         let header = div()
@@ -1092,90 +700,263 @@ impl Workbench {
                 div()
                     .text_size(px(11.0))
                     .text_color(hsla(t.sidebar_header_fg))
-                    .child("AGENTS · HERDR"),
+                    .child("AGENTS"),
             )
             .child(
                 div()
+                    .id("agents-maximize")
+                    .w(px(22.0))
+                    .h(px(22.0))
                     .flex()
                     .items_center()
-                    .gap(px(4.0))
+                    .justify_center()
+                    .cursor(CursorStyle::PointingHand)
+                    .text_size(px(12.0))
+                    .text_color(hsla(t.sidebar_fg))
+                    .hover(|s| s.bg(hsla(t.palette_selected_bg)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _e, _w, cx| {
+                            this.left_maximized = !this.left_maximized;
+                            if this.left_maximized {
+                                this.right_maximized = false;
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .child(max_icon),
+            );
+
+        let status_text = if counts.total == 0 {
+            "No agents yet · launch one below".to_owned()
+        } else {
+            agent_status_summary(counts)
+        };
+        let status_row = div()
+            .px(px(12.0))
+            .py(px(6.0))
+            .flex_shrink_0()
+            .text_size(px(11.0))
+            .text_color(hsla(t.muted_fg))
+            .child(status_text);
+
+        let mut section = div()
+            .w_full()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(hsla(t.sidebar_bg))
+            .text_color(hsla(t.sidebar_fg))
+            .overflow_hidden()
+            .child(header)
+            .child(self.render_agent_workspaces(cx))
+            .child(self.render_quick_launch(cx));
+        if counts.blocked > 0 {
+            section = section.child(self.render_blocked_jump(counts.blocked, cx));
+        }
+        section.child(status_row).child(self.render_agent_list(cx))
+    }
+
+    /// Workspaces section: one row per workspace (click to switch, edit to rename, `×` to close
+    /// and kill its agents).
+    fn render_agent_workspaces(&self, cx: &Context<Self>) -> Div {
+        let t = &self.theme;
+        let active = self.agent_manager.active_workspace_id();
+        let workspaces = self.agent_manager.workspaces();
+
+        let mut section = div()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .border_b_1()
+            .border_color(hsla(t.panel_border))
+            .child(
+                div()
+                    .px(px(12.0))
+                    .pt(px(6.0))
+                    .pb(px(3.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
                     .child(
                         div()
-                            .id("agents-refresh")
-                            .w(px(22.0))
-                            .h(px(22.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor(CursorStyle::PointingHand)
-                            .text_color(hsla(t.sidebar_fg))
-                            .hover(|s| s.bg(hsla(t.palette_selected_bg)))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _e, _w, cx| this.refresh_agents(cx)),
-                            )
-                            .child(icons::icon(icons::REFRESH, 14.0)),
+                            .text_size(px(10.0))
+                            .text_color(hsla(t.muted_fg))
+                            .child(format!("WORKSPACES ({})", workspaces.len())),
                     )
                     .child(
                         div()
-                            .id("agents-maximize")
-                            .w(px(22.0))
-                            .h(px(22.0))
+                            .id("agent-ws-add")
+                            .px(px(4.0))
                             .flex()
                             .items_center()
-                            .justify_center()
+                            .gap(px(4.0))
                             .cursor(CursorStyle::PointingHand)
-                            .text_size(px(12.0))
+                            .text_size(px(11.0))
                             .text_color(hsla(t.sidebar_fg))
                             .hover(|s| s.bg(hsla(t.palette_selected_bg)))
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|this, _e, _w, cx| {
-                                    this.left_maximized = !this.left_maximized;
-                                    if this.left_maximized {
-                                        this.right_maximized = false;
-                                    }
-                                    cx.notify();
+                                cx.listener(|this, _e, w, cx| {
+                                    this.open_new_agent_workspace_palette(w, cx)
                                 }),
                             )
-                            .child(max_icon),
+                            .child(icons::icon(icons::ADD, 12.0))
+                            .child("Workspace"),
                     ),
             );
 
-        // Quick-launch harness bar (opens inside the integrated terminal)
-        let mut launchers = div()
-            .px(px(10.0))
-            .py(px(8.0))
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .gap(px(6.0))
-            .flex_shrink_0()
-            .border_b_1()
-            .border_color(hsla(t.panel_border));
+        if workspaces.is_empty() {
+            section = section.child(
+                div()
+                    .px(px(12.0))
+                    .pb(px(6.0))
+                    .text_size(px(11.0))
+                    .text_color(hsla(t.muted_fg))
+                    .child("Open a folder to create a workspace."),
+            );
+        }
 
-        launchers = launchers.child(self.herdr_launch_button("agent-launch-herdr", cx).flex_1());
+        for (idx, ws) in workspaces.iter().enumerate() {
+            let ws_id = ws.id;
+            let close_id = ws.id;
+            let selected = active == Some(ws.id);
+            let agent_count = self.agent_manager.workspace_agents(ws.id).len();
+            let rename_id = ws.id;
+            // Inline rename prompt replaces the name while it targets this workspace.
+            let renaming = match &self.explorer_prompt {
+                Some(ExplorerPrompt::RenameAgentWorkspace { workspace_id, value })
+                    if *workspace_id == ws.id =>
+                {
+                    Some(value)
+                }
+                _ => None,
+            };
+            section = section.child(
+                div()
+                    .id(("agent-ws-row", idx))
+                    .px(px(12.0))
+                    .py(px(5.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .cursor(CursorStyle::PointingHand)
+                    .bg(if selected {
+                        hsla(t.palette_selected_bg)
+                    } else {
+                        hsla(t.sidebar_bg)
+                    })
+                    .hover(|s| s.bg(hsla(t.current_line_bg)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _e, _w, cx| this.select_agent_workspace(ws_id, cx)),
+                    )
+                    .child(match renaming {
+                        Some(value) => div().flex_1().min_w_0().text_size(px(12.0)).child(
+                            value.render_inline(
+                                true,
+                                "",
+                                hsla(t.tab_active_fg),
+                                hsla(t.muted_fg),
+                                hsla(t.selection_bg),
+                                hsla(t.tab_active_fg),
+                            ),
+                        ),
+                        None => div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(12.0))
+                            .text_color(hsla(t.tab_active_fg))
+                            .child(truncate_middle(&ws.name, AGENT_DETAIL_CHARS)),
+                    })
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(hsla(t.muted_fg))
+                                    .child(format!("{agent_count} agents")),
+                            )
+                            .child(
+                                div()
+                                    .id(("agent-ws-rename", idx))
+                                    .px(px(2.0))
+                                    .text_color(hsla(t.muted_fg))
+                                    .hover(|s| s.text_color(hsla(t.tab_active_fg)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _e, w, cx| {
+                                            cx.stop_propagation();
+                                            this.start_agent_workspace_rename(rename_id, w, cx);
+                                        }),
+                                    )
+                                    .child(icons::icon(icons::EDIT, 11.0)),
+                            )
+                            .child(
+                                div()
+                                    .id(("agent-ws-close", idx))
+                                    .px(px(2.0))
+                                    .text_color(hsla(t.muted_fg))
+                                    .hover(|s| s.text_color(hsla(t.tab_active_fg)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _e, w, cx| {
+                                            cx.stop_propagation();
+                                            this.close_agent_workspace(close_id, w, cx);
+                                        }),
+                                    )
+                                    .child(icons::icon(icons::CLOSE, 11.0)),
+                            ),
+                    ),
+            );
+        }
+        section
+    }
 
-        for (idx, &harness) in AgentHarness::ALL.iter().enumerate() {
-            let preferred = harness == self.preferred_agent_harness;
-            launchers = launchers.child(
+    /// Quick Launch: a prominent `+ Terminal` chip first, then one chip per agent harness.
+    /// Every chip opens inside the active workspace, which the caption names.
+    fn render_quick_launch(&self, cx: &Context<Self>) -> Div {
+        let t = &self.theme;
+        let caption = match self.agent_manager.active_workspace() {
+            Some(ws) => format!("New in {}", truncate_middle(&ws.name, AGENT_DETAIL_CHARS)),
+            None => "Add a workspace to open terminals and agents".to_owned(),
+        };
+        let mut chips = div().flex().flex_row().flex_wrap().gap(px(6.0));
+        let terminal_first = AgentHarness::ALL
+            .iter()
+            .copied()
+            .filter(|harness| harness.is_shell())
+            .chain(
+                AgentHarness::ALL
+                    .iter()
+                    .copied()
+                    .filter(|harness| !harness.is_shell()),
+            );
+        for (idx, harness) in terminal_first.enumerate() {
+            let primary = harness.is_shell();
+            chips = chips.child(
                 div()
                     .id(("agent-launch", idx))
-                    .flex_1()
                     .px(px(6.0))
                     .py(px(5.0))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .gap(px(4.0))
                     .cursor(CursorStyle::PointingHand)
-                    .bg(if preferred {
+                    .bg(if primary {
                         hsla(t.palette_selected_bg)
                     } else {
                         hsla(t.palette_input_bg)
                     })
                     .border_1()
-                    .border_color(if preferred {
+                    .border_color(if primary {
                         hsla(t.tab_active_top_border)
                     } else {
                         hsla(t.panel_border)
@@ -1187,21 +968,64 @@ impl Workbench {
                         MouseButton::Left,
                         cx.listener(move |this, _e, w, cx| this.launch_agent(harness, w, cx)),
                     )
-                    .child(format!("+ {}", harness.display_name())),
+                    .child(format!("+ {}", harness.label())),
             );
         }
 
-        let status_row = div()
-            .px(px(12.0))
-            .py(px(6.0))
+        div()
+            .px(px(10.0))
+            .py(px(8.0))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
             .flex_shrink_0()
+            .border_b_1()
+            .border_color(hsla(t.panel_border))
+            .child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(hsla(t.muted_fg))
+                    .child(caption),
+            )
+            .child(chips)
+    }
+
+    /// Highlighted `N blocked →` button shown while any agent waits on a prompt.
+    fn render_blocked_jump(&self, blocked: usize, cx: &Context<Self>) -> Stateful<Div> {
+        let t = &self.theme;
+        let amber = status_color(AgentStatus::Blocked, hsla(t.muted_fg));
+        div()
+            .id("agent-blocked-jump")
+            .mx(px(10.0))
+            .my(px(4.0))
+            .px(px(8.0))
+            .py(px(5.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .cursor(CursorStyle::PointingHand)
+            .bg(hsla(t.palette_input_bg))
+            .border_1()
+            .border_color(amber)
             .text_size(px(11.0))
-            .text_color(hsla(t.muted_fg))
-            .child(herdr_list_status(
-                self.agents_loading,
-                &self.herdr_snapshot,
-                self.running_agents.len(),
-            ));
+            .text_color(amber)
+            .hover(|s| s.bg(hsla(t.palette_selected_bg)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _e, w, cx| this.jump_to_blocked_agent(w, cx)),
+            )
+            .child(format!("{blocked} blocked →"))
+    }
+
+    /// Agent list of the active workspace.
+    fn render_agent_list(&self, cx: &Context<Self>) -> Stateful<Div> {
+        let t = &self.theme;
+        let agents: Vec<&AgentSessionMeta> = self
+            .agent_manager
+            .active_workspace_id()
+            .map(|id| self.agent_manager.workspace_agents(id))
+            .unwrap_or_default();
 
         let mut list = div()
             .id("agents-list")
@@ -1210,495 +1034,41 @@ impl Workbench {
             .w_full()
             .flex()
             .flex_col()
-            .overflow_y_scroll();
-
-        if self.herdr_snapshot.available {
-            // Replicate Herdr workspaces summary with + create and × close controls
-            list = list.child(
-                div()
-                    .px(px(12.0))
-                    .pt(px(4.0))
-                    .pb(px(3.0))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(px(10.0))
-                            .text_color(hsla(t.muted_fg))
-                            .child(format!("WORKSPACES ({})", self.herdr_snapshot.workspaces.len())),
-                    )
-                    .child(
-                        div()
-                            .id("herdr-ws-new")
-                            .px(px(4.0))
-                            .cursor(CursorStyle::PointingHand)
-                            .text_color(hsla(t.sidebar_fg))
-                            .hover(|s| s.bg(hsla(t.palette_selected_bg)))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _e, w, cx| {
-                                    this.start_new_herdr_workspace_prompt(w, cx)
-                                }),
-                            )
-                            .child(icons::icon(icons::ADD, 12.0)),
-                    ),
-            );
-            if let Some(prompt) = &self.herdr_ws_prompt {
-                list = list.child(
-                    div()
-                        .mx(px(10.0))
-                        .mb(px(4.0))
-                        .px(px(8.0))
-                        .py(px(4.0))
-                        .bg(hsla(t.palette_input_bg))
-                        .border_1()
-                        .border_color(hsla(t.tab_active_top_border))
-                        .text_size(px(11.0))
-                        .child(prompt.render_inline(
-                            true,
-                            "Workspace name (Enter)…",
-                            hsla(t.editor_fg),
-                            hsla(t.muted_fg),
-                            hsla(t.selection_bg),
-                            hsla(t.tab_active_top_border),
-                        )),
-                );
-            }
-            for (ws_idx, ws) in self.herdr_snapshot.workspaces.iter().enumerate() {
-                let status_col = herdr_status_color(ws.agent_status);
-                let is_selected = self.selected_herdr_workspace.as_deref()
-                    == Some(ws.workspace_id.as_str());
-                let ws_id = ws.workspace_id.clone();
-                let ws_id_close = ws.workspace_id.clone();
-                let ws_label = ws.label.clone();
-                list = list.child(
-                    div()
-                        .id(("herdr-ws-row", ws_idx))
-                        .px(px(12.0))
-                        .py(px(5.0))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(6.0))
-                        .cursor(CursorStyle::PointingHand)
-                        .bg(if is_selected {
-                            hsla(t.palette_selected_bg)
-                        } else if ws.focused {
-                            hsla(t.current_line_bg)
-                        } else {
-                            hsla(t.sidebar_bg)
-                        })
-                        .hover(|s| s.bg(hsla(t.current_line_bg)))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _e, _w, cx| {
-                                this.select_herdr_workspace(
-                                    ws_id.clone(),
-                                    ws_label.clone(),
-                                    cx,
-                                );
-                            }),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .text_size(px(11.0))
-                                        .text_color(status_col)
-                                        .child(ws.agent_status.icon()),
-                                )
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .text_size(px(10.0))
-                                        .text_color(hsla(t.muted_fg))
-                                        .child(format!("#{}", ws.number)),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(12.0))
-                                        .text_color(hsla(t.tab_active_fg))
-                                        .child(ws.label.clone()),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.0))
-                                .child(
-                                    div()
-                                        .text_size(px(10.0))
-                                        .text_color(hsla(t.muted_fg))
-                                        .child(format!("{}t · {}p", ws.tab_count, ws.pane_count)),
-                                )
-                                .child(
-                                    div()
-                                        .id(("herdr-ws-close", ws_idx))
-                                        .px(px(2.0))
-                                        .text_color(hsla(t.muted_fg))
-                                        .hover(|s| s.text_color(hsla(t.tab_active_fg)))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _e, w, cx| {
-                                                cx.stop_propagation();
-                                                this.delete_herdr_workspace(
-                                                    ws_id_close.clone(),
-                                                    w,
-                                                    cx,
-                                                );
-                                            }),
-                                        )
-                                        .child(icons::icon(icons::CLOSE, 11.0)),
-                                ),
-                        ),
-                );
-            }
-
-            // Replicate Herdr live agents list — ALWAYS show ALL running agents across all workspaces!
-            list = list.child(
+            .overflow_y_scroll()
+            .child(
                 div()
                     .px(px(12.0))
                     .pt(px(8.0))
                     .pb(px(3.0))
                     .text_size(px(10.0))
                     .text_color(hsla(t.muted_fg))
-                    .child(format!(
-                        "LIVE AGENTS ({}) · ALL WORKSPACES",
-                        self.herdr_snapshot.agents.len()
-                    )),
+                    .child(format!("AGENTS ({})", agents.len())),
             );
-            if self.herdr_snapshot.agents.is_empty() {
-                list = list.child(
-                    div()
-                        .px(px(12.0))
-                        .py(px(8.0))
-                        .text_size(px(11.0))
-                        .text_color(hsla(t.muted_fg))
-                        .child("No active agents in herdr. Click Herdr or a harness above."),
-                );
-            } else {
-                for (idx, agent) in self.herdr_snapshot.agents.iter().enumerate() {
-                    list = list.child(self.render_herdr_agent_row(idx, agent, cx));
-                }
-            }
-
-            // Locally launched harnesses stay visible next to Herdr agents.
-            let local = live_local_agents(&self.agent_terminals, self.terminals.len());
-            if !local.is_empty() {
-                list = list.child(
-                    div()
-                        .px(px(12.0))
-                        .pt(px(8.0))
-                        .pb(px(3.0))
-                        .text_size(px(10.0))
-                        .text_color(hsla(t.muted_fg))
-                        .child(format!("LOCAL ({}) · TERMINALS", local.len())),
-                );
-                for (idx, (slot, harness)) in local.into_iter().enumerate() {
-                    list = list.child(self.render_local_agent_row(idx, slot, harness, cx));
-                }
-            }
-        } else {
-            // Fallback when herdr is not running or not installed: show the real error detail.
-            let (card_title, card_hint) =
-                herdr_unavailable_card(self.herdr_snapshot.error.as_deref());
+        if agents.is_empty() {
             list = list.child(
                 div()
-                    .mx(px(10.0))
-                    .my(px(4.0))
-                    .px(px(10.0))
+                    .px(px(12.0))
                     .py(px(8.0))
-                    .bg(hsla(t.palette_input_bg))
-                    .border_1()
-                    .border_color(hsla(t.panel_border))
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(hsla(t.tab_active_fg))
-                            .child(card_title),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.0))
-                            .text_color(hsla(t.muted_fg))
-                            .child(card_hint),
-                    )
-                    .child(self.herdr_launch_button("herdr-fallback-launch", cx)),
-            );
-            for (idx, agent) in self.running_agents.iter().enumerate() {
-                list = list.child(self.render_fallback_agent_row(idx, agent, cx));
-            }
-        }
-
-        div()
-            .w_full()
-            .h_full()
-            .flex()
-            .flex_col()
-            .bg(hsla(t.sidebar_bg))
-            .text_color(hsla(t.sidebar_fg))
-            .overflow_hidden()
-            .child(header)
-            .child(launchers)
-            .child(status_row)
-            .child(list)
-    }
-
-    fn render_herdr_agent_row(
-        &self,
-        idx: usize,
-        agent: &HerdrAgent,
-        cx: &Context<Self>,
-    ) -> Stateful<Div> {
-        let t = &self.theme;
-        let selected = self.selected_herdr_pane.as_deref() == Some(agent.pane_id.as_str());
-        let pane_id = agent.pane_id.clone();
-        let term_id = agent.terminal_id.clone();
-        let title = agent.title.clone();
-        let status_col = herdr_status_color(agent.status);
-        let badge = herdr_kind_badge(&agent.agent);
-        let detail = agent_location_text(agent.cwd.as_deref(), &agent.pane_id, AGENT_DETAIL_CHARS);
-        let workspace_ctx = herdr_workspace_context(&self.herdr_snapshot, &agent.workspace_id)
-            .unwrap_or_else(|| "unknown workspace".to_owned());
-        let display_label = match &agent.name {
-            Some(name) => format!("{name} · {}", agent.title),
-            None => agent.title.clone(),
-        };
-
-        let mut top = div()
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .child(
-                div()
-                    .flex_shrink_0()
                     .text_size(px(11.0))
-                    .text_color(status_col)
-                    .child(agent.status.icon()),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .px(px(4.0))
-                    .py(px(1.0))
-                    .bg(hsla(t.palette_input_bg))
-                    .border_1()
-                    .border_color(if agent.workspace_match {
-                        hsla(t.tab_active_top_border)
-                    } else {
-                        hsla(t.panel_border)
-                    })
-                    .text_size(px(10.0))
-                    .text_color(hsla(t.tab_active_fg))
-                    .child(badge),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .text_size(px(12.0))
-                    .text_color(hsla(t.tab_active_fg))
-                    .child(display_label),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .text_size(px(10.0))
-                    .text_color(status_col)
-                    .child(agent.status.label()),
-            );
-
-        if agent.workspace_match {
-            top = top.child(
-                div()
-                    .flex_shrink_0()
-                    .px(px(4.0))
-                    .bg(hsla(t.status_bar_bg))
-                    .text_size(px(9.0))
-                    .text_color(hsla(t.status_bar_fg))
-                    .child("ws"),
+                    .text_color(hsla(t.muted_fg))
+                    .child("No agents in this workspace. Pick a harness above."),
             );
         }
-
-        div()
-            .id(("herdr-agent-row", idx))
-            .px(px(10.0))
-            .py(px(6.0))
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .flex_shrink_0()
-            .cursor(CursorStyle::PointingHand)
-            .bg(if selected {
-                hsla(t.palette_selected_bg)
-            } else {
-                hsla(t.sidebar_bg)
-            })
-            .border_b_1()
-            .border_color(hsla(t.panel_border))
-            .hover(|s| s.bg(hsla(t.current_line_bg)))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _e, w, cx| {
-                    this.attach_herdr_agent(pane_id.clone(), term_id.clone(), title.clone(), w, cx);
-                }),
-            )
-            .child(top)
-            .child(
-                div()
-                    .pl(px(16.0))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.0))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .max_w(px(120.0))
-                            .overflow_hidden()
-                            .text_size(px(10.0))
-                            .text_color(hsla(t.tab_active_fg))
-                            .child(workspace_ctx),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .text_size(px(10.0))
-                            .text_color(hsla(t.muted_fg))
-                            .child(detail),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(px(10.0))
-                            .text_color(hsla(t.muted_fg))
-                            .child(agent.pane_id.clone()),
-                    ),
-            )
+        for (idx, agent) in agents.into_iter().enumerate() {
+            list = list.child(self.render_agent_row(idx, agent, cx));
+        }
+        list
     }
 
-    /// Row for a locally launched harness terminal; click focuses its integrated tab.
-    fn render_local_agent_row(
-        &self,
-        idx: usize,
-        slot: usize,
-        harness: AgentHarness,
-        cx: &Context<Self>,
-    ) -> Stateful<Div> {
+    /// One agent: status dot, harness badge, name, status label, cwd, and Restart / Close buttons.
+    /// Clicking the row focuses the agent's terminal.
+    fn render_agent_row(&self, idx: usize, agent: &AgentSessionMeta, cx: &Context<Self>) -> Stateful<Div> {
         let t = &self.theme;
-        let selected = self.terminal_open && self.active_terminal == slot;
-        let workspace_name = self
-            .workspace_dir()
-            .and_then(|p| p.file_name())
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "local".to_owned());
-        let detail = format!(
-            "{} · terminal {}",
-            truncate_middle(&workspace_name, AGENT_DETAIL_CHARS),
-            slot + 1
-        );
-
-        div()
-            .id(("local-agent-row", idx))
-            .px(px(10.0))
-            .py(px(6.0))
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .flex_shrink_0()
-            .cursor(CursorStyle::PointingHand)
-            .bg(if selected {
-                hsla(t.palette_selected_bg)
-            } else {
-                hsla(t.sidebar_bg)
-            })
-            .border_b_1()
-            .border_color(hsla(t.panel_border))
-            .hover(|s| s.bg(hsla(t.current_line_bg)))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _e, w, cx| this.focus_terminal_slot(slot, w, cx)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .px(px(4.0))
-                            .bg(hsla(t.palette_input_bg))
-                            .text_size(px(10.0))
-                            .text_color(hsla(t.tab_active_fg))
-                            .child(harness.badge()),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .text_size(px(12.0))
-                            .text_color(hsla(t.tab_active_fg))
-                            .child(harness.display_name()),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(px(10.0))
-                            .text_color(hsla(t.muted_fg))
-                            .child("local"),
-                    ),
-            )
-            .child(
-                div()
-                    .pl(px(16.0))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_size(px(10.0))
-                    .text_color(hsla(t.muted_fg))
-                    .child(detail),
-            )
-    }
-
-    fn render_fallback_agent_row(
-        &self,
-        idx: usize,
-        agent: &RunningAgent,
-        cx: &Context<Self>,
-    ) -> Stateful<Div> {
-        let t = &self.theme;
-        let selected = self.selected_agent_pid == Some(agent.pid);
-        let pid = agent.pid;
-        let harness = agent.harness;
-        let detail = agent_location_text(
-            agent.cwd.as_deref(),
-            &agent.command_line,
-            AGENT_DETAIL_CHARS,
-        );
+        let selected = self.agent_manager.active_agent_id() == Some(agent.id);
+        let color = status_color(agent.status, hsla(t.muted_fg));
+        let agent_id = agent.id;
+        let restart_id = agent.id;
+        let close_id = agent.id;
 
         div()
             .id(("agent-row", idx))
@@ -1719,39 +1089,107 @@ impl Workbench {
             .hover(|s| s.bg(hsla(t.current_line_bg)))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _e, w, cx| this.select_agent(pid, harness, w, cx)),
+                cx.listener(move |this, _e, w, cx| this.focus_agent(agent_id, w, cx)),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(6.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
                     .child(
                         div()
+                            .flex_shrink_0()
+                            .text_size(px(11.0))
+                            .text_color(color)
+                            .child(status_glyph(agent.status)),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
                             .px(px(4.0))
                             .bg(hsla(t.palette_input_bg))
                             .text_size(px(10.0))
                             .text_color(hsla(t.tab_active_fg))
-                            .child(agent.harness.badge()),
+                            .child(agent.harness.short_badge()),
                     )
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
                             .text_size(px(12.0))
                             .text_color(hsla(t.tab_active_fg))
                             .child(agent.name.clone()),
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .text_size(px(10.0))
-                            .text_color(hsla(t.muted_fg))
-                            .child(format!("PID {}", agent.pid)),
+                            .text_color(color)
+                            .child(agent.status.label()),
                     ),
             )
             .child(
                 div()
-                    .text_size(px(10.0))
-                    .text_color(hsla(t.muted_fg))
-                    .child(detail),
+                    .pl(px(16.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(10.0))
+                            .text_color(hsla(t.muted_fg))
+                            .child(truncate_middle(
+                                &agent.cwd.display().to_string(),
+                                AGENT_DETAIL_CHARS,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .id(("agent-restart", idx))
+                                    .px(px(3.0))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .text_color(hsla(t.sidebar_fg))
+                                    .hover(|s| s.text_color(hsla(t.tab_active_fg)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _e, w, cx| {
+                                            cx.stop_propagation();
+                                            this.restart_agent(restart_id, w, cx);
+                                        }),
+                                    )
+                                    .child(icons::icon(icons::REFRESH, 11.0)),
+                            )
+                            .child(
+                                div()
+                                    .id(("agent-close", idx))
+                                    .px(px(3.0))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .text_color(hsla(t.sidebar_fg))
+                                    .hover(|s| s.text_color(hsla(t.tab_active_fg)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _e, w, cx| {
+                                            cx.stop_propagation();
+                                            this.close_agent(close_id, w, cx);
+                                        }),
+                                    )
+                                    .child(icons::icon(icons::CLOSE, 11.0)),
+                            ),
+                    ),
             )
     }
 }
@@ -1761,115 +1199,156 @@ mod tests {
     use super::*;
 
     #[test]
-    fn launch_input_terminates_with_lf_or_crlf() {
-        assert_eq!(launch_input(AgentHarness::Pi, false), "pi\n");
-        assert_eq!(launch_input(AgentHarness::OpenCode, true), "opencode\r\n");
-        assert_eq!(launch_input(AgentHarness::Agy, false), "agy\n");
-        assert_eq!(
-            command_input("herdr agent attach w10:p1", false),
-            "herdr agent attach w10:p1\n"
-        );
+    fn removing_an_agent_terminal_unlinks_its_agent_and_shifts_later_slots() {
+        let mut slots = HashMap::from([(10, 0), (11, 1), (12, 3)]);
+        assert_eq!(shift_agent_terminals_after_removal(&mut slots, 1), Some(11));
+        assert_eq!(slots, HashMap::from([(10, 0), (12, 2)]));
     }
 
     #[test]
-    fn removing_a_terminal_shifts_later_slots_down() {
-        let mut slots = HashMap::from([
-            (0, AgentHarness::Pi),
-            (1, AgentHarness::OpenCode),
-            (3, AgentHarness::Agy),
-        ]);
-        shift_agent_terminals_after_removal(&mut slots, 1);
-        assert_eq!(slots.get(&0), Some(&AgentHarness::Pi));
-        assert_eq!(slots.get(&1), None);
-        assert_eq!(slots.get(&2), Some(&AgentHarness::Agy));
-        assert_eq!(slots.len(), 2);
+    fn removing_a_plain_terminal_only_shifts_later_agent_slots() {
+        let mut slots = HashMap::from([(10, 0), (12, 3)]);
+        assert_eq!(shift_agent_terminals_after_removal(&mut slots, 1), None);
+        assert_eq!(slots, HashMap::from([(10, 0), (12, 2)]));
     }
 
     #[test]
-    fn removing_a_terminal_shifts_herdr_slots_exactly_once() {
-        let mut panes: HashMap<String, usize> = HashMap::from([
-            ("p0".to_string(), 0),
-            ("p1".to_string(), 1),
-            ("p2".to_string(), 2),
-            ("p3".to_string(), 3),
-        ]);
-        let mut tui = Some(4);
-        shift_herdr_terminals_after_removal(&mut panes, &mut tui, 1);
-        assert_eq!(panes.get("p0"), Some(&0));
-        assert_eq!(panes.get("p1"), None);
-        assert_eq!(panes.get("p2"), Some(&1));
-        assert_eq!(panes.get("p3"), Some(&2));
-        assert_eq!(panes.len(), 3);
-        assert_eq!(tui, Some(3));
+    fn removing_the_first_terminal_shifts_every_remaining_agent() {
+        let mut slots = HashMap::from([(10, 0), (11, 1), (12, 2)]);
+        assert_eq!(shift_agent_terminals_after_removal(&mut slots, 0), Some(10));
+        assert_eq!(slots, HashMap::from([(11, 0), (12, 1)]));
     }
 
     #[test]
-    fn removing_the_herdr_tui_slot_clears_it_and_keeps_pane_slots() {
-        let mut panes: HashMap<String, usize> =
-            HashMap::from([("p0".to_string(), 0), ("p2".to_string(), 2)]);
-        let mut tui = Some(1);
-        shift_herdr_terminals_after_removal(&mut panes, &mut tui, 1);
-        assert_eq!(tui, None);
-        assert_eq!(panes.get("p0"), Some(&0));
-        assert_eq!(panes.get("p2"), Some(&1));
-    }
-
-    #[test]
-    fn herdr_workspace_context_names_owning_workspace() {
-        let snap = HerdrSnapshot {
-            available: true,
-            workspaces: vec![workspace::HerdrWorkspace {
-                workspace_id: "w10".to_string(),
-                label: "api".to_string(),
-                number: 2,
-                agent_status: HerdrAgentStatus::Idle,
-                focused: false,
-                pane_count: 1,
-                tab_count: 1,
-            }],
+    fn status_summary_lists_non_zero_buckets_most_urgent_first() {
+        let counts = AgentStatusCounts {
+            working: 2,
+            blocked: 1,
+            total: 3,
             ..Default::default()
         };
-        assert_eq!(herdr_workspace_context(&snap, "w10").as_deref(), Some("#2 api"));
-        assert_eq!(herdr_workspace_context(&snap, "w99"), None);
-    }
+        assert_eq!(agent_status_summary(counts), "Agents: 2 working · 1 blocked");
 
-    #[test]
-    fn herdr_unavailable_card_distinguishes_missing_binary_and_inactive_session() {
-        let (title, _) = herdr_unavailable_card(Some("herdr not found in PATH"));
-        assert_eq!(title, "Herdr binary not found");
-        let (title, hint) = herdr_unavailable_card(Some("herdr server not running"));
-        assert_eq!(title, "Herdr session not active");
-        assert!(hint.contains("Herdr"));
-        let (title, hint) = herdr_unavailable_card(Some("herdr failed: permission denied"));
-        assert_eq!(title, "Herdr unavailable");
-        assert_eq!(hint, "herdr failed: permission denied");
-        let (title, _) = herdr_unavailable_card(None);
-        assert_eq!(title, "Herdr session not active");
-    }
-
-    #[test]
-    fn live_local_agents_lists_open_slots_in_tab_order() {
-        let slots = HashMap::from([
-            (3, AgentHarness::Agy),
-            (0, AgentHarness::Pi),
-            (7, AgentHarness::OpenCode),
-        ]);
+        let counts = AgentStatusCounts {
+            idle: 1,
+            done: 2,
+            failed: 1,
+            total: 4,
+            ..Default::default()
+        };
         assert_eq!(
-            live_local_agents(&slots, 4),
-            vec![(0, AgentHarness::Pi), (3, AgentHarness::Agy)]
+            agent_status_summary(counts),
+            "Agents: 1 failed · 1 idle · 2 done"
         );
     }
 
     #[test]
-    fn find_agent_terminal_picks_lowest_live_slot_for_harness() {
-        let slots = HashMap::from([
-            (4, AgentHarness::Pi),
-            (2, AgentHarness::Pi),
-            (1, AgentHarness::OpenCode),
-        ]);
-        assert_eq!(find_agent_terminal(&slots, AgentHarness::Pi, 5), Some(2));
-        assert_eq!(find_agent_terminal(&slots, AgentHarness::Pi, 2), None);
-        assert_eq!(find_agent_terminal(&slots, AgentHarness::Agy, 5), None);
+    fn status_summary_is_empty_without_agents() {
+        assert_eq!(agent_status_summary(AgentStatusCounts::default()), "");
+    }
+
+    #[test]
+    fn status_glyphs_mark_done_with_check_and_failed_with_cross() {
+        assert_eq!(status_glyph(AgentStatus::Done), "✓");
+        assert_eq!(status_glyph(AgentStatus::Failed), "✕");
+        assert_eq!(status_glyph(AgentStatus::Working), "●");
+        assert_eq!(status_glyph(AgentStatus::Blocked), "●");
+    }
+
+    #[test]
+    fn workspace_name_is_the_folder_name() {
+        assert_eq!(
+            workspace_display_name(Path::new("/home/dev/fastide")),
+            "fastide"
+        );
+    }
+
+    fn agent(id: u64, workspace_id: u64) -> AgentSessionMeta {
+        AgentSessionMeta {
+            id,
+            workspace_id,
+            name: format!("agent {id}"),
+            harness: AgentHarness::Pi,
+            cwd: PathBuf::from("/proj"),
+            status: AgentStatus::Idle,
+        }
+    }
+
+    #[test]
+    fn workspace_tab_scope_lists_own_terminals_and_standalone_ones_only() {
+        // Slot 1 and 3 belong to workspace 1's agents, slot 2 to workspace 2's, 0 and 4 are standalone.
+        let agents = vec![agent(10, 1), agent(11, 1), agent(20, 2)];
+        let slots = HashMap::from([(10, 1), (20, 2), (11, 3)]);
+        assert_eq!(
+            workspace_terminal_slots(&slots, &agents, 1, 5),
+            Some(vec![0, 1, 3, 4])
+        );
+        assert_eq!(
+            workspace_terminal_slots(&slots, &agents, 2, 5),
+            Some(vec![0, 2, 4])
+        );
+    }
+
+    #[test]
+    fn workspace_without_a_live_session_keeps_every_terminal_visible() {
+        let agents = vec![agent(10, 1), agent(20, 2)];
+        // Workspace 1 has no session; workspace 2's agent is in a live slot.
+        let slots = HashMap::from([(20, 1)]);
+        assert_eq!(workspace_terminal_slots(&slots, &agents, 1, 2), None);
+        // A slot past the end of the terminal list is not live.
+        let stale = HashMap::from([(10, 5)]);
+        assert_eq!(workspace_terminal_slots(&stale, &agents, 1, 2), None);
+    }
+
+    #[test]
+    fn workspace_names_are_trimmed_and_blank_names_are_rejected() {
+        assert_eq!(
+            validated_workspace_name("  backend  "),
+            Some("backend".to_owned())
+        );
+        assert_eq!(validated_workspace_name("   "), None);
+        assert_eq!(validated_workspace_name(""), None);
+    }
+
+    #[test]
+    fn renaming_stores_the_trimmed_name_and_keeps_it_on_rejected_input() {
+        let mut manager = AgentManagerState::new();
+        let id = manager.create_workspace("api", PathBuf::from("/proj/api"));
+        assert_eq!(
+            rename_agent_workspace_to(&mut manager, id, "  Backend  "),
+            Ok("Backend".to_owned())
+        );
+        assert_eq!(manager.workspaces()[0].name, "Backend");
+        assert_eq!(
+            rename_agent_workspace_to(&mut manager, id, "   "),
+            Err("Workspace name cannot be empty")
+        );
+        assert_eq!(manager.workspaces()[0].name, "Backend");
+        assert_eq!(
+            rename_agent_workspace_to(&mut manager, 999, "Other"),
+            Err("Workspace no longer exists")
+        );
+    }
+
+    #[test]
+    fn choosing_a_folder_creates_one_workspace_named_after_it() {
+        let mut manager = AgentManagerState::new();
+        assert!(add_agent_workspace_for_dir(
+            &mut manager,
+            PathBuf::from("/proj/api")
+        ));
+        assert_eq!(manager.workspaces().len(), 1);
+        assert_eq!(manager.workspaces()[0].name, "api");
+        assert_eq!(
+            manager.active_workspace_id(),
+            Some(manager.workspaces()[0].id)
+        );
+        // Choosing the same folder again reuses its workspace instead of duplicating it.
+        assert!(!add_agent_workspace_for_dir(
+            &mut manager,
+            PathBuf::from("/proj/api")
+        ));
+        assert_eq!(manager.workspaces().len(), 1);
     }
 
     #[test]
@@ -1877,40 +1356,5 @@ mod tests {
         assert_eq!(truncate_middle("short", 10), "short");
         assert_eq!(truncate_middle("abcdefghij", 5), "ab…ij");
         assert_eq!(truncate_middle("áéíóúñ", 4), "áé…ñ");
-    }
-
-    #[test]
-    fn herdr_list_status_reflects_available_and_fallback_states() {
-        let empty_snap = HerdrSnapshot::default();
-        assert_eq!(
-            herdr_list_status(true, &empty_snap, 0),
-            "Syncing with herdr…"
-        );
-        let ok_snap = HerdrSnapshot {
-            available: true,
-            ..Default::default()
-        };
-        assert_eq!(
-            herdr_list_status(false, &ok_snap, 0),
-            "herdr connected · 0 agents"
-        );
-        let err_snap = HerdrSnapshot {
-            available: false,
-            error: Some("herdr not found".to_string()),
-            ..Default::default()
-        };
-        assert_eq!(
-            herdr_list_status(false, &err_snap, 2),
-            "herdr not found · 2 local"
-        );
-    }
-
-    #[test]
-    fn herdr_kind_badge_maps_known_and_custom_agents() {
-        assert_eq!(herdr_kind_badge("pi"), "PI");
-        assert_eq!(herdr_kind_badge("opencode"), "OC");
-        assert_eq!(herdr_kind_badge("agy"), "AGY");
-        assert_eq!(herdr_kind_badge("claude"), "CL");
-        assert_eq!(herdr_kind_badge("custom"), "CUS");
     }
 }

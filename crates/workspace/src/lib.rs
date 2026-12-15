@@ -11,12 +11,8 @@ mod watcher;
 pub mod wsl;
 
 pub use agents::{
-    classify_agent_command, close_herdr_tab, close_herdr_workspace, create_herdr_tab,
-    create_herdr_workspace, detect_running_agents, fetch_herdr_snapshot, focus_herdr_tab,
-    focus_herdr_workspace, herdr_attach_command, herdr_launch_command,
-    herdr_terminal_attach_command, parse_herdr_agents, parse_herdr_tabs, parse_herdr_workspaces,
-    AgentHarness, HerdrAgent, HerdrAgentStatus, HerdrSnapshot, HerdrTab, HerdrWorkspace,
-    RunningAgent,
+    classify_agent_status, AgentHarness, AgentManagerState, AgentSessionMeta, AgentStatus,
+    AgentStatusCounts, AgentWorkspace,
 };
 pub use config::{
     canonicalize_dir, expand_user_path, resolve_startup_workspace_roots, search_directories,
