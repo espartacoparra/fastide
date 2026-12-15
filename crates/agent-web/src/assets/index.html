@@ -3,23 +3,39 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover" />
-  <title>fastIde Remote Agents</title>
+  <meta name="theme-color" content="#18181b" />
+  <title>fastIde Remote Web</title>
   <style>
     :root {
-      --bg: #1e1e1e;
-      --sidebar: #252526;
-      --surface: #2d2d30;
-      --surface-hover: #37373d;
-      --border: #3c3c3c;
-      --fg: #d4d4d4;
-      --muted: #969696;
-      --accent: #007acc;
-      --accent-hover: #118ad4;
-      --working: #89d185;
-      --blocked: #ffb86c;
-      --failed: #f48771;
-      --idle: #858585;
+      --bg: #141417;
+      --sidebar: #1a1a1f;
+      --surface: #222228;
+      --surface-elevated: #282830;
+      --surface-hover: #2d2d36;
+      --terminal-bg: #0f0f12;
+      --border: #2c2c34;
+      --border-strong: #3c3c47;
+      --fg: #e4e4e7;
+      --fg-strong: #f4f4f5;
+      --muted: #8e8e99;
+      --muted-dim: #65656f;
+      --accent: #2f81f7;
+      --accent-hover: #4493f8;
+      --accent-soft: rgba(47, 129, 247, 0.16);
+      --working: #56d364;
+      --working-soft: rgba(86, 211, 100, 0.14);
+      --blocked: #f0b429;
+      --blocked-soft: rgba(240, 180, 41, 0.16);
+      --failed: #f87171;
+      --failed-soft: rgba(248, 113, 113, 0.16);
+      --idle: #71717a;
       --term-font: 13px;
+      --radius-sm: 6px;
+      --radius-md: 8px;
+      --radius-lg: 12px;
+      --sidebar-w: 300px;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
     }
 
     * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
@@ -32,8 +48,9 @@
       overflow: hidden;
       background: var(--bg);
       color: var(--fg);
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-family: var(--font-sans);
       font-size: 14px;
+      -webkit-font-smoothing: antialiased;
     }
 
     button, input {
@@ -41,7 +58,47 @@
       color: inherit;
     }
 
+    button:focus-visible,
+    input:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 1px;
+    }
+
     .hidden { display: none !important; }
+
+    /* Boot screen */
+    #boot-screen {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 14px;
+      background: var(--bg);
+      color: var(--muted);
+      z-index: 120;
+      padding: 24px;
+      text-align: center;
+    }
+
+    .boot-spinner {
+      width: 24px;
+      height: 24px;
+      border-radius: 50%;
+      border: 2px solid var(--border-strong);
+      border-top-color: var(--accent);
+      animation: spin 0.8s linear infinite;
+    }
+
+    @keyframes spin {
+      to { transform: rotate(360deg); }
+    }
+
+    @keyframes pulse-dot {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.45; }
+    }
 
     /* Auth screen */
     #auth-screen {
@@ -50,66 +107,124 @@
       display: flex;
       align-items: center;
       justify-content: center;
-      padding: 20px;
-      background: var(--bg);
+      padding: max(20px, env(safe-area-inset-top)) 20px max(20px, env(safe-area-inset-bottom));
+      background: radial-gradient(circle at top, #1f2430 0%, var(--bg) 55%);
       z-index: 100;
     }
 
     .auth-card {
       width: 100%;
-      max-width: 340px;
+      max-width: 360px;
       background: var(--sidebar);
       border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 24px 20px;
+      border-radius: var(--radius-lg);
+      padding: 28px 24px;
       display: flex;
       flex-direction: column;
-      gap: 14px;
+      gap: 16px;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+    }
+
+    .auth-brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .brand-mark {
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      background: var(--accent-soft);
+      border: 1px solid rgba(47, 129, 247, 0.35);
+      color: var(--accent-hover);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-family: var(--font-mono);
+      font-size: 13px;
+      font-weight: 700;
+      flex-shrink: 0;
     }
 
     .auth-card h1 {
       margin: 0;
-      font-size: 18px;
+      font-size: 17px;
       font-weight: 600;
+      color: var(--fg-strong);
     }
 
     .auth-card p {
       margin: 0;
       color: var(--muted);
       font-size: 13px;
-      line-height: 1.4;
+      line-height: 1.45;
+    }
+
+    .pin-label {
+      display: block;
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+      margin-bottom: 6px;
     }
 
     .pin-input {
       width: 100%;
-      padding: 12px;
+      padding: 13px 12px;
       font-size: 24px;
-      letter-spacing: 0.35em;
+      letter-spacing: 0.38em;
+      text-indent: 0.38em;
       text-align: center;
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-family: var(--font-mono);
       background: var(--bg);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      outline: none;
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-md);
+      color: var(--fg-strong);
     }
 
-    .pin-input:focus { border-color: var(--accent); }
+    .pin-input:focus {
+      border-color: var(--accent);
+      outline: none;
+      box-shadow: 0 0 0 3px var(--accent-soft);
+    }
 
     .btn-primary {
       background: var(--accent);
       color: #fff;
-      border: none;
-      border-radius: 8px;
-      padding: 11px 16px;
+      border: 1px solid transparent;
+      border-radius: var(--radius-md);
+      padding: 10px 16px;
+      min-height: 40px;
       font-weight: 600;
       cursor: pointer;
+      transition: background 0.14s ease, opacity 0.14s ease;
     }
-    .btn-primary:active { background: var(--accent-hover); }
+
+    .btn-primary:hover:not(:disabled) { background: var(--accent-hover); }
+    .btn-primary:active:not(:disabled) { filter: brightness(0.95); }
+    .btn-primary:disabled { opacity: 0.45; cursor: not-allowed; }
+
+    .btn-secondary {
+      background: var(--surface);
+      color: var(--fg);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-md);
+      padding: 8px 14px;
+      min-height: 36px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+
+    .btn-secondary:hover { background: var(--surface-hover); }
 
     .auth-error {
       color: var(--failed);
       font-size: 13px;
       min-height: 18px;
+      line-height: 1.35;
     }
 
     /* Main app shell */
@@ -118,155 +233,463 @@
       width: 100%;
       height: 100dvh;
       overflow: hidden;
+      background: var(--bg);
     }
 
-    /* Sidebar (drawer on mobile, rail on desktop) */
-    #sidebar-backdrop {
-      display: none;
-      position: fixed;
-      inset: 0;
-      background: rgba(0, 0, 0, 0.55);
-      z-index: 30;
-    }
-
+    /* Sidebar */
     #sidebar {
-      width: 280px;
+      width: var(--sidebar-w);
       flex-shrink: 0;
       background: var(--sidebar);
       border-right: 1px solid var(--border);
       display: flex;
       flex-direction: column;
-      overflow: hidden;
-      z-index: 40;
+      height: 100%;
+      z-index: 30;
     }
 
     .sidebar-header {
-      padding: 12px 14px;
+      padding: max(12px, env(safe-area-inset-top)) 14px 12px;
+      min-height: 52px;
       border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .sidebar-brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .sidebar-title {
+      font-weight: 600;
+      font-size: 14px;
+      color: var(--fg-strong);
+      letter-spacing: -0.01em;
+    }
+
+    .sidebar-tag {
+      font-size: 10px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      padding: 2px 6px;
+      border-radius: 999px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+
+    .sidebar-body {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 10px 10px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .sidebar-footer {
+      padding: 10px 12px calc(10px + env(safe-area-inset-bottom));
+      border-top: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-shrink: 0;
+      background: rgba(0, 0, 0, 0.14);
+    }
+
+    .sidebar-summary {
+      font-size: 11px;
+      color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .logout-btn {
+      background: transparent;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 5px 10px;
+      min-height: 30px;
+      font-size: 12px;
+      color: var(--muted);
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: background 0.12s ease, color 0.12s ease;
+    }
+
+    .logout-btn:hover {
+      background: var(--surface);
+      color: var(--fg-strong);
+    }
+
+    /* Workspace groups */
+    .ws-group {
+      background: rgba(255, 255, 255, 0.015);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      overflow: hidden;
+    }
+
+    .ws-group.active-ws {
+      border-color: var(--border-strong);
+    }
+
+    .ws-header {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      padding: 6px 6px 6px 6px;
+      background: var(--surface);
+      border-bottom: 1px solid transparent;
+    }
+
+    .ws-group:not(.collapsed) .ws-header {
+      border-bottom-color: var(--border);
+    }
+
+    .ws-toggle-btn {
+      width: 28px;
+      height: 28px;
+      border: none;
+      border-radius: var(--radius-sm);
+      background: transparent;
+      color: var(--muted);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      font-size: 11px;
+      transition: background 0.12s ease, color 0.12s ease;
+    }
+
+    .ws-toggle-btn:hover {
+      background: var(--surface-hover);
+      color: var(--fg-strong);
+    }
+
+    .ws-select-btn {
+      flex: 1;
+      min-width: 0;
+      border: none;
+      background: transparent;
+      text-align: left;
+      padding: 3px 4px;
+      border-radius: var(--radius-sm);
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+    }
+
+    .ws-select-btn:hover {
+      background: rgba(255, 255, 255, 0.04);
+    }
+
+    .ws-title-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .ws-active-bar {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--accent);
+      flex-shrink: 0;
+    }
+
+    .ws-name {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--fg-strong);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .ws-cwd {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .ws-header-right {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+
+    .ws-attention-pill {
+      font-size: 10px;
+      font-weight: 700;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: var(--blocked-soft);
+      color: var(--blocked);
+      border: 1px solid rgba(240, 180, 41, 0.35);
+    }
+
+    .ws-count {
+      font-size: 11px;
+      font-family: var(--font-mono);
+      color: var(--muted);
+      padding: 0 4px;
+    }
+
+    .ws-launch-btn {
+      width: 28px;
+      height: 28px;
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-sm);
+      background: var(--surface-elevated);
+      color: var(--fg);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 16px;
+      line-height: 1;
+      transition: background 0.12s ease, border-color 0.12s ease;
+    }
+
+    .ws-launch-btn:hover,
+    .ws-launch-btn.open {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+
+    /* Inline contextual launch tray */
+    .ws-launch-tray {
+      padding: 8px;
+      background: rgba(15, 15, 18, 0.65);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .ws-launch-label {
+      font-size: 10.5px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+    }
+
+    .launch-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 6px;
+    }
+
+    .launch-opt {
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--fg);
+      border-radius: var(--radius-sm);
+      padding: 7px 8px;
+      min-height: 34px;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      transition: background 0.12s ease, border-color 0.12s ease;
+    }
+
+    .launch-opt:hover {
+      background: var(--surface-hover);
+      border-color: var(--accent);
+      color: var(--fg-strong);
+    }
+
+    .launch-opt-tag {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      color: var(--muted);
+    }
+
+    .ws-body {
+      padding: 6px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .ws-group.collapsed .ws-body {
+      display: none;
+    }
+
+    .ws-sublabel {
+      font-size: 10px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.07em;
+      color: var(--muted-dim);
+      padding: 6px 6px 2px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .ws-sublabel::after {
+      content: "";
+      flex: 1;
+      height: 1px;
+      background: var(--border);
+    }
+
+    .ws-empty {
+      padding: 10px 8px;
+      font-size: 12px;
+      color: var(--muted);
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 8px;
     }
 
-    .sidebar-title {
-      font-weight: 600;
-      font-size: 13px;
-      letter-spacing: 0.05em;
-      text-transform: uppercase;
-      color: var(--muted);
-    }
-
-    .sidebar-body {
-      flex: 1;
-      overflow-y: auto;
-      padding: 10px;
-      display: flex;
-      flex-direction: column;
-      gap: 14px;
-    }
-
-    .section-label {
-      font-size: 11px;
-      text-transform: uppercase;
-      letter-spacing: 0.06em;
-      color: var(--muted);
-      margin-bottom: 6px;
-      padding: 0 4px;
-    }
-
-    .ws-pills, .launch-grid {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 6px;
-    }
-
-    .pill {
+    .ws-empty-cta {
+      border: 1px solid var(--border-strong);
       background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 6px 10px;
-      font-size: 12px;
+      color: var(--fg);
+      border-radius: var(--radius-sm);
+      padding: 4px 8px;
+      font-size: 11.5px;
       cursor: pointer;
-      white-space: nowrap;
     }
 
-    .pill.active {
-      background: var(--accent);
-      border-color: var(--accent);
-      color: #fff;
-    }
-
-    .agent-list {
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-    }
-
-    .agent-card {
-      background: var(--surface);
-      border: 1px solid transparent;
-      border-radius: 8px;
-      padding: 10px;
-      display: flex;
-      flex-direction: column;
-      gap: 4px;
-      cursor: pointer;
-      text-align: left;
-      width: 100%;
-    }
-
-    .agent-card.active {
-      border-color: var(--accent);
+    .ws-empty-cta:hover {
       background: var(--surface-hover);
     }
 
-    .agent-card-top {
+    /* Session items (agents + terminals) */
+    .session-card {
+      width: 100%;
+      text-align: left;
+      background: transparent;
+      border: 1px solid transparent;
+      border-left: 3px solid transparent;
+      border-radius: var(--radius-sm);
+      padding: 8px 9px;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      transition: background 0.12s ease, border-color 0.12s ease;
+    }
+
+    .session-card:hover {
+      background: var(--surface);
+    }
+
+    .session-card.active {
+      background: var(--surface-elevated);
+      border-color: var(--border-strong);
+      border-left-color: var(--accent);
+    }
+
+    .session-card.attention:not(.active) {
+      border-left-color: var(--blocked);
+      background: rgba(240, 180, 41, 0.05);
+    }
+
+    .session-card-top {
       display: flex;
       align-items: center;
       gap: 7px;
       min-width: 0;
     }
 
-    .agent-name {
-      flex: 1;
-      min-width: 0;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-      font-weight: 500;
-    }
-
-    .badge {
-      font-size: 10px;
-      font-weight: 600;
-      padding: 2px 5px;
-      border-radius: 4px;
-      background: var(--bg);
-      color: var(--fg);
+    .session-icon {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--muted);
       flex-shrink: 0;
     }
 
-    .agent-meta {
+    .session-name {
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--fg);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      flex: 1;
+    }
+
+    .session-card.active .session-name {
+      color: var(--fg-strong);
+      font-weight: 600;
+    }
+
+    .session-meta {
       display: flex;
       align-items: center;
       justify-content: space-between;
+      gap: 8px;
+      padding-left: 15px;
       font-size: 11px;
       color: var(--muted);
     }
+
+    .status-text.working { color: var(--working); }
+    .status-text.blocked { color: var(--blocked); font-weight: 600; }
+    .status-text.failed { color: var(--failed); }
+    .status-text.done { color: var(--working); }
 
     .dot {
       width: 8px;
       height: 8px;
       border-radius: 50%;
       flex-shrink: 0;
-      display: inline-block;
+      background: var(--idle);
     }
-
-    .dot.working, .dot.done { background: var(--working); }
-    .dot.blocked { background: var(--blocked); }
+    .dot.working { background: var(--working); animation: pulse-dot 1.8s ease-in-out infinite; }
+    .dot.done { background: var(--working); }
+    .dot.blocked { background: var(--blocked); animation: pulse-dot 1.2s ease-in-out infinite; }
     .dot.failed { background: var(--failed); }
     .dot.idle { background: var(--idle); }
+
+    .badge {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 600;
+      padding: 1px 6px;
+      border-radius: 4px;
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid var(--border-strong);
+      color: var(--fg);
+      flex-shrink: 0;
+      letter-spacing: 0.02em;
+    }
+
+    .badge.term {
+      background: rgba(142, 142, 153, 0.12);
+      color: var(--muted);
+      border-color: var(--border);
+    }
 
     /* Main column */
     #main {
@@ -275,109 +698,202 @@
       display: flex;
       flex-direction: column;
       height: 100%;
-      overflow: hidden;
+      background: var(--bg);
     }
 
     .topbar {
-      height: 48px;
+      min-height: 52px;
       flex-shrink: 0;
       background: var(--sidebar);
       border-bottom: 1px solid var(--border);
-      padding: 0 10px;
       display: flex;
       align-items: center;
-      gap: 8px;
+      gap: 10px;
+      padding: max(8px, env(safe-area-inset-top)) 14px 8px;
     }
 
     .icon-btn {
-      background: var(--surface);
+      width: 36px;
+      height: 36px;
       border: 1px solid var(--border);
-      border-radius: 6px;
-      min-width: 34px;
-      height: 34px;
-      padding: 0 8px;
+      background: var(--surface);
+      border-radius: var(--radius-sm);
       display: inline-flex;
       align-items: center;
       justify-content: center;
       cursor: pointer;
-      font-size: 13px;
+      font-size: 16px;
       flex-shrink: 0;
+      color: var(--fg);
     }
 
-    .icon-btn:active { background: var(--surface-hover); }
+    .icon-btn:hover { background: var(--surface-hover); }
 
     .topbar-title {
       flex: 1;
       min-width: 0;
       display: flex;
       align-items: center;
-      gap: 6px;
-      overflow: hidden;
+      gap: 8px;
+    }
+
+    .topbar-identity {
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+    }
+
+    .topbar-row {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
     }
 
     .topbar-name {
       font-weight: 600;
+      font-size: 14px;
+      color: var(--fg-strong);
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
     }
 
-    .conn-pill {
+    .topbar-ws {
       font-size: 11px;
-      padding: 3px 7px;
-      border-radius: 99px;
+      color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .blocked-jump {
+      background: var(--blocked-soft);
+      color: var(--blocked);
+      border: 1px solid rgba(240, 180, 41, 0.4);
+      border-radius: 999px;
+      padding: 5px 11px;
+      min-height: 30px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .blocked-jump:hover {
+      background: rgba(240, 180, 41, 0.24);
+    }
+
+    .conn-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11.5px;
+      font-weight: 500;
+      padding: 4px 10px;
+      border-radius: 999px;
       background: var(--surface);
+      border: 1px solid var(--border);
       color: var(--muted);
       flex-shrink: 0;
     }
-    .conn-pill.live { color: var(--working); }
-    .conn-pill.reconnecting { color: var(--blocked); }
 
-    .blocked-jump {
-      background: var(--blocked);
-      color: #1e1e1e;
-      border: none;
-      border-radius: 99px;
-      padding: 4px 10px;
-      font-size: 11px;
-      font-weight: 700;
-      cursor: pointer;
-      flex-shrink: 0;
+    .conn-pill::before {
+      content: "";
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--idle);
     }
 
+    .conn-pill.live {
+      color: var(--working);
+      border-color: rgba(86, 211, 100, 0.3);
+      background: var(--working-soft);
+    }
+    .conn-pill.live::before { background: var(--working); }
+
+    .conn-pill.reconnecting {
+      color: var(--blocked);
+      border-color: rgba(240, 180, 41, 0.35);
+      background: var(--blocked-soft);
+    }
+    .conn-pill.reconnecting::before { background: var(--blocked); }
+
+    /* Toolbar */
     .term-toolbar {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 6px;
-      padding: 6px 10px;
+      gap: 8px;
+      padding: 6px 14px;
       background: var(--bg);
       border-bottom: 1px solid var(--border);
       flex-shrink: 0;
       overflow-x: auto;
+      scrollbar-width: none;
     }
+
+    .term-toolbar::-webkit-scrollbar { display: none; }
 
     .toolbar-group {
       display: flex;
       align-items: center;
       gap: 5px;
+      flex-shrink: 0;
+    }
+
+    .font-readout {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--muted);
+      min-width: 28px;
+      text-align: center;
+      user-select: none;
     }
 
     .mini-btn {
-      background: var(--surface);
       border: 1px solid var(--border);
-      border-radius: 5px;
-      padding: 4px 8px;
-      font-size: 11px;
+      background: var(--surface);
+      border-radius: var(--radius-sm);
+      padding: 5px 10px;
+      min-height: 30px;
+      font-size: 12px;
+      font-weight: 500;
       cursor: pointer;
+      color: var(--fg);
       white-space: nowrap;
+      transition: background 0.12s ease, border-color 0.12s ease;
     }
+
+    .mini-btn:hover:not(:disabled) {
+      background: var(--surface-hover);
+      border-color: var(--border-strong);
+    }
+
+    .mini-btn:disabled {
+      opacity: 0.4;
+      cursor: not-allowed;
+    }
+
     .mini-btn.active {
-      border-color: var(--accent);
-      color: #fff;
-      background: var(--accent);
+      background: var(--accent-soft);
+      border-color: rgba(47, 129, 247, 0.55);
+      color: #8cc4ff;
     }
-    .mini-btn.danger { color: var(--failed); }
+
+    .mini-btn.danger {
+      color: var(--failed);
+    }
+
+    .mini-btn.danger-confirm {
+      background: var(--failed);
+      border-color: var(--failed);
+      color: #fff;
+      font-weight: 600;
+    }
 
     /* Terminal viewer */
     .term-wrap-outer {
@@ -386,179 +902,295 @@
       min-height: 0;
       display: flex;
       flex-direction: column;
+      background: var(--terminal-bg);
     }
 
     #terminal-view {
       flex: 1;
+      min-height: 0;
       overflow: auto;
-      padding: 10px;
-      background: #141414;
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+      padding: 12px 14px 20px;
+      font-family: var(--font-mono);
       font-size: var(--term-font);
-      line-height: 1.38;
+      line-height: 1.4;
       -webkit-overflow-scrolling: touch;
       user-select: text;
+      -webkit-user-select: text;
     }
 
-    #terminal-view.nowrap .term-line { white-space: pre; }
-    #terminal-view.wrap .term-line { white-space: pre-wrap; word-break: break-word; }
+    #terminal-view.wrap .term-line {
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+
+    #terminal-view.nowrap .term-line {
+      white-space: pre;
+    }
 
     .term-line {
-      min-height: 1.38em;
+      min-height: 1.4em;
+    }
+
+    .term-cursor {
+      background: rgba(228, 228, 231, 0.85);
+      color: #0f0f12 !important;
+      border-radius: 1px;
     }
 
     .term-empty {
       color: var(--muted);
-      padding: 24px 12px;
+      padding: 32px 16px;
       text-align: center;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-family: var(--font-sans);
+      font-size: 13.5px;
+      line-height: 1.5;
     }
 
     #jump-bottom {
       position: absolute;
-      right: 12px;
-      bottom: 12px;
+      right: 16px;
+      bottom: 14px;
       background: var(--accent);
       color: #fff;
       border: none;
-      border-radius: 99px;
-      padding: 6px 12px;
+      border-radius: 999px;
+      padding: 7px 14px;
       font-size: 12px;
       font-weight: 600;
-      box-shadow: 0 3px 10px rgba(0, 0, 0, 0.45);
+      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
       cursor: pointer;
     }
 
-    /* Sticky bottom interaction bar */
+    #jump-bottom:hover { background: var(--accent-hover); }
+
+    /* Input dock */
     .input-dock {
       flex-shrink: 0;
       background: var(--sidebar);
       border-top: 1px solid var(--border);
-      padding: 6px 8px calc(8px + env(safe-area-inset-bottom));
+      padding: 8px 14px calc(10px + env(safe-area-inset-bottom));
       display: flex;
       flex-direction: column;
-      gap: 6px;
+      gap: 8px;
     }
 
     .quick-keys {
       display: flex;
       gap: 6px;
       overflow-x: auto;
-      scrollbar-width: none;
       padding-bottom: 2px;
+      scrollbar-width: none;
+      -webkit-overflow-scrolling: touch;
     }
+
     .quick-keys::-webkit-scrollbar { display: none; }
 
     .qkey {
+      border: 1px solid var(--border-strong);
       background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 6px;
+      border-radius: var(--radius-sm);
       padding: 6px 11px;
+      min-height: 32px;
+      font-family: var(--font-mono);
       font-size: 12px;
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      white-space: nowrap;
       cursor: pointer;
       flex-shrink: 0;
+      color: var(--fg);
+      transition: background 0.1s ease, border-color 0.1s ease;
     }
-    .qkey:active { background: var(--accent); border-color: var(--accent); color: #fff; }
+
+    .qkey:hover:not(:disabled) {
+      background: var(--surface-hover);
+      border-color: var(--muted-dim);
+    }
+
+    .qkey:active:not(:disabled) {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+    }
+
+    .qkey:disabled {
+      opacity: 0.4;
+      cursor: not-allowed;
+    }
 
     .compose-row {
       display: flex;
-      gap: 6px;
+      gap: 8px;
       align-items: center;
     }
 
     #cmd-input {
       flex: 1;
       min-width: 0;
+      min-height: 40px;
+      padding: 9px 12px;
       background: var(--bg);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 10px 12px;
-      font-size: 15px;
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-md);
+      color: var(--fg-strong);
       outline: none;
+      font-size: 14px;
     }
-    #cmd-input:focus { border-color: var(--accent); }
+
+    #cmd-input:focus {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px var(--accent-soft);
+    }
+
+    #cmd-input:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
 
     #send-btn {
-      padding: 10px 16px;
-      border-radius: 8px;
+      padding: 9px 18px;
       flex-shrink: 0;
     }
 
-    /* Mobile drawer behavior */
+    /* Toast */
+    #toast {
+      position: fixed;
+      right: 16px;
+      bottom: calc(108px + env(safe-area-inset-bottom));
+      max-width: min(360px, calc(100vw - 32px));
+      padding: 10px 14px;
+      border-radius: var(--radius-md);
+      background: var(--surface-elevated);
+      border: 1px solid var(--border-strong);
+      color: var(--fg-strong);
+      font-size: 13px;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+      z-index: 90;
+      pointer-events: none;
+      opacity: 0;
+      transform: translateY(6px);
+      transition: opacity 0.18s ease, transform 0.18s ease;
+    }
+
+    #toast.visible {
+      opacity: 1;
+      transform: translateY(0);
+    }
+
+    #toast.error {
+      border-color: rgba(248, 113, 113, 0.5);
+      background: #2b1a1c;
+      color: #fecaca;
+    }
+
+    /* Mobile drawer */
+    #sidebar-backdrop {
+      display: none;
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.6);
+      backdrop-filter: blur(2px);
+      z-index: 25;
+    }
+
     @media (max-width: 767px) {
       #sidebar {
         position: fixed;
         top: 0;
-        left: 0;
         bottom: 0;
-        width: min(84vw, 310px);
+        left: 0;
+        width: min(86vw, 320px);
         transform: translateX(-100%);
-        transition: transform 0.18s ease-out;
+        transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+        box-shadow: 12px 0 36px rgba(0, 0, 0, 0.5);
       }
+
       body.drawer-open #sidebar { transform: translateX(0); }
       body.drawer-open #sidebar-backdrop { display: block; }
+
+      .topbar { padding-left: 10px; padding-right: 10px; }
+      .term-toolbar { padding-left: 10px; padding-right: 10px; }
+      .input-dock { padding-left: 10px; padding-right: 10px; }
+      .mini-btn { min-height: 34px; padding: 6px 10px; }
+      .qkey { min-height: 36px; padding: 7px 12px; }
+      .ws-toggle-btn, .ws-launch-btn { width: 32px; height: 32px; }
+      .session-card { padding: 10px; }
     }
 
     @media (min-width: 768px) {
       #menu-btn, #close-drawer-btn { display: none; }
     }
+
+    @media (prefers-reduced-motion: reduce) {
+      .boot-spinner, .dot.working, .dot.blocked { animation: none; }
+      #sidebar, #toast, .btn-primary, .session-card { transition: none; }
+    }
   </style>
 </head>
 <body>
+  <div id="boot-screen" role="status" aria-live="polite">
+    <div class="boot-spinner" aria-hidden="true"></div>
+    <div id="boot-msg">Connecting to fastIde…</div>
+    <button id="boot-retry" class="btn-secondary hidden" type="button">Retry</button>
+  </div>
+
   <div id="auth-screen" class="hidden">
     <form class="auth-card" id="auth-form">
-      <h1>fastIde Remote Agents</h1>
-      <p>Enter the 6-digit PIN shown in the fastIde Agents sidebar to connect.</p>
-      <input id="pin-input" class="pin-input" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="one-time-code" placeholder="000000" required />
-      <button type="submit" class="btn-primary">Connect</button>
-      <div id="auth-error" class="auth-error"></div>
+      <div class="auth-brand">
+        <span class="brand-mark" aria-hidden="true">&gt;_</span>
+        <h1>fastIde Remote Web</h1>
+      </div>
+      <p>Enter the 6-digit PIN shown in the fastIde Agents sidebar to connect to your workspaces.</p>
+      <div>
+        <label class="pin-label" for="pin-input">Access PIN</label>
+        <input id="pin-input" class="pin-input" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="one-time-code" placeholder="000000" required />
+      </div>
+      <button id="auth-submit" type="submit" class="btn-primary">Connect</button>
+      <div id="auth-error" class="auth-error" role="alert"></div>
     </form>
   </div>
 
-  <div id="sidebar-backdrop"></div>
+  <div id="sidebar-backdrop" aria-hidden="true"></div>
 
-  <div id="app">
-    <aside id="sidebar">
+  <div id="app" class="hidden">
+    <aside id="sidebar" aria-label="Workspaces and agents">
       <div class="sidebar-header">
-        <span class="sidebar-title">Agents</span>
-        <button id="close-drawer-btn" class="icon-btn" type="button" aria-label="Close menu">✕</button>
+        <div class="sidebar-brand">
+          <span class="brand-mark" aria-hidden="true">&gt;_</span>
+          <span class="sidebar-title">fastIde</span>
+          <span class="sidebar-tag">Remote</span>
+        </div>
+        <button id="close-drawer-btn" class="icon-btn" type="button" aria-label="Close sidebar">✕</button>
       </div>
-      <div class="sidebar-body">
-        <div>
-          <div class="section-label">Workspaces</div>
-          <div id="ws-pills" class="ws-pills"></div>
-        </div>
-        <div>
-          <div class="section-label">Launch</div>
-          <div id="launch-grid" class="launch-grid"></div>
-        </div>
-        <div>
-          <div class="section-label">Active Sessions</div>
-          <div id="agent-list" class="agent-list"></div>
-        </div>
+      <div id="workspace-groups" class="sidebar-body"></div>
+      <div class="sidebar-footer">
+        <span id="sidebar-summary" class="sidebar-summary">0 sessions</span>
+        <button id="logout-btn" class="logout-btn" type="button">Sign out</button>
       </div>
     </aside>
 
     <main id="main">
       <header class="topbar">
-        <button id="menu-btn" class="icon-btn" type="button" aria-label="Open agents">☰</button>
+        <button id="menu-btn" class="icon-btn" type="button" aria-label="Open workspaces" aria-controls="sidebar" aria-expanded="false">☰</button>
         <div class="topbar-title">
-          <span id="active-dot" class="dot idle"></span>
-          <span id="active-name" class="topbar-name">No agent selected</span>
-          <span id="active-badge" class="badge hidden"></span>
+          <span id="active-dot" class="dot idle" aria-hidden="true"></span>
+          <div class="topbar-identity">
+            <div class="topbar-row">
+              <span id="active-name" class="topbar-name">No session selected</span>
+              <span id="active-badge" class="badge hidden"></span>
+            </div>
+            <span id="active-ws" class="topbar-ws hidden"></span>
+          </div>
         </div>
-        <button id="blocked-jump" class="blocked-jump hidden" type="button">Blocked</button>
-        <span id="conn-pill" class="conn-pill">Connecting</span>
+        <button id="blocked-jump" class="blocked-jump hidden" type="button"></button>
+        <span id="conn-pill" class="conn-pill" role="status">Connecting</span>
       </header>
 
-      <div class="term-toolbar">
+      <div class="term-toolbar" role="toolbar" aria-label="Terminal controls">
         <div class="toolbar-group">
-          <button id="wrap-btn" class="mini-btn active" type="button">Wrap</button>
-          <button id="font-dec" class="mini-btn" type="button">A-</button>
-          <button id="font-inc" class="mini-btn" type="button">A+</button>
-          <button id="scroll-up" class="mini-btn" type="button">PgUp</button>
-          <button id="scroll-down" class="mini-btn" type="button">PgDn</button>
+          <button id="wrap-btn" class="mini-btn active" type="button" aria-pressed="true">Wrap</button>
+          <button id="font-dec" class="mini-btn" type="button" aria-label="Decrease font size">A-</button>
+          <span id="font-readout" class="font-readout" aria-live="off">13</span>
+          <button id="font-inc" class="mini-btn" type="button" aria-label="Increase font size">A+</button>
+          <button id="scroll-up" class="mini-btn" type="button" aria-label="Page up">PgUp</button>
+          <button id="scroll-down" class="mini-btn" type="button" aria-label="Page down">PgDn</button>
         </div>
         <div class="toolbar-group">
           <button id="restart-btn" class="mini-btn" type="button">Restart</button>
@@ -567,124 +1199,324 @@
       </div>
 
       <div class="term-wrap-outer">
-        <div id="terminal-view" class="wrap">
-          <div class="term-empty">Waiting for agent session…</div>
+        <div id="terminal-view" class="wrap" role="region" aria-label="Terminal output">
+          <div class="term-empty">Waiting for session…</div>
         </div>
         <button id="jump-bottom" class="hidden" type="button">↓ Bottom</button>
       </div>
 
       <div class="input-dock">
-        <div class="quick-keys">
+        <div class="quick-keys" role="group" aria-label="Quick terminal keys">
           <button class="qkey" data-key="enter" type="button">Enter</button>
           <button class="qkey" data-key="esc" type="button">Esc</button>
           <button class="qkey" data-key="tab" type="button">Tab</button>
+          <button class="qkey" data-key="shift_tab" type="button">⇧Tab</button>
           <button class="qkey" data-key="ctrl_c" type="button">Ctrl+C</button>
-          <button class="qkey" data-key="up" type="button">↑</button>
-          <button class="qkey" data-key="down" type="button">↓</button>
+          <button class="qkey" data-key="ctrl_d" type="button">Ctrl+D</button>
+          <button class="qkey" data-key="up" type="button" aria-label="Arrow up">↑</button>
+          <button class="qkey" data-key="down" type="button" aria-label="Arrow down">↓</button>
+          <button class="qkey" data-key="left" type="button" aria-label="Arrow left">←</button>
+          <button class="qkey" data-key="right" type="button" aria-label="Arrow right">→</button>
           <button class="qkey" data-text="y" data-enter="1" type="button">y</button>
           <button class="qkey" data-text="n" data-enter="1" type="button">n</button>
         </div>
         <form id="compose-form" class="compose-row">
-          <input id="cmd-input" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Send message or command…" />
+          <input id="cmd-input" type="text" aria-label="Send message or command" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Send message or command…" />
           <button id="send-btn" class="btn-primary" type="submit">Send</button>
         </form>
       </div>
     </main>
   </div>
 
+  <div id="toast" role="status" aria-live="polite"></div>
+
   <script>
     (() => {
       const HARNESSES = [
-        ["pi", "Pi"],
-        ["claude", "Claude"],
-        ["codex", "Codex"],
-        ["opencode", "OpenCode"],
-        ["agy", "Agy"],
-        ["shell", "Terminal"]
+        ["pi", "Pi", "AI"],
+        ["claude", "Claude", "AI"],
+        ["codex", "Codex", "AI"],
+        ["opencode", "OpenCode", "AI"],
+        ["agy", "Agy", "AI"],
+        ["shell", "Terminal", ">_"]
       ];
+
+      const STORAGE_KEYS = {
+        fontSize: "fastide.web.fontSize",
+        wrapMode: "fastide.web.wrapMode",
+        collapsedWs: "fastide.web.collapsedWs"
+      };
+
+      function loadNumber(key, fallback, min, max) {
+        try {
+          const v = Number(localStorage.getItem(key));
+          if (Number.isFinite(v) && v >= min && v <= max) return v;
+        } catch (_) {}
+        return fallback;
+      }
+
+      function loadBool(key, fallback) {
+        try {
+          const v = localStorage.getItem(key);
+          if (v === "true") return true;
+          if (v === "false") return false;
+        } catch (_) {}
+        return fallback;
+      }
+
+      function loadIdSet(key) {
+        try {
+          const raw = JSON.parse(localStorage.getItem(key) || "[]");
+          if (Array.isArray(raw)) return new Set(raw);
+        } catch (_) {}
+        return new Set();
+      }
+
+      function saveStorage(key, value) {
+        try { localStorage.setItem(key, value); } catch (_) {}
+      }
 
       let state = { workspaces: [], agents: [], active_workspace_id: null, active_agent_id: null };
       let selectedAgentId = null;
+      let openLaunchWsId = null;
+      let collapsedWorkspaces = loadIdSet(STORAGE_KEYS.collapsedWs);
       let eventSource = null;
-      let fontSize = 13;
-      let wrapMode = true;
+      let fontSize = loadNumber(STORAGE_KEYS.fontSize, 13, 9, 20);
+      let wrapMode = loadBool(STORAGE_KEYS.wrapMode, true);
       let autoFollow = true;
 
+      // Incremental render caches
+      let lastTermAgentId = null;
+      let lastTermRowSigs = [];
+      let lastTermEmptyMsg = null;
+      let lastSidebarSig = null;
+
+      function isShellSession(agent) {
+        return !!agent && (agent.harness_key === "terminal" || agent.harness_key === "shell");
+      }
+
+      // Two-step close confirmation
+      let pendingCloseAgentId = null;
+      let pendingCloseTimer = null;
+
+      // Command input history
+      const cmdHistory = [];
+      let historyIndex = -1;
+      let historyDraft = "";
+
+      // Toast timer
+      let toastTimer = null;
+
       const $ = (id) => document.getElementById(id);
+      const bootScreen = $("boot-screen");
+      const bootMsg = $("boot-msg");
+      const bootRetry = $("boot-retry");
       const authScreen = $("auth-screen");
       const authForm = $("auth-form");
+      const authSubmit = $("auth-submit");
       const pinInput = $("pin-input");
       const authError = $("auth-error");
-      const wsPills = $("ws-pills");
-      const launchGrid = $("launch-grid");
-      const agentList = $("agent-list");
+      const appEl = $("app");
+      const sidebar = $("sidebar");
+      const menuBtn = $("menu-btn");
+      const wsGroupsEl = $("workspace-groups");
+      const sidebarSummary = $("sidebar-summary");
       const activeDot = $("active-dot");
       const activeName = $("active-name");
       const activeBadge = $("active-badge");
+      const activeWs = $("active-ws");
       const blockedJump = $("blocked-jump");
       const connPill = $("conn-pill");
       const termView = $("terminal-view");
       const jumpBottom = $("jump-bottom");
       const cmdInput = $("cmd-input");
+      const sendBtn = $("send-btn");
+      const wrapBtn = $("wrap-btn");
+      const fontReadout = $("font-readout");
+      const scrollUpBtn = $("scroll-up");
+      const scrollDownBtn = $("scroll-down");
+      const restartBtn = $("restart-btn");
+      const closeBtn = $("close-btn");
+      const toastEl = $("toast");
+      const quickKeyBtns = Array.from(document.querySelectorAll(".qkey"));
+
+      const mobileQuery = window.matchMedia("(max-width: 767px)");
+
+      function applyPreferences() {
+        document.documentElement.style.setProperty("--term-font", `${fontSize}px`);
+        fontReadout.textContent = String(fontSize);
+        wrapBtn.classList.toggle("active", wrapMode);
+        wrapBtn.setAttribute("aria-pressed", String(wrapMode));
+        termView.classList.toggle("wrap", wrapMode);
+        termView.classList.toggle("nowrap", !wrapMode);
+      }
+
+      function showToast(message, isError = false) {
+        if (!message) return;
+        toastEl.textContent = message;
+        toastEl.classList.toggle("error", isError);
+        toastEl.classList.add("visible");
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => {
+          toastEl.classList.remove("visible");
+        }, isError ? 3600 : 2200);
+      }
+
+      function syncSidebarInert() {
+        const isMobile = mobileQuery.matches;
+        const open = document.body.classList.contains("drawer-open");
+        sidebar.inert = isMobile && !open;
+        menuBtn.setAttribute("aria-expanded", String(open));
+      }
 
       function setDrawer(open) {
         document.body.classList.toggle("drawer-open", open);
+        syncSidebarInert();
       }
 
-      $("menu-btn").onclick = () => setDrawer(true);
+      mobileQuery.addEventListener("change", () => {
+        if (!mobileQuery.matches) {
+          document.body.classList.remove("drawer-open");
+        }
+        syncSidebarInert();
+      });
+
+      menuBtn.onclick = () => setDrawer(true);
       $("close-drawer-btn").onclick = () => setDrawer(false);
       $("sidebar-backdrop").onclick = () => setDrawer(false);
 
-      // Keep layout sized properly above mobile virtual keyboards.
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") {
+          if (document.body.classList.contains("drawer-open")) {
+            setDrawer(false);
+          } else if (openLaunchWsId != null) {
+            openLaunchWsId = null;
+            renderSidebar();
+          } else if (pendingCloseAgentId != null) {
+            resetCloseConfirm();
+          }
+        }
+      });
+
       if (window.visualViewport) {
         const syncHeight = () => {
-          $("app").style.height = `${window.visualViewport.height}px`;
+          appEl.style.height = `${window.visualViewport.height}px`;
         };
         window.visualViewport.addEventListener("resize", syncHeight);
         syncHeight();
       }
 
+      function showBoot(msg, showRetry = false) {
+        bootMsg.textContent = msg;
+        bootRetry.classList.toggle("hidden", !showRetry);
+        bootScreen.classList.remove("hidden");
+        authScreen.classList.add("hidden");
+        appEl.classList.add("hidden");
+      }
+
       function showAuth(msg) {
-        if (eventSource) { eventSource.close(); eventSource = null; }
+        if (eventSource) {
+          eventSource.close();
+          eventSource = null;
+        }
+        bootScreen.classList.add("hidden");
+        appEl.classList.add("hidden");
         authError.textContent = msg || "";
         authScreen.classList.remove("hidden");
-        setTimeout(() => pinInput.focus(), 50);
+        pinInput.focus();
       }
 
-      function hideAuth() {
+      function showApp() {
+        bootScreen.classList.add("hidden");
         authScreen.classList.add("hidden");
-        authError.textContent = "";
+        appEl.classList.remove("hidden");
+        syncSidebarInert();
       }
 
-      async function apiPost(url, payload) {
-        const res = await fetch(url, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload || {})
-        });
-        if (res.status === 401) {
-          showAuth("Session expired. Enter PIN again.");
+      function resetCloseConfirm() {
+        pendingCloseAgentId = null;
+        clearTimeout(pendingCloseTimer);
+        pendingCloseTimer = null;
+        closeBtn.textContent = "Close";
+        closeBtn.classList.remove("danger-confirm");
+        closeBtn.classList.add("danger");
+      }
+
+      function shortPath(path) {
+        if (!path) return "";
+        const norm = path.replace(/\\/g, "/").replace(/\/+$/, "");
+        const parts = norm.split("/").filter(Boolean);
+        if (parts.length <= 2) return norm;
+        return `…/${parts.slice(-2).join("/")}`;
+      }
+
+      async function apiPost(url, body, opts = {}) {
+        try {
+          const res = await fetch(url, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body)
+          });
+          if (res.status === 401) {
+            showAuth("Session expired. Enter PIN again.");
+            return null;
+          }
+          if (!res.ok) {
+            let errText = `Request failed (${res.status})`;
+            try {
+              const data = await res.json();
+              if (data && data.error) errText = data.error;
+            } catch (_) {}
+            if (!opts.silent) showToast(errText, true);
+            return null;
+          }
+          return res;
+        } catch (_) {
+          if (!opts.silent) showToast("Cannot reach fastIde server", true);
           return null;
         }
-        return res;
       }
 
       authForm.onsubmit = async (e) => {
         e.preventDefault();
         authError.textContent = "";
-        const res = await fetch("/api/auth", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ pin: pinInput.value.trim() })
-        });
-        if (res.ok) {
-          pinInput.value = "";
-          hideAuth();
-          bootstrap();
-        } else {
-          authError.textContent = "Invalid PIN";
-          pinInput.select();
+        authSubmit.disabled = true;
+        try {
+          const res = await fetch("/api/auth", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ pin: pinInput.value.trim() })
+          });
+          if (res.ok) {
+            pinInput.value = "";
+            bootstrap();
+          } else if (res.status === 429) {
+            authError.textContent = "Too many failed attempts. Wait 30 seconds and try again.";
+          } else if (res.status === 503) {
+            authError.textContent = "Server busy (too many connections). Try again shortly.";
+          } else {
+            authError.textContent = "Invalid PIN. Check the fastIde Agents sidebar.";
+            pinInput.select();
+          }
+        } catch (_) {
+          authError.textContent = "Server unreachable. Make sure Remote Web is running.";
+        } finally {
+          authSubmit.disabled = false;
         }
+      };
+
+      bootRetry.onclick = () => bootstrap();
+
+      $("logout-btn").onclick = async () => {
+        try {
+          await fetch("/api/logout", { method: "POST" });
+        } catch (_) {}
+        selectedAgentId = null;
+        openLaunchWsId = null;
+        lastSidebarSig = null;
+        setDrawer(false);
+        resetCloseConfirm();
+        showAuth("");
       };
 
       function currentAgent() {
@@ -699,119 +1531,464 @@
         return state.agents[0] || null;
       }
 
-      function renderLaunchButtons() {
-        launchGrid.innerHTML = "";
-        const wsId = state.active_workspace_id ?? (state.workspaces[0] && state.workspaces[0].id);
-        for (const [key, label] of HARNESSES) {
+      function selectAgent(agent) {
+        if (!agent) return;
+        if (pendingCloseAgentId !== agent.id) resetCloseConfirm();
+        selectedAgentId = agent.id;
+        autoFollow = true;
+        jumpBottom.classList.add("hidden");
+        apiPost(`/api/agents/${agent.id}/action`, { action: "focus" });
+        render();
+        setDrawer(false);
+      }
+
+      function toggleWorkspaceCollapse(wsId) {
+        if (collapsedWorkspaces.has(wsId)) {
+          collapsedWorkspaces.delete(wsId);
+        } else {
+          collapsedWorkspaces.add(wsId);
+        }
+        saveStorage(STORAGE_KEYS.collapsedWs, JSON.stringify(Array.from(collapsedWorkspaces)));
+        renderSidebar();
+      }
+
+      function buildSessionCard(agent, isActive) {
+        const isShell = isShellSession(agent);
+        const card = document.createElement("button");
+        card.type = "button";
+        card.className = "session-card"
+          + (isActive ? " active" : "")
+          + (agent.needs_attention ? " attention" : "");
+        card.setAttribute("aria-current", isActive ? "true" : "false");
+        card.onclick = () => selectAgent(agent);
+
+        const top = document.createElement("div");
+        top.className = "session-card-top";
+
+        const dot = document.createElement("span");
+        dot.className = `dot ${agent.status_key}`;
+        dot.setAttribute("aria-hidden", "true");
+        top.appendChild(dot);
+
+        if (isShell) {
+          const icon = document.createElement("span");
+          icon.className = "session-icon";
+          icon.textContent = ">_";
+          icon.setAttribute("aria-hidden", "true");
+          top.appendChild(icon);
+        }
+
+        const name = document.createElement("span");
+        name.className = "session-name";
+        name.textContent = agent.name;
+        top.appendChild(name);
+
+        const badge = document.createElement("span");
+        badge.className = "badge" + (isShell ? " term" : "");
+        badge.textContent = isShell ? "TERM" : (agent.harness_badge || agent.harness_label);
+        top.appendChild(badge);
+
+        const meta = document.createElement("div");
+        meta.className = "session-meta";
+        const stSpan = document.createElement("span");
+        stSpan.className = `status-text ${agent.status_key}`;
+        stSpan.textContent = agent.status_label;
+        meta.appendChild(stSpan);
+
+        if (!agent.alive) {
+          const dead = document.createElement("span");
+          dead.textContent = "Stopped";
+          meta.appendChild(dead);
+        }
+
+        card.append(top, meta);
+        return card;
+      }
+
+      function buildLaunchTray(ws) {
+        const tray = document.createElement("div");
+        tray.className = "ws-launch-tray";
+
+        const label = document.createElement("div");
+        label.className = "ws-launch-label";
+        label.textContent = `Launch in ${ws.name}`;
+        tray.appendChild(label);
+
+        const grid = document.createElement("div");
+        grid.className = "launch-grid";
+
+        for (const [key, title, tag] of HARNESSES) {
           const btn = document.createElement("button");
           btn.type = "button";
-          btn.className = "pill";
-          btn.textContent = `+ ${label}`;
-          btn.disabled = wsId == null;
+          btn.className = "launch-opt";
+
+          const nameSpan = document.createElement("span");
+          nameSpan.textContent = `+ ${title}`;
+          const tagSpan = document.createElement("span");
+          tagSpan.className = "launch-opt-tag";
+          tagSpan.textContent = tag;
+          btn.append(nameSpan, tagSpan);
+
           btn.onclick = async () => {
-            if (wsId == null) return;
-            await apiPost("/api/agents/launch", { workspace_id: wsId, harness: key });
-            setDrawer(false);
+            openLaunchWsId = null;
+            collapsedWorkspaces.delete(ws.id);
+            saveStorage(STORAGE_KEYS.collapsedWs, JSON.stringify(Array.from(collapsedWorkspaces)));
+            const res = await apiPost("/api/agents/launch", { workspace_id: ws.id, harness: key });
+            if (res) {
+              showToast(`Launched ${title} in ${ws.name}`);
+              setDrawer(false);
+            }
+            renderSidebar();
           };
-          launchGrid.appendChild(btn);
+          grid.appendChild(btn);
         }
+
+        tray.appendChild(grid);
+        return tray;
+      }
+
+      function sidebarSignature(active) {
+        return JSON.stringify({
+          aw: state.active_workspace_id,
+          aa: active ? active.id : null,
+          launch: openLaunchWsId,
+          collapsed: Array.from(collapsedWorkspaces).sort(),
+          ws: state.workspaces.map((w) => [w.id, w.name, w.cwd]),
+          ag: state.agents.map((a) => [
+            a.id,
+            a.workspace_id,
+            a.name,
+            a.harness_key,
+            a.harness_badge,
+            a.status_key,
+            a.status_label,
+            a.needs_attention,
+            a.alive
+          ])
+        });
       }
 
       function renderSidebar() {
-        wsPills.innerHTML = "";
+        const active = currentAgent();
+        const sig = sidebarSignature(active);
+        if (sig === lastSidebarSig) return;
+        lastSidebarSig = sig;
+
+        const prevScroll = wsGroupsEl.scrollTop;
+        wsGroupsEl.innerHTML = "";
+
+        // Bucket sessions by workspace_id while preserving exact stable order
+        const byWs = new Map();
         for (const ws of state.workspaces) {
-          const btn = document.createElement("button");
-          btn.type = "button";
-          btn.className = "pill" + (ws.id === state.active_workspace_id ? " active" : "");
-          btn.textContent = ws.name;
-          btn.onclick = () => apiPost(`/api/workspaces/${ws.id}/select`, {});
-          wsPills.appendChild(btn);
+          byWs.set(ws.id, []);
+        }
+        const orphans = [];
+        for (const agent of state.agents) {
+          if (byWs.has(agent.workspace_id)) {
+            byWs.get(agent.workspace_id).push(agent);
+          } else {
+            orphans.push(agent);
+          }
         }
 
-        renderLaunchButtons();
+        const totalShells = state.agents.filter((a) => isShellSession(a)).length;
+        const totalAgents = state.agents.length - totalShells;
+        sidebarSummary.textContent =
+          `${totalAgents} agent${totalAgents === 1 ? "" : "s"} · ${totalShells} terminal${totalShells === 1 ? "" : "s"}`;
 
-        const active = currentAgent();
-        agentList.innerHTML = "";
-        if (!state.agents.length) {
+        if (!state.workspaces.length && !orphans.length) {
           const empty = document.createElement("div");
           empty.className = "term-empty";
-          empty.textContent = "No active agents.";
-          agentList.appendChild(empty);
+          empty.textContent = "No workspaces open in fastIde.";
+          wsGroupsEl.appendChild(empty);
           return;
         }
 
-        const wsNames = new Map(state.workspaces.map((w) => [w.id, w.name]));
-        for (const agent of state.agents) {
-          const card = document.createElement("button");
-          card.type = "button";
-          card.className = "agent-card" + (active && active.id === agent.id ? " active" : "");
-          card.onclick = () => {
-            selectedAgentId = agent.id;
-            apiPost(`/api/agents/${agent.id}/action`, { action: "focus" });
-            render();
-            setDrawer(false);
+        for (const ws of state.workspaces) {
+          const sessions = byWs.get(ws.id) || [];
+          const agents = sessions.filter((a) => !isShellSession(a));
+          const terminals = sessions.filter((a) => isShellSession(a));
+          const attentionCount = sessions.filter((a) => a.needs_attention).length;
+          const isCollapsed = collapsedWorkspaces.has(ws.id);
+          const isActiveWs = ws.id === state.active_workspace_id;
+          const isLaunchOpen = openLaunchWsId === ws.id;
+
+          const group = document.createElement("section");
+          group.className = "ws-group"
+            + (isActiveWs ? " active-ws" : "")
+            + (isCollapsed ? " collapsed" : "");
+
+          const header = document.createElement("div");
+          header.className = "ws-header";
+
+          const toggleBtn = document.createElement("button");
+          toggleBtn.type = "button";
+          toggleBtn.className = "ws-toggle-btn";
+          toggleBtn.textContent = isCollapsed ? "▸" : "▾";
+          toggleBtn.setAttribute("aria-label", `${isCollapsed ? "Expand" : "Collapse"} ${ws.name}`);
+          toggleBtn.setAttribute("aria-expanded", String(!isCollapsed));
+          toggleBtn.onclick = () => toggleWorkspaceCollapse(ws.id);
+
+          const selectBtn = document.createElement("button");
+          selectBtn.type = "button";
+          selectBtn.className = "ws-select-btn";
+          selectBtn.onclick = () => {
+            if (isCollapsed) {
+              collapsedWorkspaces.delete(ws.id);
+              saveStorage(STORAGE_KEYS.collapsedWs, JSON.stringify(Array.from(collapsedWorkspaces)));
+            }
+            apiPost(`/api/workspaces/${ws.id}/select`, {});
+            renderSidebar();
           };
 
-          const top = document.createElement("div");
-          top.className = "agent-card-top";
-          const dot = document.createElement("span");
-          dot.className = `dot ${agent.status_key}`;
-          const name = document.createElement("span");
-          name.className = "agent-name";
-          name.textContent = agent.name;
-          const badge = document.createElement("span");
-          badge.className = "badge";
-          badge.textContent = agent.harness_badge;
-          top.append(dot, name, badge);
+          const titleRow = document.createElement("div");
+          titleRow.className = "ws-title-row";
+          if (isActiveWs) {
+            const bar = document.createElement("span");
+            bar.className = "ws-active-bar";
+            bar.setAttribute("aria-hidden", "true");
+            titleRow.appendChild(bar);
+          }
+          const wsName = document.createElement("span");
+          wsName.className = "ws-name";
+          wsName.textContent = ws.name;
+          titleRow.appendChild(wsName);
 
-          const meta = document.createElement("div");
-          meta.className = "agent-meta";
-          const wsSpan = document.createElement("span");
-          wsSpan.textContent = wsNames.get(agent.workspace_id) || "";
-          const stSpan = document.createElement("span");
-          stSpan.textContent = agent.status_label;
-          meta.append(wsSpan, stSpan);
+          selectBtn.appendChild(titleRow);
+          if (ws.cwd) {
+            const cwdEl = document.createElement("span");
+            cwdEl.className = "ws-cwd";
+            cwdEl.title = ws.cwd;
+            cwdEl.textContent = shortPath(ws.cwd);
+            selectBtn.appendChild(cwdEl);
+          }
 
-          card.append(top, meta);
-          agentList.appendChild(card);
+          const right = document.createElement("div");
+          right.className = "ws-header-right";
+
+          if (attentionCount > 0) {
+            const att = document.createElement("span");
+            att.className = "ws-attention-pill";
+            att.textContent = `!${attentionCount}`;
+            att.title = `${attentionCount} needing attention`;
+            right.appendChild(att);
+          }
+
+          const count = document.createElement("span");
+          count.className = "ws-count";
+          count.textContent = String(sessions.length);
+          right.appendChild(count);
+
+          const launchBtn = document.createElement("button");
+          launchBtn.type = "button";
+          launchBtn.className = "ws-launch-btn" + (isLaunchOpen ? " open" : "");
+          launchBtn.textContent = isLaunchOpen ? "×" : "+";
+          launchBtn.setAttribute("aria-label", `Launch agent or terminal in ${ws.name}`);
+          launchBtn.setAttribute("aria-expanded", String(isLaunchOpen));
+          launchBtn.onclick = () => {
+            openLaunchWsId = isLaunchOpen ? null : ws.id;
+            renderSidebar();
+          };
+          right.appendChild(launchBtn);
+
+          header.append(toggleBtn, selectBtn, right);
+          group.appendChild(header);
+
+          if (isLaunchOpen) {
+            group.appendChild(buildLaunchTray(ws));
+          }
+
+          const body = document.createElement("div");
+          body.className = "ws-body";
+
+          if (!sessions.length) {
+            const empty = document.createElement("div");
+            empty.className = "ws-empty";
+            const msg = document.createElement("span");
+            msg.textContent = "No open sessions";
+            const cta = document.createElement("button");
+            cta.type = "button";
+            cta.className = "ws-empty-cta";
+            cta.textContent = "+ Launch";
+            cta.onclick = () => {
+              openLaunchWsId = ws.id;
+              renderSidebar();
+            };
+            empty.append(msg, cta);
+            body.appendChild(empty);
+          } else {
+            for (const agent of agents) {
+              body.appendChild(buildSessionCard(agent, !!(active && active.id === agent.id)));
+            }
+            if (terminals.length) {
+              const sub = document.createElement("div");
+              sub.className = "ws-sublabel";
+              sub.textContent = "Terminals";
+              body.appendChild(sub);
+              for (const term of terminals) {
+                body.appendChild(buildSessionCard(term, !!(active && active.id === term.id)));
+              }
+            }
+          }
+
+          group.appendChild(body);
+          wsGroupsEl.appendChild(group);
         }
+
+        if (orphans.length) {
+          const group = document.createElement("section");
+          group.className = "ws-group";
+          const header = document.createElement("div");
+          header.className = "ws-header";
+          const title = document.createElement("span");
+          title.className = "ws-name";
+          title.style.padding = "4px 6px";
+          title.textContent = "Other Sessions";
+          header.appendChild(title);
+          const body = document.createElement("div");
+          body.className = "ws-body";
+          for (const agent of orphans) {
+            body.appendChild(buildSessionCard(agent, !!(active && active.id === agent.id)));
+          }
+          group.append(header, body);
+          wsGroupsEl.appendChild(group);
+        }
+
+        wsGroupsEl.scrollTop = prevScroll;
+      }
+
+      function buildStyledSpan(text, sp, isCursor) {
+        const el = document.createElement("span");
+        el.textContent = text;
+        if (isCursor) {
+          el.className = "term-cursor";
+        } else {
+          if (sp && sp.fg) el.style.color = sp.fg;
+          if (sp && sp.bg) el.style.backgroundColor = sp.bg;
+        }
+        if (sp && sp.b) el.style.fontWeight = "700";
+        if (sp && sp.i) el.style.fontStyle = "italic";
+        if (sp && sp.u) el.style.textDecoration = "underline";
+        return el;
+      }
+
+      function populateTerminalLine(lineEl, spans, cursorCol) {
+        lineEl.textContent = "";
+        const frag = document.createDocumentFragment();
+        const hasCursor = cursorCol != null;
+
+        if (!spans || spans.length === 0) {
+          if (hasCursor) {
+            if (cursorCol > 0) frag.appendChild(document.createTextNode(" ".repeat(cursorCol)));
+            frag.appendChild(buildStyledSpan(" ", null, true));
+          } else {
+            frag.appendChild(document.createTextNode(" "));
+          }
+          lineEl.appendChild(frag);
+          return;
+        }
+
+        let col = 0;
+        let cursorDrawn = false;
+
+        for (const sp of spans) {
+          if (sp.col > col) {
+            const gapLen = sp.col - col;
+            if (hasCursor && !cursorDrawn && cursorCol >= col && cursorCol < sp.col) {
+              const before = cursorCol - col;
+              if (before > 0) frag.appendChild(document.createTextNode(" ".repeat(before)));
+              frag.appendChild(buildStyledSpan(" ", null, true));
+              const after = sp.col - cursorCol - 1;
+              if (after > 0) frag.appendChild(document.createTextNode(" ".repeat(after)));
+              cursorDrawn = true;
+            } else {
+              frag.appendChild(document.createTextNode(" ".repeat(gapLen)));
+            }
+            col = sp.col;
+          }
+
+          const spanEnd = sp.col + sp.cols;
+          if (hasCursor && !cursorDrawn && cursorCol >= sp.col && cursorCol < spanEnd) {
+            const chars = Array.from(sp.t);
+            const idx = Math.min(cursorCol - sp.col, Math.max(0, chars.length - 1));
+            const beforeTxt = chars.slice(0, idx).join("");
+            const curChar = chars[idx] || " ";
+            const afterTxt = chars.slice(idx + 1).join("");
+            if (beforeTxt) frag.appendChild(buildStyledSpan(beforeTxt, sp, false));
+            frag.appendChild(buildStyledSpan(curChar, sp, true));
+            if (afterTxt) frag.appendChild(buildStyledSpan(afterTxt, sp, false));
+            cursorDrawn = true;
+          } else {
+            frag.appendChild(buildStyledSpan(sp.t, sp, false));
+          }
+          col = spanEnd;
+        }
+
+        if (hasCursor && !cursorDrawn) {
+          if (cursorCol > col) {
+            frag.appendChild(document.createTextNode(" ".repeat(cursorCol - col)));
+          }
+          frag.appendChild(buildStyledSpan(" ", null, true));
+        }
+
+        lineEl.appendChild(frag);
+      }
+
+      function rowSignature(spans, cursorCol) {
+        return JSON.stringify(spans || []) + "|" + (cursorCol == null ? "" : cursorCol);
       }
 
       function renderTerminal(agent) {
         if (!agent || !agent.screen) {
-          termView.innerHTML = `<div class="term-empty">${agent ? "No terminal output yet." : "Select or launch an agent."}</div>`;
+          const msg = agent ? "No terminal output yet." : "Select or launch a session from the sidebar.";
+          if (lastTermEmptyMsg !== msg || lastTermAgentId !== (agent ? agent.id : null)) {
+            termView.innerHTML = `<div class="term-empty">${msg}</div>`;
+            lastTermEmptyMsg = msg;
+            lastTermAgentId = agent ? agent.id : null;
+            lastTermRowSigs = [];
+          }
           return;
         }
 
-        const frag = document.createDocumentFragment();
         const rows = agent.screen.rows || [];
-        for (let r = 0; r < rows.length; r++) {
-          const lineEl = document.createElement("div");
-          lineEl.className = "term-line";
-          const spans = rows[r];
-          if (!spans || spans.length === 0) {
-            lineEl.textContent = " ";
-          } else {
-            let cursorCol = 0;
-            for (const sp of spans) {
-              if (sp.col > cursorCol) {
-                lineEl.appendChild(document.createTextNode(" ".repeat(sp.col - cursorCol)));
-              }
-              const sEl = document.createElement("span");
-              sEl.textContent = sp.t;
-              if (sp.fg) sEl.style.color = sp.fg;
-              if (sp.bg) sEl.style.backgroundColor = sp.bg;
-              if (sp.b) sEl.style.fontWeight = "700";
-              if (sp.i) sEl.style.fontStyle = "italic";
-              if (sp.u) sEl.style.textDecoration = "underline";
-              lineEl.appendChild(sEl);
-              cursorCol = sp.col + sp.cols;
-            }
-          }
-          frag.appendChild(lineEl);
+        const cur = agent.alive && Array.isArray(agent.screen.cursor) && agent.screen.cursor.length === 2
+          ? agent.screen.cursor
+          : null;
+
+        const switchedAgent = lastTermAgentId !== agent.id || lastTermEmptyMsg !== null;
+        if (switchedAgent) {
+          termView.innerHTML = "";
+          lastTermRowSigs = [];
+          lastTermAgentId = agent.id;
+          lastTermEmptyMsg = null;
         }
-        termView.innerHTML = "";
-        termView.appendChild(frag);
+
+        // Remove excess lines
+        while (termView.childNodes.length > rows.length) {
+          termView.removeChild(termView.lastChild);
+        }
+        if (lastTermRowSigs.length > rows.length) {
+          lastTermRowSigs.length = rows.length;
+        }
+
+        // Diff and update only changed lines
+        for (let r = 0; r < rows.length; r++) {
+          const spans = rows[r];
+          const cursorCol = cur && cur[0] === r ? cur[1] : null;
+          const sig = rowSignature(spans, cursorCol);
+
+          let lineEl = termView.childNodes[r];
+          if (!lineEl) {
+            lineEl = document.createElement("div");
+            lineEl.className = "term-line";
+            populateTerminalLine(lineEl, spans, cursorCol);
+            termView.appendChild(lineEl);
+            lastTermRowSigs[r] = sig;
+          } else if (lastTermRowSigs[r] !== sig) {
+            populateTerminalLine(lineEl, spans, cursorCol);
+            lastTermRowSigs[r] = sig;
+          }
+        }
 
         if (autoFollow) {
           termView.scrollTop = termView.scrollHeight;
@@ -820,17 +1997,38 @@
 
       function render() {
         const active = currentAgent();
+        const wsMap = new Map(state.workspaces.map((w) => [w.id, w]));
+        const hasActive = !!active;
+
         if (active) {
           selectedAgentId = active.id;
+          const isShell = isShellSession(active);
           activeDot.className = `dot ${active.status_key}`;
           activeName.textContent = active.name;
-          activeBadge.textContent = active.harness_badge;
-          activeBadge.classList.remove("hidden");
+          activeBadge.textContent = isShell ? "TERM" : (active.harness_badge || active.harness_label);
+          activeBadge.className = "badge" + (isShell ? " term" : "");
+          const ws = wsMap.get(active.workspace_id);
+          if (ws) {
+            activeWs.textContent = ws.name;
+            activeWs.classList.remove("hidden");
+          } else {
+            activeWs.classList.add("hidden");
+          }
         } else {
           activeDot.className = "dot idle";
-          activeName.textContent = "No agent selected";
-          activeBadge.classList.add("hidden");
+          activeName.textContent = "No session selected";
+          activeBadge.className = "badge hidden";
+          activeWs.classList.add("hidden");
+          resetCloseConfirm();
         }
+
+        scrollUpBtn.disabled = !hasActive;
+        scrollDownBtn.disabled = !hasActive;
+        restartBtn.disabled = !hasActive;
+        closeBtn.disabled = !hasActive;
+        cmdInput.disabled = !hasActive;
+        sendBtn.disabled = !hasActive;
+        quickKeyBtns.forEach((btn) => { btn.disabled = !hasActive; });
 
         const blocked = state.agents.filter((a) => a.needs_attention);
         if (blocked.length > 0) {
@@ -838,9 +2036,7 @@
           blockedJump.classList.remove("hidden");
           blockedJump.onclick = () => {
             const target = blocked.find((a) => !active || a.id !== active.id) || blocked[0];
-            selectedAgentId = target.id;
-            apiPost(`/api/agents/${target.id}/action`, { action: "focus" });
-            render();
+            selectAgent(target);
           };
         } else {
           blockedJump.classList.add("hidden");
@@ -862,46 +2058,59 @@
         jumpBottom.classList.add("hidden");
       };
 
-      $("wrap-btn").onclick = () => {
+      wrapBtn.onclick = () => {
         wrapMode = !wrapMode;
-        $("wrap-btn").classList.toggle("active", wrapMode);
-        termView.classList.toggle("wrap", wrapMode);
-        termView.classList.toggle("nowrap", !wrapMode);
+        saveStorage(STORAGE_KEYS.wrapMode, String(wrapMode));
+        applyPreferences();
       };
 
       $("font-dec").onclick = () => {
         fontSize = Math.max(9, fontSize - 1);
-        document.documentElement.style.setProperty("--term-font", `${fontSize}px`);
+        saveStorage(STORAGE_KEYS.fontSize, String(fontSize));
+        applyPreferences();
       };
 
       $("font-inc").onclick = () => {
         fontSize = Math.min(20, fontSize + 1);
-        document.documentElement.style.setProperty("--term-font", `${fontSize}px`);
+        saveStorage(STORAGE_KEYS.fontSize, String(fontSize));
+        applyPreferences();
       };
 
-      $("scroll-up").onclick = () => {
+      scrollUpBtn.onclick = () => {
         const a = currentAgent();
         if (a) apiPost(`/api/agents/${a.id}/action`, { action: "scroll", delta: 10 });
       };
 
-      $("scroll-down").onclick = () => {
+      scrollDownBtn.onclick = () => {
         const a = currentAgent();
         if (a) apiPost(`/api/agents/${a.id}/action`, { action: "scroll", delta: -10 });
       };
 
-      $("restart-btn").onclick = () => {
+      restartBtn.onclick = async () => {
         const a = currentAgent();
-        if (a) apiPost(`/api/agents/${a.id}/action`, { action: "restart" });
+        if (!a) return;
+        const res = await apiPost(`/api/agents/${a.id}/action`, { action: "restart" });
+        if (res) showToast(`Restarted ${a.name}`);
       };
 
-      $("close-btn").onclick = () => {
+      closeBtn.onclick = async () => {
         const a = currentAgent();
-        if (a && confirm(`Close ${a.name}?`)) {
-          apiPost(`/api/agents/${a.id}/action`, { action: "close" });
+        if (!a) return;
+        if (pendingCloseAgentId !== a.id) {
+          pendingCloseAgentId = a.id;
+          closeBtn.textContent = "Confirm close?";
+          closeBtn.classList.remove("danger");
+          closeBtn.classList.add("danger-confirm");
+          clearTimeout(pendingCloseTimer);
+          pendingCloseTimer = setTimeout(resetCloseConfirm, 4000);
+          return;
         }
+        resetCloseConfirm();
+        const res = await apiPost(`/api/agents/${a.id}/action`, { action: "close" });
+        if (res) showToast(`Closed ${a.name}`);
       };
 
-      document.querySelectorAll(".qkey").forEach((btn) => {
+      quickKeyBtns.forEach((btn) => {
         btn.onclick = () => {
           const a = currentAgent();
           if (!a) return;
@@ -916,12 +2125,44 @@
         };
       });
 
+      cmdInput.addEventListener("keydown", (e) => {
+        if (e.key === "ArrowUp" && cmdHistory.length > 0) {
+          e.preventDefault();
+          if (historyIndex === -1) {
+            historyDraft = cmdInput.value;
+            historyIndex = cmdHistory.length - 1;
+          } else if (historyIndex > 0) {
+            historyIndex--;
+          }
+          cmdInput.value = cmdHistory[historyIndex];
+          cmdInput.setSelectionRange(cmdInput.value.length, cmdInput.value.length);
+        } else if (e.key === "ArrowDown" && historyIndex !== -1) {
+          e.preventDefault();
+          if (historyIndex < cmdHistory.length - 1) {
+            historyIndex++;
+            cmdInput.value = cmdHistory[historyIndex];
+          } else {
+            historyIndex = -1;
+            cmdInput.value = historyDraft;
+          }
+          cmdInput.setSelectionRange(cmdInput.value.length, cmdInput.value.length);
+        }
+      });
+
       $("compose-form").onsubmit = async (e) => {
         e.preventDefault();
         const a = currentAgent();
         if (!a) return;
         const text = cmdInput.value;
         cmdInput.value = "";
+        historyIndex = -1;
+        historyDraft = "";
+        if (text.trim() && cmdHistory[cmdHistory.length - 1] !== text) {
+          cmdHistory.push(text);
+          if (cmdHistory.length > 50) cmdHistory.shift();
+        }
+        autoFollow = true;
+        jumpBottom.classList.add("hidden");
         await apiPost(`/api/agents/${a.id}/input`, { text, enter: true });
       };
 
@@ -946,12 +2187,16 @@
           connPill.className = "conn-pill reconnecting";
           try {
             const check = await fetch("/api/state");
-            if (check.status === 401) showAuth("");
-          } catch (_) {}
+            if (check.status === 401) showAuth("Session expired. Enter PIN again.");
+          } catch (_) {
+            connPill.textContent = "Offline";
+          }
         };
       }
 
       async function bootstrap() {
+        applyPreferences();
+        showBoot("Connecting to fastIde…", false);
         try {
           const res = await fetch("/api/state");
           if (res.status === 401) {
@@ -960,13 +2205,14 @@
           }
           if (res.ok) {
             state = await res.json();
-            hideAuth();
+            showApp();
             render();
             connectSse();
+            return;
           }
+          showBoot(`Server returned ${res.status}.`, true);
         } catch (_) {
-          connPill.textContent = "Offline";
-          connPill.className = "conn-pill reconnecting";
+          showBoot("Cannot reach fastIde Remote Web server.", true);
         }
       }
 

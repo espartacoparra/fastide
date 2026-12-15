@@ -701,4 +701,15 @@ mod tests {
         );
         assert_eq!(decode_input_bytes(&json!({"key": "unknown"})), None);
     }
+
+    #[test]
+    fn index_html_detects_shell_sessions_with_the_snapshot_harness_key() {
+        let key = workspace::AgentHarness::Shell.as_key();
+        assert_eq!(key, "terminal", "snapshot harness_key for Shell changed");
+        let needle = format!("harness_key === \"{key}\"");
+        assert!(
+            INDEX_HTML.contains(&needle),
+            "index.html must classify shell sessions with harness_key === \"{key}\""
+        );
+    }
 }

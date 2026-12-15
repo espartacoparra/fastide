@@ -147,19 +147,17 @@ pub(super) fn terminal_tab_slots(
         .collect()
 }
 
-/// Order of the sidebar agent list: every running agent, with the active workspace's agents
-/// first. Each group keeps creation order. Plain Terminal (`Shell`) sessions are excluded:
-/// the Agents section lists only sessions that actually run an agent.
+/// Order of the sidebar agent list: every running agent in stable creation order,
+/// regardless of which workspace or agent is currently selected. Plain Terminal (`Shell`)
+/// sessions are excluded: the Agents section lists only sessions that actually run an agent.
 pub(super) fn agent_list_order(
     agents: &[AgentSessionMeta],
-    active_workspace: Option<u64>,
+    _active_workspace: Option<u64>,
 ) -> Vec<&AgentSessionMeta> {
-    let (mut ordered, others): (Vec<&AgentSessionMeta>, Vec<&AgentSessionMeta>) = agents
+    agents
         .iter()
         .filter(|agent| !agent.harness.is_shell())
-        .partition(|agent| Some(agent.workspace_id) == active_workspace);
-    ordered.extend(others);
-    ordered
+        .collect()
 }
 
 /// Name `AgentManagerState::add_agent` gives a new `base` agent in `workspace_id`: `base` when
@@ -1703,7 +1701,7 @@ impl Workbench {
         )
     }
 
-    /// Agent list of every workspace; the active workspace's agents come first.
+    /// Agent list of every workspace in stable creation order.
     fn render_agent_list(&self, cx: &Context<Self>) -> Stateful<Div> {
         let t = &self.theme;
         let agents = agent_list_order(
@@ -2105,7 +2103,7 @@ mod tests {
     }
 
     #[test]
-    fn agent_list_includes_agents_from_every_workspace_active_first() {
+    fn agent_list_keeps_stable_order_across_workspaces() {
         let mut manager = AgentManagerState::new();
         let api = manager.create_workspace("api", PathBuf::from("/proj/api"));
         let front = manager.create_workspace("frontend", PathBuf::from("/proj/frontend"));
@@ -2117,15 +2115,15 @@ mod tests {
         let _terminal = manager.add_agent(api, AgentHarness::Shell, PathBuf::from("/proj/api"));
 
         let ids = |order: Vec<&AgentSessionMeta>| order.iter().map(|a| a.id).collect::<Vec<_>>();
+        // Switching workspaces or agents never reorders the list; creation order is preserved.
         assert_eq!(
             ids(agent_list_order(manager.agents(), Some(api))),
-            vec![pi_api, codex_api, claude_front]
+            vec![pi_api, claude_front, codex_api]
         );
         assert_eq!(
             ids(agent_list_order(manager.agents(), Some(front))),
-            vec![claude_front, pi_api, codex_api]
+            vec![pi_api, claude_front, codex_api]
         );
-        // Without an active workspace every agent is still listed, in creation order.
         assert_eq!(
             ids(agent_list_order(manager.agents(), None)),
             vec![pi_api, claude_front, codex_api]
