@@ -22,7 +22,7 @@ use lsp_client::{
 use syntax::DocumentSymbol;
 use terminal::TerminalSession;
 use theme::Theme;
-use workspace::{AgentManagerState, FileTree, SearchMatch, WorkspaceWatcher};
+use workspace::{AgentHarness, AgentManagerState, FileTree, SearchMatch, WorkspaceWatcher};
 
 use crate::editor::{EditorEvent, EditorView};
 use crate::icons;
@@ -149,6 +149,29 @@ enum ExplorerPrompt {
         workspace_id: u64,
         value: TextInputState,
     },
+    /// Name typed before a new terminal or agent is created in `pending.workspace_id`.
+    NameNewAgent {
+        pending: PendingAgentLaunch,
+        value: TextInputState,
+    },
+    /// Inline rename of an existing terminal or agent.
+    RenameAgent {
+        agent_id: u64,
+        value: TextInputState,
+    },
+    /// Name confirmed before an existing agent restarts; pre-filled with its current name.
+    RestartAgent {
+        agent_id: u64,
+        value: TextInputState,
+    },
+}
+
+/// A terminal or agent launch waiting for its name from the inline prompt.
+#[derive(Debug, Clone)]
+struct PendingAgentLaunch {
+    workspace_id: u64,
+    harness: AgentHarness,
+    cwd: PathBuf,
 }
 
 /// Top-level menu-bar entries, mirroring VS Code's classic menu layout.
@@ -2761,6 +2784,18 @@ impl Workbench {
             self.finish_agent_workspace_rename(workspace_id, value.as_str(), window, cx);
             return;
         }
+        if let ExplorerPrompt::NameNewAgent { pending, value } = prompt {
+            self.finish_agent_launch(pending, value.as_str(), window, cx);
+            return;
+        }
+        if let ExplorerPrompt::RenameAgent { agent_id, value } = prompt {
+            self.finish_agent_rename(agent_id, value.as_str(), window, cx);
+            return;
+        }
+        if let ExplorerPrompt::RestartAgent { agent_id, value } = prompt {
+            self.finish_agent_restart(agent_id, value.as_str(), window, cx);
+            return;
+        }
         let Some(tree) = &mut self.file_tree else {
             return;
         };
@@ -2797,7 +2832,10 @@ impl Workbench {
                 }
             }
             ExplorerPrompt::ImportTheme { .. }
-            | ExplorerPrompt::RenameAgentWorkspace { .. } => unreachable!(),
+            | ExplorerPrompt::RenameAgentWorkspace { .. }
+            | ExplorerPrompt::NameNewAgent { .. }
+            | ExplorerPrompt::RenameAgent { .. }
+            | ExplorerPrompt::RestartAgent { .. } => unreachable!(),
         }
         self.clamp_explorer_scroll();
         if !changed_paths.is_empty() {
@@ -4025,6 +4063,9 @@ impl Workbench {
                         ExplorerPrompt::RenameAgentWorkspace { value, .. } => {
                             ("Workspace name:", value)
                         }
+                        ExplorerPrompt::NameNewAgent { value, .. }
+                        | ExplorerPrompt::RenameAgent { value, .. }
+                        | ExplorerPrompt::RestartAgent { value, .. } => ("Agent name:", value),
                     };
                     content = content.child(
                         div()
@@ -5681,6 +5722,9 @@ fn prompt_value_mut(prompt: &mut ExplorerPrompt) -> &mut TextInputState {
         | ExplorerPrompt::NewFolder { value, .. }
         | ExplorerPrompt::Rename { value, .. }
         | ExplorerPrompt::RenameAgentWorkspace { value, .. }
+        | ExplorerPrompt::NameNewAgent { value, .. }
+        | ExplorerPrompt::RenameAgent { value, .. }
+        | ExplorerPrompt::RestartAgent { value, .. }
         | ExplorerPrompt::ImportTheme { value } => value,
     }
 }

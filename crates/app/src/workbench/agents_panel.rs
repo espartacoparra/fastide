@@ -16,7 +16,9 @@ use workspace::{
 };
 
 use super::text_input::TextInputState;
-use super::{ExplorerPrompt, LeftPanel, PaletteMode, Workbench, TABS_BAR_HEIGHT};
+use super::{
+    ExplorerPrompt, LeftPanel, PaletteMode, PendingAgentLaunch, Workbench, TABS_BAR_HEIGHT,
+};
 use crate::icons;
 use crate::theme::hsla;
 
@@ -115,44 +117,68 @@ pub(super) fn truncate_middle(text: &str, max_chars: usize) -> String {
     }
 }
 
-/// Terminal slots the terminal tab bar lists for workspace `workspace_id`: the live slots of its
-/// own agents plus standalone terminals (slots no agent owns). Slots owned by another workspace's
-/// agent are hidden. Returns `None` when the workspace has no live session, so the tab bar keeps
-/// listing every terminal.
-pub(super) fn workspace_terminal_slots(
+/// Terminal slots the terminal tab bar lists, in slot order. With an active workspace: the slots
+/// bound to that workspace's agents. Without one: the standalone terminals no agent owns.
+pub(super) fn terminal_tab_slots(
     agent_terminals: &HashMap<u64, usize>,
     agents: &[AgentSessionMeta],
-    workspace_id: u64,
+    active_workspace: Option<u64>,
     terminal_count: usize,
-) -> Option<Vec<usize>> {
-    let workspace_of = |agent_id: u64| {
+) -> Vec<usize> {
+    let owner_workspace = |slot: usize| -> Option<u64> {
+        let agent_id = agent_terminals
+            .iter()
+            .find(|(_, bound)| **bound == slot)
+            .map(|(id, _)| *id)?;
         agents
             .iter()
             .find(|agent| agent.id == agent_id)
             .map(|agent| agent.workspace_id)
     };
-    let has_live_session = agent_terminals.iter().any(|(agent_id, slot)| {
-        *slot < terminal_count && workspace_of(*agent_id) == Some(workspace_id)
-    });
-    if !has_live_session {
-        return None;
-    }
-    let visible = (0..terminal_count)
-        .filter(|slot| {
-            let owner = agent_terminals
-                .iter()
-                .find(|(_, bound)| **bound == *slot)
-                .map(|(agent_id, _)| *agent_id);
-            owner
-                .and_then(workspace_of)
-                .is_none_or(|owner_ws| owner_ws == workspace_id)
+    (0..terminal_count)
+        .filter(|&slot| match active_workspace {
+            Some(workspace_id) => owner_workspace(slot) == Some(workspace_id),
+            None => !agent_terminals.values().any(|bound| *bound == slot),
         })
-        .collect();
-    Some(visible)
+        .collect()
 }
 
-/// Trimmed workspace name typed by the user, or `None` when nothing is left.
-pub(super) fn validated_workspace_name(input: &str) -> Option<String> {
+/// Order of the sidebar agent list: every agent, with the active workspace's agents first. Each
+/// group keeps creation order.
+pub(super) fn agent_list_order(
+    agents: &[AgentSessionMeta],
+    active_workspace: Option<u64>,
+) -> Vec<&AgentSessionMeta> {
+    let (mut ordered, others): (Vec<&AgentSessionMeta>, Vec<&AgentSessionMeta>) = agents
+        .iter()
+        .partition(|agent| Some(agent.workspace_id) == active_workspace);
+    ordered.extend(others);
+    ordered
+}
+
+/// Name `AgentManagerState::add_agent` gives a new `base` agent in `workspace_id`: `base` when
+/// free there, otherwise the first free `base #n` with n >= 2.
+pub(super) fn default_agent_name(
+    agents: &[AgentSessionMeta],
+    workspace_id: u64,
+    base: &str,
+) -> String {
+    let taken = |name: &str| {
+        agents
+            .iter()
+            .any(|a| a.workspace_id == workspace_id && a.name == name)
+    };
+    if !taken(base) {
+        return base.to_owned();
+    }
+    (2..)
+        .map(|n| format!("{base} #{n}"))
+        .find(|candidate| !taken(candidate))
+        .unwrap_or_else(|| base.to_owned())
+}
+
+/// Trimmed name typed by the user, or `None` when nothing is left.
+pub(super) fn validated_display_name(input: &str) -> Option<String> {
     let trimmed = input.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
@@ -164,11 +190,26 @@ pub(super) fn rename_agent_workspace_to(
     id: u64,
     input: &str,
 ) -> Result<String, &'static str> {
-    let name = validated_workspace_name(input).ok_or("Workspace name cannot be empty")?;
+    let name = validated_display_name(input).ok_or("Workspace name cannot be empty")?;
     if manager.rename_workspace(id, name.clone()) {
         Ok(name)
     } else {
         Err("Workspace no longer exists")
+    }
+}
+
+/// Renames agent `id` to the trimmed `input`. Returns the stored name, or the reason it was
+/// rejected.
+pub(super) fn rename_agent_to(
+    manager: &mut AgentManagerState,
+    id: u64,
+    input: &str,
+) -> Result<String, &'static str> {
+    let name = validated_display_name(input).ok_or("Agent name cannot be empty")?;
+    if manager.rename_agent(id, name.clone()) {
+        Ok(name)
+    } else {
+        Err("Agent no longer exists")
     }
 }
 
@@ -385,9 +426,30 @@ impl Workbench {
         cx.notify();
     }
 
-    /// Quick Launch chip: adds an agent to the active workspace, starts it in a new terminal
-    /// tab, and focuses that tab immediately.
-    pub(super) fn launch_agent(
+    /// Current name of agent `agent_id`.
+    fn agent_name(&self, agent_id: u64) -> Option<String> {
+        self.agent_manager
+            .agents()
+            .iter()
+            .find(|agent| agent.id == agent_id)
+            .map(|agent| agent.name.clone())
+    }
+
+    /// Stores `input` as the name of agent `agent_id` when it is non-blank and differs from the
+    /// current name. Returns `true` when the name changed.
+    fn apply_typed_agent_name(&mut self, agent_id: u64, input: &str) -> bool {
+        let Some(name) = validated_display_name(input) else {
+            return false;
+        };
+        if self.agent_name(agent_id).as_deref() == Some(name.as_str()) {
+            return false;
+        }
+        self.agent_manager.rename_agent(agent_id, name)
+    }
+
+    /// Opens the inline naming prompt for a new `harness` terminal or agent in the active
+    /// workspace, pre-filled with the name it would get. Enter starts it; Escape cancels.
+    pub(super) fn begin_agent_launch(
         &mut self,
         harness: AgentHarness,
         window: &mut Window,
@@ -398,15 +460,122 @@ impl Workbench {
             cx.notify();
             return;
         };
-        let agent_id = self.agent_manager.add_agent(workspace_id, harness, cwd.clone());
+        let default_name =
+            default_agent_name(self.agent_manager.agents(), workspace_id, harness.label());
+        let mut value = TextInputState::from_text(default_name);
+        value.select_all();
+        self.palette_open = false;
+        self.explorer_prompt = Some(ExplorerPrompt::NameNewAgent {
+            pending: PendingAgentLaunch {
+                workspace_id,
+                harness,
+                cwd,
+            },
+            value,
+        });
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    /// Enter in the naming prompt: registers the agent in its workspace, applies the typed name
+    /// (blank keeps the default), then spawns its PTY in a new tab and focuses it.
+    pub(super) fn finish_agent_launch(
+        &mut self,
+        pending: PendingAgentLaunch,
+        input: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let PendingAgentLaunch {
+            workspace_id,
+            harness,
+            cwd,
+        } = pending;
+        let agent_id = self
+            .agent_manager
+            .add_agent(workspace_id, harness, cwd.clone());
+        if agent_id == 0 {
+            self.notice = Some("Agent workspace no longer exists".to_owned());
+            cx.notify();
+            return;
+        }
+        self.apply_typed_agent_name(agent_id, input);
         let Some(slot) = self.spawn_agent_session(agent_id, harness, &cwd, window) else {
             self.agent_manager.remove_agent(agent_id);
             cx.notify();
             return;
         };
-        self.notice = Some(format!("Launched {}", harness.label()));
+        let name = self.agent_name(agent_id).unwrap_or_else(|| harness.label().to_owned());
+        self.notice = Some(format!("Launched {name}"));
         self.save_session(cx);
         self.focus_terminal_slot(slot, window, cx);
+    }
+
+    /// Pencil button on an agent row: opens the inline rename prompt in that row.
+    pub(super) fn start_agent_rename(
+        &mut self,
+        agent_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(name) = self.agent_name(agent_id) else {
+            return;
+        };
+        let mut value = TextInputState::from_text(name);
+        value.select_all();
+        self.palette_open = false;
+        self.explorer_prompt = Some(ExplorerPrompt::RenameAgent { agent_id, value });
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    /// Enter in the rename prompt: stores the new name or reports why it was rejected.
+    pub(super) fn finish_agent_rename(
+        &mut self,
+        agent_id: u64,
+        input: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.notice = Some(match rename_agent_to(&mut self.agent_manager, agent_id, input) {
+            Ok(name) => format!("Renamed agent to {name}"),
+            Err(message) => message.to_owned(),
+        });
+        self.save_session(cx);
+        self.focus_active_editor(window, cx);
+        cx.notify();
+    }
+
+    /// Restart button on an agent row: opens the inline prompt pre-filled with the current name.
+    pub(super) fn start_agent_restart(
+        &mut self,
+        agent_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(name) = self.agent_name(agent_id) else {
+            return;
+        };
+        let mut value = TextInputState::from_text(name);
+        value.select_all();
+        self.palette_open = false;
+        self.explorer_prompt = Some(ExplorerPrompt::RestartAgent { agent_id, value });
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    /// Enter in the restart prompt: applies a changed name, then restarts the agent.
+    pub(super) fn finish_agent_restart(
+        &mut self,
+        agent_id: u64,
+        input: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.apply_typed_agent_name(agent_id, input) {
+            self.save_session(cx);
+        }
+        self.restart_agent(agent_id, window, cx);
     }
 
     /// Restart button: re-spawns the same harness in the same tab, keeping the agent id.
@@ -756,6 +925,26 @@ impl Workbench {
             );
         }
 
+        strip = strip.child(
+            div()
+                .id("agent-tab-new")
+                .h_full()
+                .flex_shrink_0()
+                .px(px(10.0))
+                .flex()
+                .items_center()
+                .cursor(CursorStyle::PointingHand)
+                .text_color(hsla(t.sidebar_fg))
+                .hover(|s| s.bg(hsla(t.current_line_bg)).text_color(hsla(t.tab_active_fg)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _e, w, cx| {
+                        this.begin_agent_launch(AgentHarness::Shell, w, cx)
+                    }),
+                )
+                .child(icons::icon(icons::ADD, 12.0)),
+        );
+
         div()
             .h(px(TABS_BAR_HEIGHT))
             .w_full()
@@ -840,6 +1029,9 @@ impl Workbench {
             .child(header)
             .child(self.render_agent_workspaces(cx))
             .child(self.render_quick_launch(cx));
+        if let Some(prompt) = self.render_new_agent_prompt() {
+            section = section.child(prompt);
+        }
         if counts.blocked > 0 {
             section = section.child(self.render_blocked_jump(counts.blocked, cx));
         }
@@ -1055,7 +1247,7 @@ impl Workbench {
                     .hover(|s| s.bg(hsla(t.palette_selected_bg)))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _e, w, cx| this.launch_agent(harness, w, cx)),
+                        cx.listener(move |this, _e, w, cx| this.begin_agent_launch(harness, w, cx)),
                     )
                     .child(format!("+ {}", harness.label())),
             );
@@ -1107,14 +1299,78 @@ impl Workbench {
             .child(format!("{blocked} blocked →"))
     }
 
-    /// Agent list of the active workspace.
+    /// Inline name editor for `agent_id` while its rename or restart prompt is open.
+    fn agent_name_prompt(&self, agent_id: u64) -> Option<&TextInputState> {
+        match &self.explorer_prompt {
+            Some(ExplorerPrompt::RenameAgent { agent_id: id, value })
+            | Some(ExplorerPrompt::RestartAgent { agent_id: id, value })
+                if *id == agent_id =>
+            {
+                Some(value)
+            }
+            _ => None,
+        }
+    }
+
+    /// Naming prompt for a terminal or agent waiting to start; `None` otherwise.
+    fn render_new_agent_prompt(&self) -> Option<Div> {
+        let Some(ExplorerPrompt::NameNewAgent { pending, value }) = &self.explorer_prompt else {
+            return None;
+        };
+        let t = &self.theme;
+        Some(
+            div()
+                .mx(px(10.0))
+                .my(px(6.0))
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(hsla(t.muted_fg))
+                        .child(format!(
+                            "Name the new {} · Enter to start · Esc to cancel",
+                            pending.harness.label()
+                        )),
+                )
+                .child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .flex()
+                        .items_center()
+                        .bg(hsla(t.palette_input_bg))
+                        .border_1()
+                        .border_color(hsla(t.tab_active_top_border))
+                        .text_size(px(12.0))
+                        .text_color(hsla(t.editor_fg))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .child(value.render_inline(
+                                    true,
+                                    "",
+                                    hsla(t.editor_fg),
+                                    hsla(t.muted_fg),
+                                    hsla(t.selection_bg),
+                                    hsla(t.editor_fg),
+                                )),
+                        ),
+                ),
+        )
+    }
+
+    /// Agent list of every workspace; the active workspace's agents come first.
     fn render_agent_list(&self, cx: &Context<Self>) -> Stateful<Div> {
         let t = &self.theme;
-        let agents: Vec<&AgentSessionMeta> = self
-            .agent_manager
-            .active_workspace_id()
-            .map(|id| self.agent_manager.workspace_agents(id))
-            .unwrap_or_default();
+        let agents = agent_list_order(
+            self.agent_manager.agents(),
+            self.agent_manager.active_workspace_id(),
+        );
 
         let mut list = div()
             .id("agents-list")
@@ -1140,24 +1396,65 @@ impl Workbench {
                     .py(px(8.0))
                     .text_size(px(11.0))
                     .text_color(hsla(t.muted_fg))
-                    .child("No agents in this workspace. Pick a harness above."),
+                    .child("No agents yet. Pick a harness above."),
             );
         }
         for (idx, agent) in agents.into_iter().enumerate() {
-            list = list.child(self.render_agent_row(idx, agent, cx));
+            let workspace_name = self
+                .agent_manager
+                .workspaces()
+                .iter()
+                .find(|ws| ws.id == agent.workspace_id)
+                .map(|ws| ws.name.clone())
+                .unwrap_or_else(|| "?".to_owned());
+            list = list.child(self.render_agent_row(idx, agent, &workspace_name, cx));
         }
         list
     }
 
-    /// One agent: status dot, harness badge, name, status label, cwd, and Restart / Close buttons.
-    /// Clicking the row focuses the agent's terminal.
-    fn render_agent_row(&self, idx: usize, agent: &AgentSessionMeta, cx: &Context<Self>) -> Stateful<Div> {
+    /// One agent: status dot, workspace and harness badges, name, status label, cwd, and
+    /// rename / Restart / Close buttons. Clicking the row focuses the agent, switching to its
+    /// workspace first when needed.
+    fn render_agent_row(
+        &self,
+        idx: usize,
+        agent: &AgentSessionMeta,
+        workspace_name: &str,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
         let t = &self.theme;
         let selected = self.agent_manager.active_agent_id() == Some(agent.id);
         let color = status_color(agent.status, hsla(t.muted_fg));
         let agent_id = agent.id;
+        let rename_id = agent.id;
         let restart_id = agent.id;
         let close_id = agent.id;
+
+        let name_slot = match self.agent_name_prompt(agent.id) {
+            Some(value) => div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(12.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|_this, _e, _w, cx| cx.stop_propagation()),
+                )
+                .child(value.render_inline(
+                    true,
+                    "",
+                    hsla(t.tab_active_fg),
+                    hsla(t.muted_fg),
+                    hsla(t.selection_bg),
+                    hsla(t.tab_active_fg),
+                )),
+            None => div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .text_size(px(12.0))
+                .text_color(hsla(t.tab_active_fg))
+                .child(agent.name.clone()),
+        };
 
         div()
             .id(("agent-row", idx))
@@ -1200,18 +1497,19 @@ impl Workbench {
                             .px(px(4.0))
                             .bg(hsla(t.palette_input_bg))
                             .text_size(px(10.0))
-                            .text_color(hsla(t.tab_active_fg))
-                            .child(agent.harness.short_badge()),
+                            .text_color(hsla(t.muted_fg))
+                            .child(truncate_middle(workspace_name, 14)),
                     )
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .text_size(px(12.0))
+                            .flex_shrink_0()
+                            .px(px(4.0))
+                            .bg(hsla(t.palette_input_bg))
+                            .text_size(px(10.0))
                             .text_color(hsla(t.tab_active_fg))
-                            .child(agent.name.clone()),
+                            .child(agent.harness.short_badge()),
                     )
+                    .child(name_slot)
                     .child(
                         div()
                             .flex_shrink_0()
@@ -1248,6 +1546,22 @@ impl Workbench {
                             .gap(px(4.0))
                             .child(
                                 div()
+                                    .id(("agent-rename", idx))
+                                    .px(px(3.0))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .text_color(hsla(t.sidebar_fg))
+                                    .hover(|s| s.text_color(hsla(t.tab_active_fg)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _e, w, cx| {
+                                            cx.stop_propagation();
+                                            this.start_agent_rename(rename_id, w, cx);
+                                        }),
+                                    )
+                                    .child(icons::icon(icons::EDIT, 11.0)),
+                            )
+                            .child(
+                                div()
                                     .id(("agent-restart", idx))
                                     .px(px(3.0))
                                     .cursor(CursorStyle::PointingHand)
@@ -1257,7 +1571,7 @@ impl Workbench {
                                         MouseButton::Left,
                                         cx.listener(move |this, _e, w, cx| {
                                             cx.stop_propagation();
-                                            this.restart_agent(restart_id, w, cx);
+                                            this.start_agent_restart(restart_id, w, cx);
                                         }),
                                     )
                                     .child(icons::icon(icons::REFRESH, 11.0)),
@@ -1364,39 +1678,103 @@ mod tests {
     }
 
     #[test]
-    fn workspace_tab_scope_lists_own_terminals_and_standalone_ones_only() {
-        // Slot 1 and 3 belong to workspace 1's agents, slot 2 to workspace 2's, 0 and 4 are standalone.
+    fn terminal_tabs_show_only_the_active_workspace_agents() {
+        // Slots 1 and 3 belong to workspace 1's agents, slot 2 to workspace 2's, 0 and 4 are standalone.
         let agents = vec![agent(10, 1), agent(11, 1), agent(20, 2)];
         let slots = HashMap::from([(10, 1), (20, 2), (11, 3)]);
+        assert_eq!(terminal_tab_slots(&slots, &agents, Some(1), 5), vec![1, 3]);
+        assert_eq!(terminal_tab_slots(&slots, &agents, Some(2), 5), vec![2]);
+        // A workspace with no agents lists no terminals, not even the standalone ones.
+        assert!(terminal_tab_slots(&slots, &agents, Some(9), 5).is_empty());
+    }
+
+    #[test]
+    fn terminal_tabs_without_an_active_workspace_show_standalone_terminals() {
+        let agents = vec![agent(10, 1)];
+        let slots = HashMap::from([(10, 1)]);
+        assert_eq!(terminal_tab_slots(&slots, &agents, None, 3), vec![0, 2]);
+    }
+
+    #[test]
+    fn terminal_tabs_skip_slots_past_the_end_of_the_terminal_list() {
+        let agents = vec![agent(10, 1)];
+        let stale = HashMap::from([(10, 5)]);
+        assert!(terminal_tab_slots(&stale, &agents, Some(1), 2).is_empty());
+    }
+
+    #[test]
+    fn agent_list_includes_agents_from_every_workspace_active_first() {
+        let mut manager = AgentManagerState::new();
+        let api = manager.create_workspace("api", PathBuf::from("/proj/api"));
+        let front = manager.create_workspace("frontend", PathBuf::from("/proj/frontend"));
+        let pi_api = manager.add_agent(api, AgentHarness::Pi, PathBuf::from("/proj/api"));
+        let claude_front =
+            manager.add_agent(front, AgentHarness::Claude, PathBuf::from("/proj/frontend"));
+        let codex_api = manager.add_agent(api, AgentHarness::Codex, PathBuf::from("/proj/api"));
+
+        let ids = |order: Vec<&AgentSessionMeta>| order.iter().map(|a| a.id).collect::<Vec<_>>();
         assert_eq!(
-            workspace_terminal_slots(&slots, &agents, 1, 5),
-            Some(vec![0, 1, 3, 4])
+            ids(agent_list_order(manager.agents(), Some(api))),
+            vec![pi_api, codex_api, claude_front]
         );
         assert_eq!(
-            workspace_terminal_slots(&slots, &agents, 2, 5),
-            Some(vec![0, 2, 4])
+            ids(agent_list_order(manager.agents(), Some(front))),
+            vec![claude_front, pi_api, codex_api]
+        );
+        // Without an active workspace every agent is still listed, in creation order.
+        assert_eq!(
+            ids(agent_list_order(manager.agents(), None)),
+            vec![pi_api, claude_front, codex_api]
         );
     }
 
     #[test]
-    fn workspace_without_a_live_session_keeps_every_terminal_visible() {
-        let agents = vec![agent(10, 1), agent(20, 2)];
-        // Workspace 1 has no session; workspace 2's agent is in a live slot.
-        let slots = HashMap::from([(20, 1)]);
-        assert_eq!(workspace_terminal_slots(&slots, &agents, 1, 2), None);
-        // A slot past the end of the terminal list is not live.
-        let stale = HashMap::from([(10, 5)]);
-        assert_eq!(workspace_terminal_slots(&stale, &agents, 1, 2), None);
+    fn default_agent_name_matches_what_add_agent_assigns() {
+        let mut manager = AgentManagerState::new();
+        let api = manager.create_workspace("api", PathBuf::from("/proj/api"));
+        let front = manager.create_workspace("frontend", PathBuf::from("/proj/frontend"));
+        assert_eq!(default_agent_name(manager.agents(), api, "Pi"), "Pi");
+        let first = manager.add_agent(api, AgentHarness::Pi, PathBuf::from("/proj/api"));
+        assert_eq!(manager.agents()[0].id, first);
+        assert_eq!(manager.agents()[0].name, "Pi");
+        // The next Pi in the same workspace is numbered; other workspaces start again at "Pi".
+        assert_eq!(default_agent_name(manager.agents(), api, "Pi"), "Pi #2");
+        assert_eq!(default_agent_name(manager.agents(), front, "Pi"), "Pi");
+        manager.add_agent(api, AgentHarness::Pi, PathBuf::from("/proj/api"));
+        assert_eq!(manager.agents()[1].name, "Pi #2");
+        assert_eq!(default_agent_name(manager.agents(), api, "Pi"), "Pi #3");
+    }
+
+    #[test]
+    fn renaming_an_agent_stores_the_trimmed_name_and_keeps_it_on_rejected_input() {
+        let mut manager = AgentManagerState::new();
+        let api = manager.create_workspace("api", PathBuf::from("/proj/api"));
+        let id = manager.add_agent(api, AgentHarness::Pi, PathBuf::from("/proj/api"));
+        assert_eq!(
+            rename_agent_to(&mut manager, id, "  Backend fixer  "),
+            Ok("Backend fixer".to_owned())
+        );
+        assert_eq!(manager.agents()[0].name, "Backend fixer");
+        assert_eq!(
+            rename_agent_to(&mut manager, id, "   "),
+            Err("Agent name cannot be empty")
+        );
+        assert_eq!(manager.agents()[0].name, "Backend fixer");
+        assert_eq!(
+            rename_agent_to(&mut manager, 999, "Other"),
+            Err("Agent no longer exists")
+        );
+        assert_eq!(manager.agents()[0].name, "Backend fixer");
     }
 
     #[test]
     fn workspace_names_are_trimmed_and_blank_names_are_rejected() {
         assert_eq!(
-            validated_workspace_name("  backend  "),
+            validated_display_name("  backend  "),
             Some("backend".to_owned())
         );
-        assert_eq!(validated_workspace_name("   "), None);
-        assert_eq!(validated_workspace_name(""), None);
+        assert_eq!(validated_display_name("   "), None);
+        assert_eq!(validated_display_name(""), None);
     }
 
     #[test]

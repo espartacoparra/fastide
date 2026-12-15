@@ -15,9 +15,7 @@ use gpui::{
 use terminal::{MouseButtonCode, MouseEventKind, MouseModifiers, TermScreen, TerminalSession};
 use workspace::AgentHarness;
 
-use super::agents_panel::{
-    shift_agent_terminals_after_removal, truncate_middle, workspace_terminal_slots,
-};
+use super::agents_panel::{shift_agent_terminals_after_removal, terminal_tab_slots, truncate_middle};
 use super::{InputFocus, Workbench, ACTIVITY_BAR_WIDTH};
 use crate::editor::EditorView;
 use crate::icons;
@@ -460,7 +458,7 @@ impl Workbench {
     /// terminal when no workspace is active.
     pub(super) fn open_terminal_from_header(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.agent_manager.active_workspace_id().is_some() {
-            self.launch_agent(AgentHarness::Shell, window, cx);
+            self.begin_agent_launch(AgentHarness::Shell, window, cx);
         } else {
             self.spawn_terminal_tab(window, cx);
         }
@@ -747,20 +745,19 @@ impl Workbench {
         let t = &self.theme;
         let focused = self.input_focus == InputFocus::Terminal;
 
-        // With a live session in the active workspace, the tab bar shows only that workspace's
-        // terminals plus standalone ones, labelled with the workspace name.
-        let (visible_slots, workspace_badge) = match self.agent_manager.active_workspace() {
-            Some(ws) => match workspace_terminal_slots(
-                &self.agent_terminals,
-                self.agent_manager.agents(),
-                ws.id,
-                self.terminals.len(),
-            ) {
-                Some(slots) => (slots, Some(ws.name.clone())),
-                None => ((0..self.terminals.len()).collect(), None),
-            },
-            None => ((0..self.terminals.len()).collect(), None),
-        };
+        // The tab bar lists only the active workspace's terminals and agents, labelled with its
+        // name. Without an active workspace it lists the standalone terminals.
+        let active_ws = self
+            .agent_manager
+            .active_workspace()
+            .map(|ws| (ws.id, ws.name.clone()));
+        let visible_slots = terminal_tab_slots(
+            &self.agent_terminals,
+            self.agent_manager.agents(),
+            active_ws.as_ref().map(|(id, _)| *id),
+            self.terminals.len(),
+        );
+        let workspace_badge = active_ws.map(|(_, name)| name);
 
         let mut tabs = div().flex().items_center().gap(px(2.0));
         if let Some(name) = &workspace_badge {

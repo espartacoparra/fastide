@@ -243,7 +243,7 @@ pub enum AgentsSidebarHit {
     NewWorkspace,
     /// Index into `AgentManagerState::workspaces()`.
     Workspace(usize),
-    /// Index into the active workspace's agent list.
+    /// Index into `TuiApp::agent_list`.
     Agent(usize),
     None,
 }
@@ -291,7 +291,7 @@ pub fn agents_sidebar_hit(app: &TuiApp, rel_row: usize, rel_col: usize) -> Agent
         };
     }
     match agents_row_to_index(app, rel_row) {
-        Some(idx) if idx < app.active_workspace_agents().len() => AgentsSidebarHit::Agent(idx),
+        Some(idx) if idx < app.agent_list().len() => AgentsSidebarHit::Agent(idx),
         _ => AgentsSidebarHit::None,
     }
 }
@@ -318,12 +318,15 @@ pub struct TerminalTabItem {
 
 const TERMINAL_NEW_LABEL: &str = " [+] ";
 
-/// Terminal-header tabs for the active workspace: `[Shell]`, one tab per agent, then the
-/// `[+]` chip that starts a new Terminal. Laid out in `avail_w` columns; the chip keeps its
-/// place at the end even when agent tabs are dropped for width. The renderer and the click
-/// hit-test both use this list.
+/// Terminal-header tabs. With an active workspace: one tab per agent of that workspace only,
+/// then the `[+]` chip that starts a new Terminal. Without one: `[Shell]` and the `[+]` chip.
+/// Laid out in `avail_w` columns; the chip keeps its place at the end even when agent tabs
+/// are dropped for width. The renderer and the click hit-test both use this list.
 pub fn terminal_tab_items(app: &TuiApp, avail_w: usize) -> Vec<TerminalTabItem> {
-    let mut candidates = vec![(TerminalTabHit::Shell, " [Shell] ".to_string(), None)];
+    let mut candidates = Vec::new();
+    if app.agent_manager.active_workspace_id().is_none() {
+        candidates.push((TerminalTabHit::Shell, " [Shell] ".to_string(), None));
+    }
     for agent in app.active_workspace_agents() {
         candidates.push((
             TerminalTabHit::Agent(agent.id),
@@ -422,6 +425,14 @@ pub enum ExplorerPromptKind {
     Rename { target: PathBuf },
     /// Inline rename of an agent workspace, shown in the Agents sidebar.
     RenameAgentWorkspace { workspace_id: u64 },
+    /// Name prompt before a new agent starts; the agent is created on Enter.
+    NameNewAgent {
+        harness: AgentHarness,
+        workspace_id: u64,
+        cwd: PathBuf,
+    },
+    /// Inline rename of an agent, shown in the Agents sidebar.
+    RenameAgent { agent_id: u64 },
 }
 
 #[derive(Debug, Clone)]
@@ -3029,6 +3040,18 @@ impl TuiApp {
                                 self.rename_agent_workspace(workspace_id, &name);
                             }
                         }
+                        ExplorerPromptKind::NameNewAgent {
+                            harness,
+                            workspace_id,
+                            cwd,
+                        } => {
+                            // Sets the focus itself: the new terminal, or the sidebar on failure.
+                            self.create_agent(harness, workspace_id, cwd, &name);
+                            return;
+                        }
+                        ExplorerPromptKind::RenameAgent { agent_id } => {
+                            self.rename_agent_from_prompt(agent_id, &name);
+                        }
                         kind => {
                             if !name.is_empty() {
                                 if let Some(tree) = &mut self.file_tree {
@@ -3045,8 +3068,10 @@ impl TuiApp {
                                         ExplorerPromptKind::Rename { target } => {
                                             tree.rename(&target, &name).map(|_| "Renamed".to_string())
                                         }
-                                        ExplorerPromptKind::RenameAgentWorkspace { .. } => {
-                                            unreachable!("handled by the arm above")
+                                        ExplorerPromptKind::RenameAgentWorkspace { .. }
+                                        | ExplorerPromptKind::NameNewAgent { .. }
+                                        | ExplorerPromptKind::RenameAgent { .. } => {
+                                            unreachable!("handled by the arms above")
                                         }
                                     };
                                     match res {
@@ -3897,19 +3922,28 @@ impl TuiApp {
             .unwrap_or_default()
     }
 
+    /// Every agent across all workspaces: the active workspace's agents first, then the
+    /// rest. Each group keeps creation order. The Agents sidebar list and its selection use it.
+    pub fn agent_list(&self) -> Vec<&AgentSessionMeta> {
+        let active = self.agent_manager.active_workspace_id();
+        let (mut list, rest): (Vec<_>, Vec<_>) = self
+            .agent_manager
+            .agents()
+            .iter()
+            .partition(|agent| Some(agent.workspace_id) == active);
+        list.extend(rest);
+        list
+    }
+
     fn selected_agent_id(&self) -> Option<u64> {
-        self.active_workspace_agents()
+        self.agent_list()
             .get(self.agents_selected)
             .map(|agent| agent.id)
     }
 
-    /// Points the agent list selection at `id` when it is in the active workspace.
+    /// Points the agent list selection at `id`, wherever its workspace is.
     fn select_agent_row(&mut self, id: u64) {
-        if let Some(idx) = self
-            .active_workspace_agents()
-            .iter()
-            .position(|agent| agent.id == id)
-        {
+        if let Some(idx) = self.agent_list().iter().position(|agent| agent.id == id) {
             self.agents_selected = idx;
         }
         self.ensure_agents_selected_visible();
@@ -3950,8 +3984,9 @@ impl TuiApp {
         self.focus = FocusPane::Terminal;
     }
 
-    /// Starts a new PTY for `harness` in the active agent workspace and focuses it.
-    pub fn launch_agent(&mut self, harness: AgentHarness) {
+    /// Launch key, launch chip, `[+]`: opens the name prompt for a new `harness` agent in the
+    /// active agent workspace. Enter creates it (`create_agent`); Esc cancels.
+    pub fn open_new_agent_prompt(&mut self, harness: AgentHarness) {
         let ws_id = match self.agent_manager.active_workspace_id() {
             Some(id) => id,
             None => match self.sync_agent_workspace() {
@@ -3971,22 +4006,79 @@ impl TuiApp {
         else {
             return;
         };
+        let value = self.default_agent_name(ws_id, harness);
+        // The prompt lives in the Agents sidebar, so make sure it is the visible tab.
+        self.focus_agents_sidebar();
+        self.explorer_prompt = Some(ExplorerPrompt {
+            kind: ExplorerPromptKind::NameNewAgent {
+                harness,
+                workspace_id: ws_id,
+                cwd,
+            },
+            value: TextInputState::from_text(value),
+        });
+        self.focus = FocusPane::ExplorerPrompt;
+    }
+
+    /// Default name for a new agent in `ws_id`: the harness label, numbered like `Pi #2` when
+    /// the workspace already has one. Mirrors the numbering `add_agent` applies; the typed
+    /// name is applied afterwards whenever it differs.
+    fn default_agent_name(&self, ws_id: u64, harness: AgentHarness) -> String {
+        let base = harness.label();
+        let taken = |name: &str| {
+            self.agent_manager
+                .workspace_agents(ws_id)
+                .iter()
+                .any(|agent| agent.name == name)
+        };
+        if !taken(base) {
+            return base.to_string();
+        }
+        (2..)
+            .map(|n| format!("{base} #{n}"))
+            .find(|candidate| !taken(candidate))
+            .unwrap_or_else(|| base.to_string())
+    }
+
+    /// Starts a new PTY for `harness` in `ws_id` and focuses it. An empty `typed` name keeps
+    /// the auto-assigned one.
+    fn create_agent(&mut self, harness: AgentHarness, ws_id: u64, cwd: PathBuf, typed: &str) {
         // Spawn before registering: a failed spawn leaves no half-made agent behind.
         let term = match spawn_agent_terminal(harness, &cwd, self.terminal_height.max(4), 80) {
             Ok(term) => term,
             Err(err) => {
                 self.notice = Some(format!("Failed to start {}: {err}", harness.label()));
+                self.focus = FocusPane::Sidebar;
                 return;
             }
         };
         let id = self.agent_manager.add_agent(ws_id, harness, cwd);
+        if id == 0 {
+            self.notice = Some("Agent workspace no longer exists".to_string());
+            self.focus = FocusPane::Sidebar;
+            return;
+        }
+        let typed = typed.trim();
+        if !typed.is_empty() && self.agent_name(id).as_deref() != Some(typed) {
+            self.agent_manager.rename_agent(id, typed);
+        }
+        let name = self.agent_name(id).unwrap_or_default();
         self.agent_terminals.insert(id, term);
         self.active_agent_terminal = Some(id);
         self.terminal_selection = None;
         self.select_agent_row(id);
         self.reveal_terminal_pane();
         self.save_session();
-        self.notice = Some(format!("Started {}", harness.label()));
+        self.notice = Some(format!("Started {name}"));
+    }
+
+    /// Current name of agent `id`, if it exists.
+    fn agent_name(&self, id: u64) -> Option<String> {
+        self.agent_manager
+            .agents()
+            .iter()
+            .find(|agent| agent.id == id)
+            .map(|agent| agent.name.clone())
     }
 
     /// Focuses an agent: selects its workspace, makes its PTY active and reveals the pane.
@@ -4039,6 +4131,8 @@ impl TuiApp {
         let new_id = self
             .agent_manager
             .add_agent(meta.workspace_id, meta.harness, meta.cwd.clone());
+        // Keep the user's name across the restart.
+        self.agent_manager.rename_agent(new_id, meta.name.clone());
         self.agent_terminals.insert(new_id, term);
         self.active_agent_terminal = Some(new_id);
         self.terminal_selection = None;
@@ -4133,6 +4227,36 @@ impl TuiApp {
         });
     }
 
+    /// `r` / `N`: inline rename of the selected agent, pre-filled with its current name.
+    fn start_rename_agent(&mut self) {
+        let Some(id) = self.selected_agent_id() else {
+            self.notice = Some("No agent selected".to_string());
+            return;
+        };
+        let Some(name) = self.agent_name(id) else {
+            return;
+        };
+        self.explorer_prompt = Some(ExplorerPrompt {
+            kind: ExplorerPromptKind::RenameAgent { agent_id: id },
+            value: TextInputState::from_text(name),
+        });
+        self.focus = FocusPane::ExplorerPrompt;
+    }
+
+    /// Applies a confirmed agent rename. A blank name is rejected and keeps the old one.
+    fn rename_agent_from_prompt(&mut self, agent_id: u64, name: &str) {
+        if name.is_empty() {
+            self.notice = Some("Agent name cannot be empty".to_string());
+            return;
+        }
+        self.notice = Some(if self.agent_manager.rename_agent(agent_id, name) {
+            self.save_session();
+            format!("Renamed agent to {name}")
+        } else {
+            "Agent no longer exists".to_string()
+        });
+    }
+
     /// Closes the active agent workspace and kills all of its agent PTYs.
     pub fn close_agent_workspace(&mut self) {
         let Some(ws) = self.agent_manager.active_workspace().cloned() else {
@@ -4174,7 +4298,7 @@ impl TuiApp {
                 self.active_agent_terminal = None;
             }
             TerminalTabHit::Agent(id) => self.focus_agent(id),
-            TerminalTabHit::NewTerminal => self.launch_agent(AgentHarness::Shell),
+            TerminalTabHit::NewTerminal => self.open_new_agent_prompt(AgentHarness::Shell),
         }
     }
 
@@ -4204,7 +4328,7 @@ impl TuiApp {
     }
 
     fn agents_item_count(&self) -> usize {
-        self.active_workspace_agents().len()
+        self.agent_list().len()
     }
 
     fn handle_agents_sidebar_key(&mut self, key: KeyEvent) {
@@ -4227,14 +4351,15 @@ impl TuiApp {
             KeyCode::Char(c @ '1'..='6') => {
                 let idx = (c as usize) - ('1' as usize);
                 if let Some((_, harness)) = AGENTS_LAUNCH_CHIPS.get(idx) {
-                    self.launch_agent(*harness);
+                    self.open_new_agent_prompt(*harness);
                 }
             }
             KeyCode::Char('b') => self.jump_to_blocked_agent(),
-            KeyCode::Char('t') => self.launch_agent(AgentHarness::Shell),
+            KeyCode::Char('t') => self.open_new_agent_prompt(AgentHarness::Shell),
             KeyCode::Char('[') => self.cycle_agent_workspace(-1),
             KeyCode::Char(']') => self.cycle_agent_workspace(1),
             KeyCode::Char('n') => self.start_rename_agent_workspace(),
+            KeyCode::Char('r' | 'N') => self.start_rename_agent(),
             KeyCode::Char('w') => self.open_new_agent_workspace_palette(),
             KeyCode::Char('W') => self.close_agent_workspace(),
             KeyCode::Enter => {
@@ -4260,7 +4385,7 @@ impl TuiApp {
     fn handle_agents_row_click(&mut self, rel_idx: usize, col: u16, rect: Rect) {
         let rel_col = col.saturating_sub(rect.x) as usize;
         match agents_sidebar_hit(self, rel_idx, rel_col) {
-            AgentsSidebarHit::Launch(harness) => self.launch_agent(harness),
+            AgentsSidebarHit::Launch(harness) => self.open_new_agent_prompt(harness),
             AgentsSidebarHit::Blocked => self.jump_to_blocked_agent(),
             AgentsSidebarHit::NewWorkspace => self.open_new_agent_workspace_palette(),
             AgentsSidebarHit::Workspace(idx) => {
@@ -6763,27 +6888,29 @@ mod agents_tests {
     }
 
     #[test]
-    fn agents_keys_navigate_and_clamp_within_the_active_workspace() {
+    fn agents_keys_navigate_and_clamp_across_every_workspace() {
         let mut app = agents_app();
-        for harness in [AgentHarness::Pi, AgentHarness::OpenCode, AgentHarness::Agy] {
-            add_agent(&mut app, harness, false);
-        }
-        // Agents in another workspace are not part of this list.
-        app.agent_manager
-            .create_workspace("other", PathBuf::from("."));
-        add_agent(&mut app, AgentHarness::Codex, false);
-        assert_eq!(app.agents_item_count(), 1);
-        app.agent_manager
-            .select_workspace(app.agent_manager.workspaces()[0].id);
-        assert_eq!(app.agents_item_count(), 3);
+        let home = app.agent_manager.active_workspace_id().expect("workspace");
+        let pi = add_agent(&mut app, AgentHarness::Pi, false);
+        let opencode = add_agent(&mut app, AgentHarness::OpenCode, false);
+        let agy = add_agent(&mut app, AgentHarness::Agy, false);
+        // Another workspace becomes active; its agent still belongs to the global list.
+        app.agent_manager.create_workspace("other", PathBuf::from("."));
+        let codex = add_agent(&mut app, AgentHarness::Codex, false);
+        assert_eq!(app.agents_item_count(), 4);
+        assert_eq!(ids(&app), vec![codex, pi, opencode, agy], "active workspace first");
+        app.agent_manager.select_workspace(home);
+        assert_eq!(ids(&app), vec![pi, opencode, agy, codex], "home first when it is active");
 
         press(&mut app, KeyCode::Char('j'));
         assert_eq!(app.agents_selected, 1);
         press(&mut app, KeyCode::Down);
         press(&mut app, KeyCode::Down);
-        assert_eq!(app.agents_selected, 2, "selection clamps at the last agent");
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.agents_selected, 3, "selection clamps at the last agent");
         press(&mut app, KeyCode::Char('k'));
-        assert_eq!(app.agents_selected, 1);
+        assert_eq!(app.agents_selected, 2);
+        press(&mut app, KeyCode::Up);
         press(&mut app, KeyCode::Up);
         press(&mut app, KeyCode::Up);
         assert_eq!(app.agents_selected, 0, "selection clamps at the first agent");
@@ -6903,9 +7030,10 @@ mod agents_tests {
     }
 
     #[test]
-    fn restart_agent_replaces_its_pty_and_keeps_the_harness() {
+    fn restart_agent_replaces_its_pty_and_keeps_the_harness_and_name() {
         let mut app = agents_app();
         let old = add_agent(&mut app, AgentHarness::Shell, true);
+        app.agent_manager.rename_agent(old, "Build");
         app.restart_agent(old);
 
         assert!(!app.agent_terminals.contains_key(&old));
@@ -6913,16 +7041,21 @@ mod agents_tests {
         assert_eq!(agents.len(), 1);
         let new = agents[0].id;
         assert_eq!(agents[0].harness, AgentHarness::Shell);
+        assert_eq!(agents[0].name, "Build");
         assert_eq!(app.agent_terminals.len(), 1);
         assert!(app.agent_terminals.contains_key(&new));
         assert_eq!(app.active_agent_terminal, Some(new));
     }
 
     #[test]
-    fn quick_launch_keys_start_native_sessions_and_focus_them() {
+    fn quick_launch_keys_name_then_start_native_sessions_and_focus_them() {
         let mut app = agents_app();
         press(&mut app, KeyCode::Char('6'));
+        assert_eq!(app.focus, FocusPane::ExplorerPrompt, "the launch key asks for a name");
+        assert!(app.active_workspace_agents().is_empty(), "nothing starts before Enter");
+        assert_eq!(prompt_value(&app).as_deref(), Some("Terminal"));
 
+        press(&mut app, KeyCode::Enter);
         let agents = app.active_workspace_agents();
         assert_eq!(agents.len(), 1);
         assert_eq!(agents[0].harness, AgentHarness::Shell);
@@ -6931,6 +7064,7 @@ mod agents_tests {
         assert_eq!(app.active_agent_terminal, Some(id));
         assert!(app.terminal_open);
         assert_eq!(app.focus, FocusPane::Terminal);
+        assert!(app.explorer_prompt.is_none());
     }
 
     #[test]
@@ -6991,27 +7125,38 @@ mod agents_tests {
         assert_eq!(agents_sidebar_hit(&app, 8, 3), AgentsSidebarHit::None);
     }
 
+    fn ids(app: &TuiApp) -> Vec<u64> {
+        app.agent_list().iter().map(|agent| agent.id).collect()
+    }
+
+    fn tab_hits(app: &TuiApp) -> Vec<TerminalTabHit> {
+        terminal_tab_items(app, 80)
+            .iter()
+            .map(|item| item.hit)
+            .collect()
+    }
+
+    fn hits_narrow(app: &TuiApp, width: usize) -> Vec<TerminalTabHit> {
+        terminal_tab_items(app, width)
+            .iter()
+            .map(|item| item.hit)
+            .collect()
+    }
+
     #[test]
-    fn terminal_tabs_list_shell_then_active_workspace_agents() {
+    fn terminal_tabs_list_only_the_active_workspace_agents_then_the_chip() {
         let mut app = agents_app();
-        let hits = |app: &TuiApp| {
-            terminal_tab_items(app, 80)
-                .iter()
-                .map(|item| item.hit)
-                .collect::<Vec<_>>()
-        };
         assert_eq!(
-            hits(&app),
-            vec![TerminalTabHit::Shell, TerminalTabHit::NewTerminal],
-            "no agents: the shell tab and the [+] chip"
+            tab_hits(&app),
+            vec![TerminalTabHit::NewTerminal],
+            "no agents: only the [+] chip, no [Shell] tab"
         );
 
         let first = add_agent(&mut app, AgentHarness::Pi, false);
         let second = add_agent(&mut app, AgentHarness::Claude, false);
         assert_eq!(
-            hits(&app),
+            tab_hits(&app),
             vec![
-                TerminalTabHit::Shell,
                 TerminalTabHit::Agent(first),
                 TerminalTabHit::Agent(second),
                 TerminalTabHit::NewTerminal,
@@ -7020,10 +7165,9 @@ mod agents_tests {
         let items = terminal_tab_items(&app, 80);
         assert_eq!(items[0].start, 0);
         assert_eq!(items[1].start, items[0].width);
-        assert_eq!(terminal_tab_hit(&app, 80, 0), Some(TerminalTabHit::Shell));
         assert_eq!(
             terminal_tab_hit(&app, 80, items[1].start),
-            Some(TerminalTabHit::Agent(first))
+            Some(TerminalTabHit::Agent(second))
         );
         let chip = items.last().expect("[+] chip").clone();
         assert_eq!(
@@ -7033,15 +7177,207 @@ mod agents_tests {
         // Narrow header: agent tabs are dropped for width, the [+] chip stays.
         assert_eq!(
             hits_narrow(&app, items[0].width + chip.width),
+            vec![TerminalTabHit::Agent(first), TerminalTabHit::NewTerminal]
+        );
+    }
+
+    #[test]
+    fn terminal_tabs_show_only_the_active_workspaces_agents() {
+        let mut app = agents_app();
+        let home = app.agent_manager.active_workspace_id().expect("workspace");
+        let pi = add_agent(&mut app, AgentHarness::Pi, false);
+        app.agent_manager.create_workspace("other", PathBuf::from("."));
+        let claude = add_agent(&mut app, AgentHarness::Claude, false);
+
+        assert_eq!(
+            tab_hits(&app),
+            vec![TerminalTabHit::Agent(claude), TerminalTabHit::NewTerminal],
+            "the Pi agent of the other workspace is not a tab here"
+        );
+        app.switch_agent_workspace(home);
+        assert_eq!(
+            tab_hits(&app),
+            vec![TerminalTabHit::Agent(pi), TerminalTabHit::NewTerminal]
+        );
+    }
+
+    #[test]
+    fn terminal_tabs_fall_back_to_the_shell_tab_without_a_workspace() {
+        let mut app = agents_app();
+        let ids_now: Vec<u64> = app.agent_manager.workspaces().iter().map(|ws| ws.id).collect();
+        for id in ids_now {
+            app.agent_manager.remove_workspace(id);
+        }
+        assert!(app.agent_manager.active_workspace_id().is_none());
+        assert_eq!(
+            tab_hits(&app),
             vec![TerminalTabHit::Shell, TerminalTabHit::NewTerminal]
         );
     }
 
-    fn hits_narrow(app: &TuiApp, width: usize) -> Vec<TerminalTabHit> {
-        terminal_tab_items(app, width)
+    #[test]
+    fn agent_list_puts_the_active_workspace_first_and_hit_tests_every_row() {
+        let mut app = agents_app();
+        let home = app.agent_manager.active_workspace_id().expect("workspace");
+        let pi = add_agent(&mut app, AgentHarness::Pi, false);
+        let opencode = add_agent(&mut app, AgentHarness::OpenCode, false);
+        let other = app.agent_manager.create_workspace("other", PathBuf::from("."));
+        let claude = add_agent(&mut app, AgentHarness::Claude, true);
+        assert_eq!(ids(&app), vec![claude, pi, opencode]);
+        app.switch_agent_workspace(home);
+        assert_eq!(ids(&app), vec![pi, opencode, claude]);
+        assert_eq!(app.agents_item_count(), 3);
+
+        // Two workspace rows, so the agent list starts at row 7 and covers every agent.
+        assert_eq!(agents_list_start_row(&app), 7);
+        assert_eq!(agents_sidebar_hit(&app, 7, 3), AgentsSidebarHit::Agent(0));
+        assert_eq!(agents_sidebar_hit(&app, 8, 3), AgentsSidebarHit::Agent(1));
+        assert_eq!(agents_sidebar_hit(&app, 9, 3), AgentsSidebarHit::Agent(2));
+        assert_eq!(agents_sidebar_hit(&app, 10, 3), AgentsSidebarHit::None);
+
+        // Clicking the foreign agent switches to its workspace and shows its PTY.
+        app.handle_agents_row_click(9, 3, Rect::new(0, 0, 28, 30));
+        assert_eq!(app.agent_manager.active_workspace_id(), Some(other));
+        assert_eq!(app.active_agent_terminal, Some(claude));
+        assert_eq!(app.focus, FocusPane::Terminal);
+        assert_eq!(app.agents_selected, 0, "selection follows the agent into the active list");
+
+        // The same through the keyboard: Enter on a foreign row.
+        app.switch_agent_workspace(home);
+        app.focus = FocusPane::Sidebar;
+        app.agents_selected = 2;
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.agent_manager.active_workspace_id(), Some(other));
+        assert_eq!(app.active_agent_terminal, Some(claude));
+    }
+
+    #[test]
+    fn default_agent_names_are_numbered_per_workspace() {
+        let mut app = agents_app();
+        let ws = app.agent_manager.active_workspace_id().expect("workspace");
+        assert_eq!(app.default_agent_name(ws, AgentHarness::Pi), "Pi");
+        add_agent(&mut app, AgentHarness::Pi, false);
+        assert_eq!(app.default_agent_name(ws, AgentHarness::Pi), "Pi #2");
+        app.agent_manager.add_agent(ws, AgentHarness::Pi, PathBuf::from("."));
+        assert_eq!(app.default_agent_name(ws, AgentHarness::Pi), "Pi #3");
+        assert_eq!(app.default_agent_name(ws, AgentHarness::Shell), "Terminal");
+    }
+
+    #[test]
+    fn launch_keys_prefill_the_name_and_enter_creates_with_the_typed_name() {
+        let mut app = agents_app();
+        // Esc cancels: nothing starts.
+        press(&mut app, KeyCode::Char('1'));
+        assert_eq!(prompt_value(&app).as_deref(), Some("Pi"));
+        press(&mut app, KeyCode::Esc);
+        assert!(app.explorer_prompt.is_none());
+        assert_eq!(app.focus, FocusPane::Sidebar);
+        assert!(app.agent_manager.agents().is_empty());
+        assert!(app.agent_terminals.is_empty());
+
+        // A typed name replaces the default and is applied.
+        press(&mut app, KeyCode::Char('t'));
+        clear_prompt(&mut app);
+        type_text(&mut app, "  Review  ");
+        press(&mut app, KeyCode::Enter);
+        let agents = app.agent_manager.agents().to_vec();
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0].name, "Review", "typed name is trimmed and applied");
+        assert_eq!(agents[0].harness, AgentHarness::Shell);
+        assert!(app.agent_terminals.contains_key(&agents[0].id));
+        assert_eq!(app.focus, FocusPane::Terminal);
+
+        // A blank name keeps the auto-assigned default.
+        back_to_sidebar(&mut app);
+        press(&mut app, KeyCode::Char('t'));
+        assert_eq!(prompt_value(&app).as_deref(), Some("Terminal"));
+        clear_prompt(&mut app);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.agent_manager.agents()[1].name, "Terminal");
+
+        // The default is numbered once the workspace already has that name.
+        back_to_sidebar(&mut app);
+        press(&mut app, KeyCode::Char('t'));
+        assert_eq!(prompt_value(&app).as_deref(), Some("Terminal #2"));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.agent_manager.agents()[2].name, "Terminal #2");
+        assert_eq!(app.agent_manager.agents().len(), 3);
+    }
+
+    #[test]
+    fn r_renames_the_selected_agent_and_blank_or_escape_keep_the_name() {
+        let mut app = agents_app();
+        add_agent(&mut app, AgentHarness::Pi, false);
+        let term = add_agent(&mut app, AgentHarness::Shell, false);
+        app.agents_selected = 1;
+        let name_of = |app: &TuiApp, id: u64| {
+            app.agent_manager
+                .agents()
+                .iter()
+                .find(|a| a.id == id)
+                .map(|a| a.name.clone())
+        };
+
+        press(&mut app, KeyCode::Char('r'));
+        assert_eq!(app.focus, FocusPane::ExplorerPrompt);
+        assert_eq!(prompt_value(&app).as_deref(), Some("Terminal"), "pre-filled");
+        clear_prompt(&mut app);
+        type_text(&mut app, "Build");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(name_of(&app, term).as_deref(), Some("Build"));
+        assert_eq!(app.focus, FocusPane::Sidebar);
+        assert!(app.explorer_prompt.is_none());
+
+        // Blank is rejected.
+        press(&mut app, KeyCode::Char('r'));
+        clear_prompt(&mut app);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(name_of(&app, term).as_deref(), Some("Build"));
+        assert_eq!(app.notice.as_deref(), Some("Agent name cannot be empty"));
+
+        // Esc cancels.
+        press(&mut app, KeyCode::Char('N'));
+        clear_prompt(&mut app);
+        type_text(&mut app, "Nope");
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(name_of(&app, term).as_deref(), Some("Build"));
+        assert_eq!(app.focus, FocusPane::Sidebar);
+
+        // The first row renames the Pi agent independently.
+        app.agents_selected = 0;
+        press(&mut app, KeyCode::Char('r'));
+        assert_eq!(prompt_value(&app).as_deref(), Some("Pi"));
+        press(&mut app, KeyCode::Esc);
+    }
+
+    #[test]
+    fn renamed_agent_is_saved_to_the_session_file() {
+        let path = std::env::temp_dir().join(format!(
+            "fastide-tui-agent-rename-{}.conf",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let mut app = TuiApp::new_with_session_path(Vec::new(), Some(path.clone()));
+        app.sidebar_open = true;
+        app.sidebar_tab = SidebarTab::Agents;
+        app.focus = FocusPane::Sidebar;
+        let ws = app.agent_manager.active_workspace_id().expect("workspace");
+        app.agent_manager.add_agent(ws, AgentHarness::Shell, PathBuf::from("."));
+
+        press(&mut app, KeyCode::Char('r'));
+        clear_prompt(&mut app);
+        type_text(&mut app, "Build");
+        press(&mut app, KeyCode::Enter);
+
+        let saved = TuiSessionState::load_from(&path).expect("session file written");
+        let names: Vec<&str> = saved
+            .agent_state
+            .sessions
             .iter()
-            .map(|item| item.hit)
-            .collect()
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(names, ["Build"]);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -7171,12 +7507,37 @@ mod agents_tests {
         assert_eq!(app.focus, FocusPane::Palette);
     }
 
+    fn prompt_value(app: &TuiApp) -> Option<String> {
+        app.explorer_prompt
+            .as_ref()
+            .map(|p| p.value.as_str().to_string())
+    }
+
+    fn clear_prompt(app: &mut TuiApp) {
+        let len = prompt_value(app).map_or(0, |v| v.chars().count());
+        for _ in 0..len {
+            press(app, KeyCode::Backspace);
+        }
+    }
+
+    fn type_text(app: &mut TuiApp, text: &str) {
+        for c in text.chars() {
+            press(app, KeyCode::Char(c));
+        }
+    }
+
+    /// Focus returns to the sidebar, as it does after a launch, so the next key reaches it.
+    fn back_to_sidebar(app: &mut TuiApp) {
+        app.focus = FocusPane::Sidebar;
+    }
+
     #[test]
     fn t_and_the_new_terminal_chip_open_terminals_in_the_active_workspace() {
         let mut app = agents_app();
         let ws = app.agent_manager.active_workspace_id().expect("workspace");
 
         press(&mut app, KeyCode::Char('t'));
+        press(&mut app, KeyCode::Enter);
         let first = {
             let agents = app.active_workspace_agents();
             assert_eq!(agents.len(), 1, "`t` starts one Terminal");
@@ -7189,14 +7550,20 @@ mod agents_tests {
         assert!(app.agent_terminals.contains_key(&first), "the Terminal has a live PTY");
         assert_eq!(app.focus, FocusPane::Terminal);
 
-        // The [+] chip at the end of the header opens another Terminal in the same workspace.
+        // The [+] chip at the end of the header asks for a name, then opens another Terminal
+        // in the same workspace. From a hidden sidebar it shows the Agents sidebar.
         let chip = terminal_tab_items(&app, 80).pop().expect("[+] chip");
         assert_eq!(chip.hit, TerminalTabHit::NewTerminal);
         assert_eq!(
             terminal_tab_hit(&app, 80, chip.start),
             Some(TerminalTabHit::NewTerminal)
         );
+        app.sidebar_tab = SidebarTab::Explorer;
         app.switch_terminal_tab(TerminalTabHit::NewTerminal);
+        assert_eq!(app.sidebar_tab, SidebarTab::Agents);
+        assert_eq!(app.focus, FocusPane::ExplorerPrompt);
+        assert_eq!(prompt_value(&app).as_deref(), Some("Terminal #2"));
+        press(&mut app, KeyCode::Enter);
 
         let agents = app.active_workspace_agents();
         assert_eq!(agents.len(), 2);

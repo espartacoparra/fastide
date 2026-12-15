@@ -560,6 +560,22 @@ impl AgentManagerState {
         id
     }
 
+    /// Renames an agent or terminal. Blank names and unknown ids return `false`.
+    pub fn rename_agent(&mut self, agent_id: u64, name: impl Into<String>) -> bool {
+        let name = name.into();
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        match self.agents.iter_mut().find(|a| a.id == agent_id) {
+            Some(agent) => {
+                agent.name = trimmed.to_string();
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Removes an agent. If it was its workspace's active agent, the agent now at the
     /// same position (or the last one) becomes active.
     pub fn remove_agent(&mut self, agent_id: u64) -> bool {
@@ -899,6 +915,29 @@ mod tests {
         let recreated = mgr.create_workspace("beta", cwd("/beta"));
         assert_eq!(mgr.workspaces().len(), 2);
         assert_eq!(mgr.active_workspace_id(), Some(recreated));
+    }
+
+    #[test]
+    fn rename_agent_trims_and_rejects_blank_names() {
+        let mut mgr = AgentManagerState::new();
+        let ws = mgr.create_workspace("w", cwd("/w"));
+        let id = mgr.add_agent(ws, AgentHarness::Pi, cwd("/w"));
+        assert!(mgr.rename_agent(id, "  Backend fixer  "));
+        let name = mgr
+            .agents()
+            .iter()
+            .find(|a| a.id == id)
+            .map(|a| a.name.clone());
+        assert_eq!(name.as_deref(), Some("Backend fixer"));
+
+        assert!(!mgr.rename_agent(id, "   "));
+        assert!(!mgr.rename_agent(9_999, "nope"));
+        let unchanged = mgr
+            .agents()
+            .iter()
+            .find(|a| a.id == id)
+            .map(|a| a.name.clone());
+        assert_eq!(unchanged.as_deref(), Some("Backend fixer"));
     }
 
     #[test]

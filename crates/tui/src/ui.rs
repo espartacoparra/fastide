@@ -581,7 +581,9 @@ fn draw_sidebar_pane(frame: &mut Frame, app: &TuiApp, area: Rect, forced_tab: Op
                     ExplorerPromptKind::NewFile { .. } => "New file: ",
                     ExplorerPromptKind::NewFolder { .. } => "New dir: ",
                     ExplorerPromptKind::Rename { .. }
-                    | ExplorerPromptKind::RenameAgentWorkspace { .. } => "Rename: ",
+                    | ExplorerPromptKind::RenameAgentWorkspace { .. }
+                    | ExplorerPromptKind::RenameAgent { .. } => "Rename: ",
+                    ExplorerPromptKind::NameNewAgent { .. } => "Agent name: ",
                 };
                 let text = pad_or_truncate(&format!(" {label}{}", prompt.value.as_str()), w);
                 lines.push(Line::from(Span::styled(
@@ -1122,15 +1124,39 @@ fn draw_agents_sidebar(frame: &mut Frame, app: &TuiApp, body: Rect, focused: boo
         )));
     }
 
-    // Agents of the active workspace.
-    let agents = app.active_workspace_agents();
-    lines.push(Line::from(Span::styled(
-        pad_or_truncate(&format!(" AGENTS · {}", agents.len()), w),
-        Style::default()
-            .fg(accent)
-            .bg(bg)
-            .add_modifier(Modifier::BOLD),
-    )));
+    // Agents of every workspace (active workspace first). The AGENTS header row becomes the
+    // naming prompt while a new or renamed agent is being named.
+    let agents = app.agent_list();
+    let agent_prompt = app.explorer_prompt.as_ref().and_then(|p| {
+        let label = match p.kind {
+            ExplorerPromptKind::NameNewAgent { .. } => " Agent name: ",
+            ExplorerPromptKind::RenameAgent { .. } => " Rename agent: ",
+            _ => return None,
+        };
+        Some((label, p))
+    });
+    if let Some((label, prompt)) = agent_prompt {
+        let cy = body.y + lines.len() as u16;
+        let text = pad_or_truncate(&format!("{label}{}", prompt.value.as_str()), w);
+        lines.push(Line::from(Span::styled(
+            text,
+            Style::default()
+                .fg(rgb(t.tab_active_fg))
+                .bg(rgb(t.palette_input_bg)),
+        )));
+        let cx = body.x
+            + (label.chars().count() + prompt.value.cursor_chars()).min(w.saturating_sub(1))
+                as u16;
+        frame.set_cursor_position(Position::new(cx, cy));
+    } else {
+        lines.push(Line::from(Span::styled(
+            pad_or_truncate(&format!(" AGENTS · {}", agents.len()), w),
+            Style::default()
+                .fg(accent)
+                .bg(bg)
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
     debug_assert_eq!(lines.len(), agents_list_start_row(app));
 
     if agents.is_empty() {
@@ -1157,6 +1183,13 @@ fn draw_agents_sidebar(frame: &mut Frame, app: &TuiApp, body: Rect, focused: boo
             let name_fg = if is_sel && focused { active_fg } else { fg };
             let icon = format!(" {} ", agent_status_icon(agent.status));
             let icon_w = icon.chars().count();
+            // Workspace badge: the name of the workspace the agent runs in.
+            let ws_name = workspaces
+                .iter()
+                .find(|ws| ws.id == agent.workspace_id)
+                .map_or("?", |ws| ws.name.as_str());
+            let tag = format!("{} ", truncate_str(&format!("[{ws_name}]"), 12));
+            let tag_w = tag.chars().count();
             let rest = format!("{} {}", agent.harness.short_badge(), agent.name);
             lines.push(Line::from(vec![
                 Span::styled(
@@ -1166,8 +1199,9 @@ fn draw_agents_sidebar(frame: &mut Frame, app: &TuiApp, body: Rect, focused: boo
                         .bg(line_bg)
                         .add_modifier(Modifier::BOLD),
                 ),
+                Span::styled(tag, Style::default().fg(muted).bg(line_bg)),
                 Span::styled(
-                    pad_or_truncate(&rest, w.saturating_sub(icon_w)),
+                    pad_or_truncate(&rest, w.saturating_sub(icon_w + tag_w)),
                     Style::default()
                         .fg(name_fg)
                         .bg(line_bg)
@@ -3088,10 +3122,33 @@ mod tests {
         app.agent_manager.add_agent(ws, AgentHarness::Claude, ".".into());
 
         let frame = render_to_string(&mut app, 120, 36);
-        assert!(frame.contains("[Shell]"), "shell tab: {frame:?}");
+        assert!(!frame.contains("[Shell]"), "no shell tab in a workspace: {frame:?}");
         assert!(frame.contains("[+]"), "new terminal chip: {frame:?}");
         assert!(frame.contains("CL Claude"), "agent tab: {frame:?}");
         assert!(!frame.contains("drag/Shift+drag: copy  Ctrl"), "hints move behind tabs");
+    }
+
+    #[test]
+    fn agents_sidebar_lists_every_workspace_with_badges_and_shows_the_name_prompt() {
+        let mut app = TuiApp::new_with_session_path(Vec::new(), None);
+        app.sidebar_open = true;
+        app.sidebar_tab = SidebarTab::Agents;
+        app.focus = FocusPane::Sidebar;
+        let home = app.agent_manager.active_workspace_id().expect("workspace");
+        let home_name = app.agent_manager.workspaces()[0].name.clone();
+        app.agent_manager.add_agent(home, AgentHarness::Claude, ".".into());
+        let other = app.agent_manager.create_workspace("other", ".".into());
+        app.agent_manager.add_agent(other, AgentHarness::Pi, ".".into());
+        app.agent_manager.select_workspace(home);
+
+        let frame = render_to_string(&mut app, 120, 36);
+        assert!(frame.contains(&format!("[{home_name}] CL Claude")), "{frame:?}");
+        assert!(frame.contains("[other] PI Pi"), "foreign agent listed: {frame:?}");
+        assert!(frame.contains("AGENTS · 2"), "global count: {frame:?}");
+
+        app.open_new_agent_prompt(AgentHarness::Shell);
+        let frame = render_to_string(&mut app, 120, 36);
+        assert!(frame.contains("Agent name: Terminal"), "name prompt: {frame:?}");
     }
 
     #[test]
