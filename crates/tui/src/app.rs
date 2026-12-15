@@ -3922,14 +3922,16 @@ impl TuiApp {
             .unwrap_or_default()
     }
 
-    /// Every agent across all workspaces: the active workspace's agents first, then the
-    /// rest. Each group keeps creation order. The Agents sidebar list and its selection use it.
+    /// Every running agent across all workspaces: the active workspace's agents first, then the
+    /// rest. Each group keeps creation order. Plain Terminal (`Shell`) sessions are excluded, so
+    /// the Agents sidebar lists only sessions that actually run an agent.
     pub fn agent_list(&self) -> Vec<&AgentSessionMeta> {
         let active = self.agent_manager.active_workspace_id();
         let (mut list, rest): (Vec<_>, Vec<_>) = self
             .agent_manager
             .agents()
             .iter()
+            .filter(|agent| !agent.harness.is_shell())
             .partition(|agent| Some(agent.workspace_id) == active);
         list.extend(rest);
         list
@@ -7223,6 +7225,8 @@ mod agents_tests {
         let opencode = add_agent(&mut app, AgentHarness::OpenCode, false);
         let other = app.agent_manager.create_workspace("other", PathBuf::from("."));
         let claude = add_agent(&mut app, AgentHarness::Claude, true);
+        // A plain Terminal in the same workspace must never appear in the Agents list.
+        let _terminal = add_agent(&mut app, AgentHarness::Shell, false);
         assert_eq!(ids(&app), vec![claude, pi, opencode]);
         app.switch_agent_workspace(home);
         assert_eq!(ids(&app), vec![pi, opencode, claude]);
@@ -7308,7 +7312,7 @@ mod agents_tests {
     fn r_renames_the_selected_agent_and_blank_or_escape_keep_the_name() {
         let mut app = agents_app();
         add_agent(&mut app, AgentHarness::Pi, false);
-        let term = add_agent(&mut app, AgentHarness::Shell, false);
+        let claude = add_agent(&mut app, AgentHarness::Claude, false);
         app.agents_selected = 1;
         let name_of = |app: &TuiApp, id: u64| {
             app.agent_manager
@@ -7320,11 +7324,11 @@ mod agents_tests {
 
         press(&mut app, KeyCode::Char('r'));
         assert_eq!(app.focus, FocusPane::ExplorerPrompt);
-        assert_eq!(prompt_value(&app).as_deref(), Some("Terminal"), "pre-filled");
+        assert_eq!(prompt_value(&app).as_deref(), Some("Claude"), "pre-filled");
         clear_prompt(&mut app);
         type_text(&mut app, "Build");
         press(&mut app, KeyCode::Enter);
-        assert_eq!(name_of(&app, term).as_deref(), Some("Build"));
+        assert_eq!(name_of(&app, claude).as_deref(), Some("Build"));
         assert_eq!(app.focus, FocusPane::Sidebar);
         assert!(app.explorer_prompt.is_none());
 
@@ -7332,7 +7336,7 @@ mod agents_tests {
         press(&mut app, KeyCode::Char('r'));
         clear_prompt(&mut app);
         press(&mut app, KeyCode::Enter);
-        assert_eq!(name_of(&app, term).as_deref(), Some("Build"));
+        assert_eq!(name_of(&app, claude).as_deref(), Some("Build"));
         assert_eq!(app.notice.as_deref(), Some("Agent name cannot be empty"));
 
         // Esc cancels.
@@ -7340,7 +7344,7 @@ mod agents_tests {
         clear_prompt(&mut app);
         type_text(&mut app, "Nope");
         press(&mut app, KeyCode::Esc);
-        assert_eq!(name_of(&app, term).as_deref(), Some("Build"));
+        assert_eq!(name_of(&app, claude).as_deref(), Some("Build"));
         assert_eq!(app.focus, FocusPane::Sidebar);
 
         // The first row renames the Pi agent independently.
@@ -7362,7 +7366,8 @@ mod agents_tests {
         app.sidebar_tab = SidebarTab::Agents;
         app.focus = FocusPane::Sidebar;
         let ws = app.agent_manager.active_workspace_id().expect("workspace");
-        app.agent_manager.add_agent(ws, AgentHarness::Shell, PathBuf::from("."));
+        app.agent_manager
+            .add_agent(ws, AgentHarness::Pi, PathBuf::from("."));
 
         press(&mut app, KeyCode::Char('r'));
         clear_prompt(&mut app);

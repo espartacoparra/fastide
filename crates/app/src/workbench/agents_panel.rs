@@ -143,14 +143,16 @@ pub(super) fn terminal_tab_slots(
         .collect()
 }
 
-/// Order of the sidebar agent list: every agent, with the active workspace's agents first. Each
-/// group keeps creation order.
+/// Order of the sidebar agent list: every running agent, with the active workspace's agents
+/// first. Each group keeps creation order. Plain Terminal (`Shell`) sessions are excluded:
+/// the Agents section lists only sessions that actually run an agent.
 pub(super) fn agent_list_order(
     agents: &[AgentSessionMeta],
     active_workspace: Option<u64>,
 ) -> Vec<&AgentSessionMeta> {
     let (mut ordered, others): (Vec<&AgentSessionMeta>, Vec<&AgentSessionMeta>) = agents
         .iter()
+        .filter(|agent| !agent.harness.is_shell())
         .partition(|agent| Some(agent.workspace_id) == active_workspace);
     ordered.extend(others);
     ordered
@@ -1711,6 +1713,8 @@ mod tests {
         let claude_front =
             manager.add_agent(front, AgentHarness::Claude, PathBuf::from("/proj/frontend"));
         let codex_api = manager.add_agent(api, AgentHarness::Codex, PathBuf::from("/proj/api"));
+        // A plain Terminal in the same workspace never shows up in the Agents list.
+        let _terminal = manager.add_agent(api, AgentHarness::Shell, PathBuf::from("/proj/api"));
 
         let ids = |order: Vec<&AgentSessionMeta>| order.iter().map(|a| a.id).collect::<Vec<_>>();
         assert_eq!(
@@ -1726,6 +1730,10 @@ mod tests {
             ids(agent_list_order(manager.agents(), None)),
             vec![pi_api, claude_front, codex_api]
         );
+        // Plain Terminals are never listed as agents, in any selection state.
+        assert!(agent_list_order(manager.agents(), Some(api))
+            .iter()
+            .all(|a| !a.harness.is_shell()));
     }
 
     #[test]
