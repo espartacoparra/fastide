@@ -470,6 +470,10 @@ impl Workbench {
                 .detach();
             }
             "workbench.action.files.save" => {
+                if self.diff_open {
+                    self.save_diff_editor(window, cx);
+                    return true;
+                }
                 let idx = self.active_tab;
                 let has_path = self
                     .tabs

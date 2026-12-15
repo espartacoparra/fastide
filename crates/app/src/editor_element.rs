@@ -12,7 +12,7 @@ use gpui::{
 use lsp_client::{Diagnostic, DiagnosticSeverity};
 use syntax::{advance_line_state, highlight_line_with_state, matching_bracket, Language, LineState};
 
-use crate::editor::EditorView;
+use crate::editor::{DiffLineKind, EditorView};
 use crate::theme::hsla;
 
 pub const FONT_SIZE_PX: f32 = 14.0;
@@ -537,7 +537,10 @@ impl Element for EditorElement {
             view.last_layout = Some(layout_snapshot);
         });
 
-        let theme = self.editor.read(cx).theme.clone();
+        let (theme, diff_line_kinds) = {
+            let view = self.editor.read(cx);
+            (view.theme.clone(), view.diff_line_kinds.clone())
+        };
         let layout = &prepaint.layout;
         let line_height = layout.line_height;
         let gutter_width = layout.gutter_width;
@@ -557,9 +560,19 @@ impl Element for EditorElement {
                 bounds: text_area_bounds,
             }),
             |window| {
-                // Current line highlight (covers all wrapped visual rows of the active logical line)
+                // Diff line backgrounds and current line highlight
                 for vline in &layout.visible_lines {
-                    if vline.line_index == prepaint.primary_line {
+                    if let Some(kind) = diff_line_kinds.get(&vline.line_index) {
+                        let row_bounds = Bounds::new(
+                            point(text_area_bounds.origin.x, vline.origin_y),
+                            size(text_area_bounds.size.width, line_height),
+                        );
+                        let diff_bg = match kind {
+                            DiffLineKind::Added => gpui::Hsla::from(rgb(0x234a2e)).opacity(0.45),
+                            DiffLineKind::Removed => gpui::Hsla::from(rgb(0x5c2327)).opacity(0.45),
+                        };
+                        window.paint_quad(fill(row_bounds, diff_bg));
+                    } else if vline.line_index == prepaint.primary_line {
                         let row_bounds = Bounds::new(
                             point(text_area_bounds.origin.x, vline.origin_y),
                             size(text_area_bounds.size.width, line_height),

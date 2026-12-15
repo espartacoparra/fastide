@@ -195,6 +195,14 @@ pub struct GitRepo {
     root: PathBuf,
 }
 
+/// Paired original and modified full-file contents alongside the unified diff text.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiffFileContents {
+    pub original: String,
+    pub modified: String,
+    pub unified_diff: String,
+}
+
 impl GitRepo {
     /// Discovers the enclosing Git repository root for `dir`, if any.
     pub fn discover(dir: &Path) -> Option<Self> {
@@ -542,6 +550,98 @@ impl GitRepo {
                 .trim()
                 .to_string();
             Err(if err.is_empty() { fallback } else { err })
+        }
+    }
+
+    /// Reads a file blob at a git revision spec (e.g. `HEAD:src/main.rs` or `:src/main.rs`),
+    /// capped to [`MAX_DIFF_BYTES`].
+    pub fn show_spec(&self, spec: &str) -> Option<String> {
+        let out = self.run(&["show", spec])?;
+        if !out.status.success() || out.stdout.len() > MAX_DIFF_BYTES {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// Loads original + modified full-file contents alongside the unified diff for
+    /// a working-tree (`staged == false`) or index (`staged == true`) entry.
+    pub fn diff_file_contents(&self, entry: &GitEntry, staged: bool) -> DiffFileContents {
+        let unified_diff = self.diff_file(entry, staged);
+        let git_path = entry.path.replace('\\', "/");
+        let orig_git_path = entry
+            .orig_path
+            .as_deref()
+            .unwrap_or(&entry.path)
+            .replace('\\', "/");
+
+        let (original, modified) = if staged {
+            let orig = if entry.code == 'A' {
+                String::new()
+            } else {
+                self.show_spec(&format!("HEAD:{orig_git_path}"))
+                    .unwrap_or_default()
+            };
+            let modi = if entry.code == 'D' {
+                String::new()
+            } else {
+                self.show_spec(&format!(":{git_path}")).unwrap_or_default()
+            };
+            (orig, modi)
+        } else {
+            let orig = if entry.code == 'U' || entry.code == 'A' {
+                String::new()
+            } else {
+                self.show_spec(&format!(":{orig_git_path}"))
+                    .or_else(|| self.show_spec(&format!("HEAD:{orig_git_path}")))
+                    .unwrap_or_default()
+            };
+            let modi = if entry.code == 'D' {
+                String::new()
+            } else {
+                let full = self.root.join(&entry.path);
+                if std::fs::metadata(&full)
+                    .map(|m| m.len() <= MAX_DIFF_BYTES as u64)
+                    .unwrap_or(false)
+                {
+                    std::fs::read_to_string(&full).unwrap_or_default()
+                } else {
+                    String::new()
+                }
+            };
+            (orig, modi)
+        };
+
+        DiffFileContents {
+            original,
+            modified,
+            unified_diff,
+        }
+    }
+
+    /// Loads parent + commit full-file contents alongside the unified diff for one commit.
+    pub fn commit_diff_contents(&self, commit: &str, file_path: &Path) -> DiffFileContents {
+        let unified_diff = self.commit_diff(commit, file_path);
+        let Some(sha) = commit.split_whitespace().next().filter(|s| !s.is_empty()) else {
+            return DiffFileContents {
+                unified_diff,
+                ..Default::default()
+            };
+        };
+        let rel = self
+            .relative_path(file_path)
+            .map(|r| r.replace('\\', "/"));
+        let original = rel
+            .as_deref()
+            .and_then(|r| self.show_spec(&format!("{sha}^:{r}")))
+            .unwrap_or_default();
+        let modified = rel
+            .as_deref()
+            .and_then(|r| self.show_spec(&format!("{sha}:{r}")))
+            .unwrap_or_default();
+        DiffFileContents {
+            original,
+            modified,
+            unified_diff,
         }
     }
 
@@ -1396,6 +1496,19 @@ mod tests {
 
         let entry = repo.status().unstaged[0].clone();
         assert!(repo.diff_file(&entry, false).contains("+LINE2"));
+
+        let wt_contents = repo.diff_file_contents(&entry, false);
+        assert_eq!(wt_contents.original, "line1\nline2\nline3\n");
+        assert_eq!(wt_contents.modified, "line1\nLINE2\nline3\nline4\n");
+        assert!(wt_contents.unified_diff.contains("+LINE2"));
+
+        // Stage the change and verify staged contents compare HEAD vs index.
+        repo.stage("hello.rs").unwrap();
+        let staged_entry = repo.status().staged[0].clone();
+        let staged_contents = repo.diff_file_contents(&staged_entry, true);
+        assert_eq!(staged_contents.original, "line1\nline2\nline3\n");
+        assert_eq!(staged_contents.modified, "line1\nLINE2\nline3\nline4\n");
+        repo.unstage("hello.rs").unwrap();
 
         // Discard restores the committed content.
         repo.discard(&entry).unwrap();

@@ -1585,27 +1585,33 @@ impl Workbench {
         self.git_diff_gen = self.git_diff_gen.wrapping_add(1);
         let diff_gen = self.git_diff_gen;
         cx.spawn(async move |this, cx| {
-            let text = cx
+            let contents = cx
                 .background_executor()
-                .spawn(async move { repo.commit_diff(&hash, &path) })
+                .spawn(async move { repo.commit_diff_contents(&hash, &path) })
                 .await;
             let _ = this.update(cx, |wb, cx| {
                 if wb.workspace_gen != gen || wb.git_diff_gen != diff_gen {
                     return;
                 }
                 wb.notice = Some(notice);
-                if !text.is_empty() {
-                    wb.git_diff = Some(GitDiffView {
+                if !contents.unified_diff.is_empty()
+                    || !contents.original.is_empty()
+                    || !contents.modified.is_empty()
+                {
+                    wb.close_git_graph();
+                    wb.leave_agents_overlay_for_diff(None);
+                    wb.git_diff = Some(wb.build_git_diff_view(
                         repo_root,
-                        entry: git::GitEntry {
+                        git::GitEntry {
                             path: rel,
                             code: 'M',
                             orig_path: None,
                         },
-                        staged: false,
-                        text,
-                    });
-                    wb.close_git_graph();
+                        false,
+                        true,
+                        contents,
+                        cx,
+                    ));
                     wb.diff_open = true;
                 }
                 cx.notify();
@@ -1845,8 +1851,46 @@ impl Workbench {
         }
     }
 
+    /// Un-maximizes panels and terminal so opening a Git diff or Git Graph from
+    /// the Agents view immediately reveals the center diff section.
+    pub(super) fn leave_agents_overlay_for_diff(&mut self, window: Option<&mut Window>) {
+        let was_maximized = self.terminal_maximized;
+        self.terminal_maximized = false;
+        self.left_maximized = false;
+        self.right_maximized = false;
+        if was_maximized {
+            if let Some(w) = window {
+                self.sync_terminal_sizes(w);
+            }
+        }
+    }
+
+    fn focused_diff_editor(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<Entity<EditorView>> {
+        if !self.diff_open {
+            return None;
+        }
+        let diff = self.git_diff.as_ref()?;
+        if let Some(left) = &diff.left_editor {
+            if left.read(cx).focus_handle(cx).is_focused(window) {
+                return Some(left.clone());
+            }
+        }
+        diff.right_editor
+            .clone()
+            .or_else(|| diff.left_editor.clone())
+    }
+
     fn focus_active_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.input_focus = InputFocus::Editor;
+        if let Some(diff_ed) = self.focused_diff_editor(window, cx) {
+            let fh = diff_ed.read(cx).focus_handle(cx);
+            window.focus(&fh, cx);
+            return;
+        }
         if !self.tabs.is_empty() {
             self.tabs_scroll.scroll_to_item(self.active_tab);
         }
@@ -3010,6 +3054,12 @@ impl Workbench {
         cx: &mut Context<Self>,
         f: impl FnOnce(&mut EditorView, &mut Window, &mut Context<EditorView>),
     ) {
+        if let Some(editor) = self.focused_diff_editor(window, cx) {
+            editor.update(cx, |e, cx| f(e, window, cx));
+            self.sync_title(window, cx);
+            cx.notify();
+            return;
+        }
         if let Some(editor) = self.tabs.get(self.active_tab).cloned() {
             editor.update(cx, |e, cx| f(e, window, cx));
             self.sync_title(window, cx);
@@ -3965,7 +4015,11 @@ impl Workbench {
                 icons::AGENTS,
                 agents_active,
                 cx.listener(|this, _e, w, cx| {
-                    if this.left_open && this.left_panel == LeftPanel::Agents {
+                    if this.left_open
+                        && this.left_panel == LeftPanel::Agents
+                        && !this.diff_open
+                        && !this.git_graph_open
+                    {
                         this.left_open = false;
                         if this.terminal_maximized {
                             this.terminal_maximized = false;

@@ -13,7 +13,9 @@ use gpui::{
     ScrollEvent, ShapedLine, SharedString, Style, Styled, TextAlign, TextRun, UnderlineStyle,
     Window,
 };
-use terminal::{MouseButtonCode, MouseEventKind, MouseModifiers, TermScreen, TerminalSession};
+use terminal::{
+    MouseButtonCode, MouseEventKind, MouseModifiers, TermScreen, TerminalSelection, TerminalSession,
+};
 use workspace::{AgentHarness, AgentSessionMeta, AgentStatus};
 
 use super::agents_panel::{
@@ -59,6 +61,8 @@ impl TerminalLayout {
 struct TerminalElement {
     screen: TermScreen,
     default_fg: Hsla,
+    selection: Option<TerminalSelection>,
+    selection_bg: Hsla,
     layout: Rc<Cell<Option<TerminalLayout>>>,
 }
 
@@ -197,6 +201,27 @@ impl Element for TerminalElement {
                     }
                 } else {
                     text_runs.push((point(x, y), shaped));
+                }
+            }
+        }
+
+        if let Some(sel) = self.selection {
+            let ((start_row, start_col), (end_row, end_col)) = sel.ordered();
+            let max_row = rows.saturating_sub(1);
+            let max_col = cols.saturating_sub(1);
+            let r0 = start_row.min(max_row);
+            let r1 = end_row.min(max_row);
+            for r in r0..=r1 {
+                let c0 = if r == r0 { start_col.min(max_col) } else { 0 };
+                let c1 = if r == r1 { end_col.min(max_col) } else { max_col };
+                if c0 <= c1 {
+                    let x = bounds.origin.x + px(c0 as f32 * cell_w);
+                    let y = bounds.origin.y + px(r as f32 * cell_h);
+                    let w = px((c1 - c0 + 1) as f32 * cell_w);
+                    bg_quads.push((
+                        Bounds::new(point(x, y), size(w, px(cell_h))),
+                        self.selection_bg,
+                    ));
                 }
             }
         }
@@ -560,27 +585,40 @@ impl Workbench {
             return;
         }
 
-        // Copy visible screen (Ctrl+Shift+C).
+        // Copy selected text (or visible screen fallback) on Ctrl+Shift+C.
         if mods.control && mods.shift && key.eq_ignore_ascii_case("c") {
-            let (lines, _) = term.snapshot();
-            let text = lines
-                .into_iter()
-                .rev()
-                .skip_while(|l| l.is_empty())
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect::<Vec<_>>()
-                .join("\n");
+            let text = term.selected_text().unwrap_or_else(|| {
+                let (lines, _) = term.snapshot();
+                lines
+                    .into_iter()
+                    .rev()
+                    .skip_while(|l| l.is_empty())
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            });
             if !text.is_empty() {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
             }
             return;
         }
 
+        // Ctrl+C copies when there is an active selection; otherwise sends SIGINT to PTY.
+        if mods.control && !mods.shift && !mods.alt && key.eq_ignore_ascii_case("c") {
+            if let Some(text) = term.selected_text() {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                term.clear_selection();
+                cx.notify();
+                return;
+            }
+        }
+
         // Paste (Ctrl+Shift+V).
         if mods.control && mods.shift && key.eq_ignore_ascii_case("v") {
             if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                term.clear_selection();
                 let payload = if term.bracketed_paste() {
                     format!("\x1b[200~{text}\x1b[201~")
                 } else {
@@ -596,6 +634,10 @@ impl Workbench {
         if let Some(data) =
             encode_terminal_key(key, event.keystroke.key_char.as_deref(), mods, app_cursor)
         {
+            if term.selection().is_some() {
+                term.clear_selection();
+                cx.notify();
+            }
             let _ = term.write_input(&data);
         }
     }
@@ -615,6 +657,34 @@ impl Workbench {
         };
         let (row, col) = layout.cell_for_point(event.position);
         if let Some(term) = self.terminals.get_mut(self.active_terminal) {
+            let local_select = btn == MouseButtonCode::Left
+                && should_use_local_selection(event.modifiers.shift, term.mouse_tracking_enabled());
+            if local_select {
+                let sel = if event.click_count >= 3 {
+                    TerminalSelection {
+                        anchor: (row, 0),
+                        head: (row, layout.cols.saturating_sub(1)),
+                        dragging: false,
+                    }
+                } else if event.click_count == 2 {
+                    let (start_col, end_col) = term.word_bounds_at(row, col);
+                    TerminalSelection {
+                        anchor: (row, start_col),
+                        head: (row, end_col),
+                        dragging: false,
+                    }
+                } else {
+                    TerminalSelection {
+                        anchor: (row, col),
+                        head: (row, col),
+                        dragging: true,
+                    }
+                };
+                term.set_selection(Some(sel));
+                cx.notify();
+                return;
+            }
+            term.clear_selection();
             if let Some(seq) = term.encode_mouse(
                 MouseEventKind::Down(btn),
                 row,
@@ -636,6 +706,19 @@ impl Workbench {
         };
         let (row, col) = layout.cell_for_point(event.position);
         if let Some(term) = self.terminals.get_mut(self.active_terminal) {
+            if let Some(mut sel) = term.selection() {
+                if sel.dragging {
+                    sel.head = (row, col);
+                    sel.dragging = false;
+                    if sel.anchor == sel.head {
+                        term.clear_selection();
+                    } else {
+                        term.set_selection(Some(sel));
+                    }
+                    cx.notify();
+                    return;
+                }
+            }
             if let Some(seq) = term.encode_mouse(
                 MouseEventKind::Up(btn),
                 row,
@@ -656,11 +739,21 @@ impl Workbench {
             return;
         };
         let (row, col) = layout.cell_for_point(event.position);
-        let kind = match event.pressed_button.and_then(map_mouse_button) {
-            Some(btn) => MouseEventKind::Drag(btn),
-            None => MouseEventKind::Move,
-        };
         if let Some(term) = self.terminals.get_mut(self.active_terminal) {
+            if let Some(mut sel) = term.selection() {
+                if sel.dragging {
+                    if sel.head != (row, col) {
+                        sel.head = (row, col);
+                        term.set_selection(Some(sel));
+                        cx.notify();
+                    }
+                    return;
+                }
+            }
+            let kind = match event.pressed_button.and_then(map_mouse_button) {
+                Some(btn) => MouseEventKind::Drag(btn),
+                None => MouseEventKind::Move,
+            };
             if let Some(seq) =
                 term.encode_mouse(kind, row, col, map_mouse_modifiers(event.modifiers))
             {
@@ -910,10 +1003,13 @@ impl Workbench {
             .on_mouse_move(cx.listener(|this, e, _w, cx| this.on_terminal_mouse_move(e, cx)));
 
         let default_fg = hsla(t.editor_fg);
+        let selection_bg = hsla(t.selection_bg);
         if let Some(term) = self.terminals.get(self.active_terminal) {
             body = body.child(TerminalElement {
                 screen: term.screen(focused),
                 default_fg,
+                selection: term.selection(),
+                selection_bg,
                 layout: Rc::clone(&self.terminal_layout),
             });
         } else if let Some(err) = &self.terminal_error {
@@ -1068,11 +1164,26 @@ fn terminal_tab_label(
     }
 }
 
+/// Decides whether a left-mouse interaction should perform local text selection
+/// instead of forwarding to the PTY. Local selection is used whenever the running
+/// program has not enabled mouse tracking, or whenever Shift is held as an override.
+fn should_use_local_selection(shift: bool, mouse_tracking_enabled: bool) -> bool {
+    shift || !mouse_tracking_enabled
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
     use super::*;
+
+    #[test]
+    fn local_selection_decision_respects_mouse_tracking_and_shift_override() {
+        assert!(should_use_local_selection(false, false));
+        assert!(!should_use_local_selection(false, true));
+        assert!(should_use_local_selection(true, true));
+        assert!(should_use_local_selection(true, false));
+    }
 
     #[test]
     fn terminal_tab_label_uses_agent_name_badge_and_status_when_owned() {

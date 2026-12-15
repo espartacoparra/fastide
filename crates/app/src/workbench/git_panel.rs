@@ -2,16 +2,21 @@
 //! commit box, staged/unstaged lists with hover actions, plus the center diff
 //! editor and empty states.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use git::{side_by_side_diff, DiffKind, DiffRow, GitEntry, GitGraphCommit, GitRepo, GitStatus};
+use git::{
+    side_by_side_diff, DiffFileContents, DiffKind, DiffRow, GitEntry, GitGraphCommit, GitRepo,
+    GitStatus,
+};
 use gpui::{
-    div, px, rgb, ClipboardItem, Context, CursorStyle, Div, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Pixels, Point,
-    StatefulInteractiveElement, Styled, Window,
+    div, px, rgb, AppContext, ClipboardItem, Context, CursorStyle, Div, Entity, Focusable,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement,
+    Pixels, Point, StatefulInteractiveElement, Styled, Subscription, Window,
 };
 
 use super::{InputFocus, Workbench, TABS_BAR_HEIGHT};
+use crate::editor::{DiffLineKind, EditorView};
 use crate::icons;
 use crate::theme::hsla;
 
@@ -411,12 +416,47 @@ impl RepoState {
     }
 }
 
+/// Returns `true` only when the right-hand diff pane represents the editable
+/// current working-tree file (not staged index, not a historical commit, not deleted).
+pub(super) fn diff_is_editable(staged: bool, is_commit: bool, entry_code: char) -> bool {
+    !staged && !is_commit && entry_code != 'D'
+}
+
+/// Computes 0-based per-line diff highlight maps for the left (original) and right (modified)
+/// panes from a unified diff string.
+pub(super) fn diff_line_highlights(
+    unified_diff: &str,
+) -> (HashMap<usize, DiffLineKind>, HashMap<usize, DiffLineKind>) {
+    let mut left = HashMap::new();
+    let mut right = HashMap::new();
+    for row in side_by_side_diff(unified_diff) {
+        match row.kind {
+            DiffKind::Delete | DiffKind::Add => {
+                if let Some(old) = &row.old {
+                    left.insert(old.line_no.saturating_sub(1), DiffLineKind::Removed);
+                }
+                if let Some(new) = &row.new {
+                    right.insert(new.line_no.saturating_sub(1), DiffLineKind::Added);
+                }
+            }
+            DiffKind::Context | DiffKind::Hunk => {}
+        }
+    }
+    (left, right)
+}
+
 /// Diff currently shown in the center editor area.
 pub(super) struct GitDiffView {
     pub repo_root: PathBuf,
     pub entry: GitEntry,
     pub staged: bool,
-    pub text: String,
+    pub is_commit: bool,
+    pub editable: bool,
+    pub left_editor: Option<Entity<EditorView>>,
+    pub right_editor: Option<Entity<EditorView>>,
+    pub last_left_scroll_y: Pixels,
+    pub last_right_scroll_y: Pixels,
+    pub _sync_subs: Vec<Subscription>,
 }
 
 /// Rows rendered per side-by-side diff before the view reports truncation.
@@ -929,6 +969,159 @@ impl Workbench {
         .detach();
     }
 
+    /// Builds a `GitDiffView` populated with paired `EditorView` entities:
+    /// - Left pane (original) is always `read_only = true` (selectable & copyable).
+    /// - Right pane is editable only for live Working Tree files (`diff_is_editable`).
+    pub(super) fn build_git_diff_view(
+        &self,
+        repo_root: PathBuf,
+        entry: GitEntry,
+        staged: bool,
+        is_commit: bool,
+        contents: DiffFileContents,
+        cx: &mut Context<Self>,
+    ) -> GitDiffView {
+        let editable = diff_is_editable(staged, is_commit, entry.code);
+        let full_path = repo_root.join(&entry.path);
+        let (left_kinds, right_kinds) = diff_line_highlights(&contents.unified_diff);
+        let theme = self.theme.clone();
+        let font_scale = self.editor_font_scale;
+        let tab_size = self.settings.tab_size;
+        let insert_spaces = self.settings.insert_spaces;
+        let trim_ws = self.settings.trim_trailing_whitespace;
+
+        // If the working-tree file is already open with unsaved edits in a tab,
+        // seed the editable right pane from that tab so we never show stale disk text.
+        let right_text = if editable {
+            self.tabs
+                .iter()
+                .find(|tab| {
+                    let v = tab.read(cx);
+                    v.is_dirty() && v.file_path().is_some_and(|p| p == &full_path)
+                })
+                .map(|tab| tab.read(cx).buffer_text())
+                .unwrap_or(contents.modified)
+        } else {
+            contents.modified
+        };
+
+        let left_path = Some(full_path.clone());
+        let left_theme = theme.clone();
+        let left_editor = cx.new(|cx| {
+            let mut ed = EditorView::new_with_content(&contents.original, left_path, true, cx);
+            ed.theme = left_theme;
+            ed.font_scale = font_scale;
+            ed.tab_size = tab_size;
+            ed.insert_spaces = insert_spaces;
+            ed.diff_line_kinds = left_kinds;
+            ed
+        });
+
+        let right_path = Some(full_path);
+        let right_editor = cx.new(|cx| {
+            let mut ed = EditorView::new_with_content(&right_text, right_path, !editable, cx);
+            ed.theme = theme;
+            ed.font_scale = font_scale;
+            ed.tab_size = tab_size;
+            ed.insert_spaces = insert_spaces;
+            ed.trim_trailing_whitespace_on_save = trim_ws;
+            ed.diff_line_kinds = right_kinds;
+            ed
+        });
+
+        // Synchronize vertical scrolling between left and right diff panes.
+        let left_sub = cx.observe(&left_editor, |wb, left, cx| {
+            let y = left.read(cx).scroll_y_px();
+            if let Some(diff) = wb.git_diff.as_mut() {
+                if (f32::from(y) - f32::from(diff.last_left_scroll_y)).abs() > 0.5 {
+                    diff.last_left_scroll_y = y;
+                    diff.last_right_scroll_y = y;
+                    if let Some(right) = diff.right_editor.clone() {
+                        right.update(cx, |e, cx| e.sync_scroll_y(y, cx));
+                    }
+                }
+            }
+        });
+        let right_sub = cx.observe(&right_editor, |wb, right, cx| {
+            let y = right.read(cx).scroll_y_px();
+            if let Some(diff) = wb.git_diff.as_mut() {
+                if (f32::from(y) - f32::from(diff.last_right_scroll_y)).abs() > 0.5 {
+                    diff.last_right_scroll_y = y;
+                    diff.last_left_scroll_y = y;
+                    if let Some(left) = diff.left_editor.clone() {
+                        left.update(cx, |e, cx| e.sync_scroll_y(y, cx));
+                    }
+                }
+            }
+        });
+
+        GitDiffView {
+            repo_root,
+            entry,
+            staged,
+            is_commit,
+            editable,
+            left_editor: Some(left_editor),
+            right_editor: Some(right_editor),
+            last_left_scroll_y: px(0.0),
+            last_right_scroll_y: px(0.0),
+            _sync_subs: vec![left_sub, right_sub],
+        }
+    }
+
+    /// Saves the editable right-hand Working Tree diff editor (if active), syncs any
+    /// matching open tab, and refreshes Git status & diff highlights.
+    pub(super) fn save_diff_editor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((right_editor, path, repo_root)) = self.git_diff.as_ref().and_then(|d| {
+            if !d.editable {
+                return None;
+            }
+            let ed = d.right_editor.clone()?;
+            let p = d.repo_root.join(&d.entry.path);
+            Some((ed, p, d.repo_root.clone()))
+        }) else {
+            return false;
+        };
+
+        right_editor.update(cx, |e, cx| e.save_file(window, cx));
+        let (saved_text, still_dirty) = {
+            let v = right_editor.read(cx);
+            (v.buffer_text(), v.is_dirty())
+        };
+        if still_dirty {
+            return false;
+        }
+
+        // Keep any open tab for the same file in sync with the saved content.
+        for tab in self.tabs.clone() {
+            let matches = tab
+                .read(cx)
+                .file_path()
+                .is_some_and(|p| p == &path);
+            if matches {
+                tab.update(cx, |e, cx| {
+                    e.replace_document_text(&saved_text, true, cx);
+                });
+            }
+        }
+
+        self.refresh_git(cx);
+        if let Some(repo_idx) = self
+            .git_repos
+            .iter()
+            .position(|r| r.repo.root() == repo_root)
+        {
+            self.reload_git_diff_for(repo_idx, cx);
+        }
+        self.sync_title(window, cx);
+        cx.notify();
+        true
+    }
+
     pub(super) fn show_git_diff(
         &mut self,
         repo_idx: usize,
@@ -938,16 +1131,24 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         self.close_git_graph();
+        self.leave_agents_overlay_for_diff(Some(window));
         if let Some(state) = self.git_repos.get_mut(repo_idx) {
             let repo = state.repo.clone();
             let repo_root = repo.root().to_path_buf();
             let entry_owned = entry.clone();
+            let editable = diff_is_editable(staged, false, entry_owned.code);
             state.confirm_discard = None;
             self.git_diff = Some(GitDiffView {
                 repo_root: repo_root.clone(),
                 entry: entry_owned.clone(),
                 staged,
-                text: String::new(),
+                is_commit: false,
+                editable,
+                left_editor: None,
+                right_editor: None,
+                last_left_scroll_y: px(0.0),
+                last_right_scroll_y: px(0.0),
+                _sync_subs: Vec::new(),
             });
             self.diff_open = true;
             self.active_git_repo = repo_idx;
@@ -957,25 +1158,28 @@ impl Workbench {
 
             cx.spawn(async move |this, cx| {
                 let entry_bg = entry_owned.clone();
-                let text = cx
+                let contents = cx
                     .background_executor()
-                    .spawn(async move { repo.diff_file(&entry_bg, staged) })
+                    .spawn(async move { repo.diff_file_contents(&entry_bg, staged) })
                     .await;
                 let _ = this.update(cx, |wb, cx| {
                     if wb.workspace_gen != gen || wb.git_diff_gen != diff_gen || !wb.diff_open {
                         return;
                     }
-                    wb.git_diff = Some(GitDiffView {
+                    wb.git_diff = Some(wb.build_git_diff_view(
                         repo_root,
-                        entry: entry_owned,
+                        entry_owned,
                         staged,
-                        text,
-                    });
+                        false,
+                        contents,
+                        cx,
+                    ));
                     cx.notify();
                 });
             })
             .detach();
         }
+        self.input_focus = InputFocus::Editor;
         window.focus(&self.focus_handle, cx);
         cx.notify();
     }
@@ -1003,6 +1207,17 @@ impl Workbench {
         let Some(view) = self.git_diff.as_ref() else {
             return;
         };
+        if view.is_commit {
+            return;
+        }
+        // Do not clobber unsaved edits while the user is actively editing the right pane.
+        if view
+            .right_editor
+            .as_ref()
+            .is_some_and(|ed| ed.read(cx).is_dirty())
+        {
+            return;
+        }
         let Some(state) = self
             .git_repos
             .iter()
@@ -1029,20 +1244,30 @@ impl Workbench {
 
         cx.spawn(async move |this, cx| {
             let entry_bg = entry.clone();
-            let text = cx
+            let contents = cx
                 .background_executor()
-                .spawn(async move { repo.diff_file(&entry_bg, staged) })
+                .spawn(async move { repo.diff_file_contents(&entry_bg, staged) })
                 .await;
             let _ = this.update(cx, |wb, cx| {
                 if wb.workspace_gen != gen || wb.git_diff_gen != diff_gen || !wb.diff_open {
                     return;
                 }
-                wb.git_diff = Some(GitDiffView {
+                if wb
+                    .git_diff
+                    .as_ref()
+                    .and_then(|d| d.right_editor.as_ref())
+                    .is_some_and(|ed| ed.read(cx).is_dirty())
+                {
+                    return;
+                }
+                wb.git_diff = Some(wb.build_git_diff_view(
                     repo_root,
                     entry,
                     staged,
-                    text,
-                });
+                    false,
+                    contents,
+                    cx,
+                ));
                 cx.notify();
             });
         })
@@ -1071,9 +1296,7 @@ impl Workbench {
         self.active_git_repo = repo_idx;
         self.diff_open = false;
         self.git_graph_open = true;
-        self.right_maximized = false;
-        self.left_maximized = false;
-        self.terminal_maximized = false;
+        self.leave_agents_overlay_for_diff(Some(window));
         self.load_git_graph(cx);
         window.focus(&self.focus_handle, cx);
         cx.notify();
@@ -1453,36 +1676,86 @@ impl Workbench {
             return div().flex_1().min_h_0().w_full();
         };
 
-        let mut body = div()
-            .id("diff-scroll")
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .flex()
-            .flex_col()
-            .overflow_y_scroll()
-            .font_family(crate::editor::EditorView::mono_font_family())
-            .text_size(px(12.0))
-            .text_color(hsla(t.editor_fg))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _e, w, cx| {
-                    this.input_focus = InputFocus::Editor;
-                    w.focus(&this.focus_handle, cx);
-                }),
-            );
+        let right_dirty = view
+            .right_editor
+            .as_ref()
+            .is_some_and(|ed| ed.read(cx).is_dirty());
 
-        if view.text.trim().is_empty() {
-            body = body.child(
-                div()
-                    .p(px(8.0))
-                    .text_color(hsla(t.muted_fg))
-                    .child("No textual changes to show."),
-            );
+        let body = if let (Some(left_ed), Some(right_ed)) =
+            (view.left_editor.clone(), view.right_editor.clone())
+        {
+            let left_for_focus = left_ed.clone();
+            let right_for_focus = right_ed.clone();
+            div()
+                .id("diff-editors")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_row()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .id("diff-pane-left")
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .overflow_hidden()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _e, w, cx| {
+                                this.input_focus = InputFocus::Editor;
+                                let fh = left_for_focus.read(cx).focus_handle(cx);
+                                w.focus(&fh, cx);
+                            }),
+                        )
+                        .child(left_ed),
+                )
+                .child(div().w(px(2.0)).h_full().flex_shrink_0().bg(rgb(0x525252)))
+                .child(
+                    div()
+                        .id("diff-pane-right")
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .overflow_hidden()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _e, w, cx| {
+                                this.input_focus = InputFocus::Editor;
+                                let fh = right_for_focus.read(cx).focus_handle(cx);
+                                w.focus(&fh, cx);
+                            }),
+                        )
+                        .child(right_ed),
+                )
         } else {
-            let all_rows = side_by_side_diff(&view.text);
-            body = append_diff_rows(body, &all_rows, t);
-        }
+            div()
+                .id("diff-scroll")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.0))
+                .text_color(hsla(t.muted_fg))
+                .child("Loading diff…")
+        };
+
+        let right_header_label = if view.is_commit {
+            format!("Commit (Read-only) — {}", view.entry.file_name())
+        } else if view.staged {
+            format!("Staged (Index · Read-only) — {}", view.entry.file_name())
+        } else if view.editable {
+            format!(
+                "Working Tree (Editable · Ctrl+S){} — {}",
+                if right_dirty { " ●" } else { "" },
+                view.entry.file_name()
+            )
+        } else {
+            format!("Working Tree (Read-only) — {}", view.entry.file_name())
+        };
 
         div()
             .flex_1()
@@ -1505,10 +1778,13 @@ impl Workbench {
                     .text_size(px(12.0))
                     .text_color(hsla(t.tab_active_fg))
                     .child(format!(
-                        "{} · {}{}",
+                        "{}{} · {}{}",
                         view.entry.file_name(),
+                        if right_dirty { " ●" } else { "" },
                         status_label(view.entry.code),
-                        if view.staged {
+                        if view.is_commit {
+                            " (Commit)"
+                        } else if view.staged {
                             " (Index)"
                         } else {
                             " (Working Tree)"
@@ -1558,7 +1834,7 @@ impl Workbench {
                             .flex()
                             .items_center()
                             .overflow_hidden()
-                            .child(format!("Original — {}", view.entry.file_name())),
+                            .child(format!("Original (Read-only) — {}", view.entry.file_name())),
                     )
                     .child(div().w(px(2.0)).h_full().flex_shrink_0().bg(rgb(0x525252)))
                     .child(
@@ -1569,11 +1845,7 @@ impl Workbench {
                             .flex()
                             .items_center()
                             .overflow_hidden()
-                            .child(if view.staged {
-                                format!("Staged (Index) — {}", view.entry.file_name())
-                            } else {
-                                format!("Modified (Working Tree) — {}", view.entry.file_name())
-                            }),
+                            .child(right_header_label),
                     ),
             )
             .child(body)
@@ -2998,5 +3270,30 @@ mod tests {
         assert_eq!(input.selected_text(), Some(": "));
         input.backspace();
         assert_eq!(input.text(), "fix");
+    }
+
+    #[test]
+    fn diff_is_editable_only_for_live_working_tree_files() {
+        use super::diff_is_editable;
+
+        assert!(diff_is_editable(false, false, 'M'));
+        assert!(diff_is_editable(false, false, 'U'));
+        assert!(diff_is_editable(false, false, 'A'));
+        assert!(!diff_is_editable(false, false, 'D'));
+        assert!(!diff_is_editable(true, false, 'M'));
+        assert!(!diff_is_editable(false, true, 'M'));
+    }
+
+    #[test]
+    fn diff_line_highlights_maps_removed_added_and_modified_lines() {
+        use super::{diff_line_highlights, DiffLineKind};
+
+        let diff = "@@ -1,3 +1,4 @@\n ctx\n-old_line\n+new_line\n+extra_line\n end\n";
+        let (left, right) = diff_line_highlights(diff);
+        assert_eq!(left.get(&1), Some(&DiffLineKind::Removed));
+        assert_eq!(left.get(&0), None);
+        assert_eq!(right.get(&1), Some(&DiffLineKind::Added));
+        assert_eq!(right.get(&2), Some(&DiffLineKind::Added));
+        assert_eq!(right.get(&0), None);
     }
 }

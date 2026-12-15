@@ -94,6 +94,90 @@ pub struct MouseModifiers {
     pub ctrl: bool,
 }
 
+/// Cell-grid text selection in a terminal viewport (0-based `(row, col)` inclusive).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalSelection {
+    pub anchor: (u16, u16),
+    pub head: (u16, u16),
+    pub dragging: bool,
+}
+
+impl TerminalSelection {
+    /// Returns `(start, end)` ordered top-to-bottom, left-to-right.
+    pub fn ordered(&self) -> ((u16, u16), (u16, u16)) {
+        if self.anchor <= self.head {
+            (self.anchor, self.head)
+        } else {
+            (self.head, self.anchor)
+        }
+    }
+}
+
+/// Extracts the text covered by `selection` from plain-text grid rows (0-based).
+/// Trims trailing whitespace on each selected line and joins lines with `\n`.
+pub fn extract_selection_from_rows(rows: &[String], selection: TerminalSelection) -> String {
+    if rows.is_empty() {
+        return String::new();
+    }
+    let ((start_row, start_col), (end_row, end_col)) = selection.ordered();
+    let max_row = rows.len().saturating_sub(1);
+    let r0 = (start_row as usize).min(max_row);
+    let r1 = (end_row as usize).min(max_row);
+
+    let mut out = Vec::with_capacity(r1 - r0 + 1);
+    for r in r0..=r1 {
+        let chars: Vec<char> = rows[r].chars().collect();
+        if chars.is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        let c0 = if r == r0 { start_col as usize } else { 0 };
+        let c1 = if r == r1 {
+            (end_col as usize).min(chars.len().saturating_sub(1))
+        } else {
+            chars.len().saturating_sub(1)
+        };
+        if c0 > c1 || c0 >= chars.len() {
+            out.push(String::new());
+        } else {
+            let slice: String = chars[c0..=c1].iter().collect();
+            out.push(slice.trim_end().to_string());
+        }
+    }
+    out.join("\n")
+}
+
+/// Computes inclusive `(start_col, end_col)` of the word (or contiguous whitespace/punctuation)
+/// around `col` on a single terminal row.
+pub fn word_bounds_in_row(line: &str, col: u16) -> (u16, u16) {
+    let chars: Vec<char> = line.chars().collect();
+    if chars.is_empty() {
+        return (col, col);
+    }
+    let idx = (col as usize).min(chars.len().saturating_sub(1));
+    let is_word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':');
+    let target_word = is_word(chars[idx]);
+    let target_space = chars[idx].is_whitespace();
+    let same_class = |c: char| {
+        if target_word {
+            is_word(c)
+        } else if target_space {
+            c.is_whitespace()
+        } else {
+            !is_word(c) && !c.is_whitespace()
+        }
+    };
+    let mut start = idx;
+    while start > 0 && same_class(chars[start - 1]) {
+        start -= 1;
+    }
+    let mut end = idx;
+    while end + 1 < chars.len() && same_class(chars[end + 1]) {
+        end += 1;
+    }
+    (start as u16, end as u16)
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TermScreen {
     pub rows: Vec<Vec<TermSpan>>,
@@ -152,6 +236,7 @@ pub struct TerminalSession {
     rows: u16,
     cols: u16,
     scroll_offset: usize,
+    selection: Option<TerminalSelection>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -518,6 +603,7 @@ impl TerminalSession {
             rows,
             cols,
             scroll_offset: 0,
+            selection: None,
         })
     }
 
@@ -594,6 +680,62 @@ impl TerminalSession {
             .lock()
             .map(|p| p.screen().alternate_screen())
             .unwrap_or(false)
+    }
+
+    /// Whether the running program currently has terminal mouse tracking enabled.
+    pub fn mouse_tracking_enabled(&self) -> bool {
+        self.parser
+            .lock()
+            .map(|p| p.screen().mouse_protocol_mode() != vt100::MouseProtocolMode::None)
+            .unwrap_or(false)
+    }
+
+    /// Current local text selection in the visible terminal grid, if any.
+    pub fn selection(&self) -> Option<TerminalSelection> {
+        self.selection
+    }
+
+    /// Sets or clears the local text selection.
+    pub fn set_selection(&mut self, selection: Option<TerminalSelection>) {
+        self.selection = selection;
+    }
+
+    /// Clears any local text selection.
+    pub fn clear_selection(&mut self) {
+        self.selection = None;
+    }
+
+    /// Extracts the plain text covered by the current local selection, if any.
+    pub fn selected_text(&self) -> Option<String> {
+        let sel = self.selection?;
+        let parser = self.parser.lock().ok()?;
+        let screen = parser.screen();
+        let (_, cols) = screen.size();
+        let rows: Vec<String> = screen.rows(0, cols).collect();
+        let text = extract_selection_from_rows(&rows, sel);
+        if text.is_empty() {
+            None
+        } else {
+            Some(text)
+        }
+    }
+
+    /// Finds inclusive `(start_col, end_col)` of the word at `(row, col)` on the visible screen.
+    pub fn word_bounds_at(&self, row: u16, col: u16) -> (u16, u16) {
+        let line = {
+            let Ok(parser) = self.parser.lock() else {
+                return (col, col);
+            };
+            let screen = parser.screen();
+            let (_, cols) = screen.size();
+            let line = screen.rows(0, cols).nth(row as usize);
+            line
+        };
+        if let Some(line) = line {
+            word_bounds_in_row(&line, col)
+        } else {
+            (col, col)
+        }
     }
 
     /// Encodes a terminal mouse event at 0-based `(row, col)` if the running app
@@ -703,6 +845,7 @@ impl TerminalSession {
 
     /// Scrolls the scrollback view; positive `delta` moves towards older output.
     pub fn scroll_by(&mut self, delta: isize) {
+        self.selection = None;
         let next = (self.scroll_offset as isize + delta).max(0) as usize;
         if let Ok(mut p) = self.parser.lock() {
             p.set_scrollback(next);
@@ -1107,5 +1250,42 @@ mod tests {
             MouseModifiers::default(),
         );
         assert_eq!(up, Some(b"\x1b[<0;8;4m".to_vec()));
+        assert!(session.mouse_tracking_enabled());
+    }
+
+    #[test]
+    fn selection_ordering_and_text_extraction() {
+        let rows = vec![
+            "hello world   ".to_string(),
+            "second line   ".to_string(),
+            "third row     ".to_string(),
+        ];
+
+        // Forward single-line selection.
+        let sel = TerminalSelection {
+            anchor: (0, 6),
+            head: (0, 10),
+            dragging: false,
+        };
+        assert_eq!(extract_selection_from_rows(&rows, sel), "world");
+
+        // Backward multi-line selection (dragged bottom-right to top-left).
+        let rev = TerminalSelection {
+            anchor: (2, 4),
+            head: (0, 6),
+            dragging: false,
+        };
+        assert_eq!(rev.ordered(), ((0, 6), (2, 4)));
+        assert_eq!(
+            extract_selection_from_rows(&rows, rev),
+            "world\nsecond line\nthird"
+        );
+    }
+
+    #[test]
+    fn word_bounds_selects_identifiers_and_paths() {
+        let line = "error: src/main.rs:42 failed";
+        assert_eq!(word_bounds_in_row(line, 12), (7, 20)); // "src/main.rs:42"
+        assert_eq!(word_bounds_in_row(line, 23), (22, 27)); // "failed"
     }
 }

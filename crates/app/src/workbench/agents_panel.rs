@@ -227,8 +227,15 @@ pub(super) fn add_agent_workspace_for_dir(manager: &mut AgentManagerState, dir: 
 }
 
 impl Workbench {
-    /// Shows the Agents sidebar.
+    /// Shows the Agents sidebar and closes any open diff/graph overlay so the
+    /// Agents view is immediately visible in the center area.
     pub(super) fn show_agents_panel(&mut self, cx: &mut Context<Self>) {
+        if self.diff_open {
+            self.close_git_diff();
+        }
+        if self.git_graph_open {
+            self.close_git_graph();
+        }
         self.left_panel = LeftPanel::Agents;
         self.left_open = true;
         cx.notify();

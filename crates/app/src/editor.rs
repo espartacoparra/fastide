@@ -113,6 +113,13 @@ pub enum EditorEvent {
     Saved,
 }
 
+/// Per-line diff background highlight kind used when `EditorView` renders a diff pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffLineKind {
+    Added,
+    Removed,
+}
+
 impl gpui::EventEmitter<EditorEvent> for EditorView {}
 
 pub struct EditorView {
@@ -120,6 +127,8 @@ pub struct EditorView {
     pub(crate) selections: SelectionSet,
     pub(crate) file_path: Option<PathBuf>,
     pub(crate) language: Language,
+    pub(crate) read_only: bool,
+    pub(crate) diff_line_kinds: HashMap<usize, DiffLineKind>,
     pub(crate) git_markers: HashMap<usize, GutterMark>,
     pub(crate) git_baseline: Option<GutterBaseline>,
     pub(crate) blame_lines: HashMap<usize, BlameLine>,
@@ -172,6 +181,8 @@ impl EditorView {
             selections: SelectionSet::new(),
             file_path,
             language,
+            read_only: false,
+            diff_line_kinds: HashMap::new(),
             git_markers: HashMap::new(),
             git_baseline: None,
             blame_lines: HashMap::new(),
@@ -202,6 +213,76 @@ impl EditorView {
             hover_text: None,
             is_selecting: false,
             status_message,
+        }
+    }
+
+    /// Creates an `EditorView` from in-memory text (used for diff panes).
+    /// Does not steal window focus on construction.
+    pub fn new_with_content(
+        text: &str,
+        file_path: Option<PathBuf>,
+        read_only: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let buffer = Buffer::from_text(text);
+        let language = Language::from_path(file_path.as_deref());
+        let focus_handle = cx.focus_handle();
+
+        Self {
+            buffer,
+            selections: SelectionSet::new(),
+            file_path,
+            language,
+            read_only,
+            diff_line_kinds: HashMap::new(),
+            git_markers: HashMap::new(),
+            git_baseline: None,
+            blame_lines: HashMap::new(),
+            git_markers_revision: 0,
+            diagnostics: Vec::new(),
+            find_matches: Vec::new(),
+            find_index: 0,
+            find_case_sensitive: false,
+            find_whole_word: false,
+            find_regex: false,
+            focus_handle,
+            scroll_y: px(0.0),
+            scroll_target_y: px(0.0),
+            scroll_animating: false,
+            scroll_x: px(0.0),
+            marked_range: None,
+            last_layout: None,
+            font_scale: 1.0,
+            word_wrap: false,
+            tab_size: 4,
+            insert_spaces: true,
+            trim_trailing_whitespace_on_save: false,
+            edit_version: 0,
+            theme: Theme::dark_plus(),
+            error_lens_enabled: false,
+            inline_completions: Vec::new(),
+            inline_selected: 0,
+            hover_text: None,
+            is_selecting: false,
+            status_message: None,
+        }
+    }
+
+    pub fn scroll_y_px(&self) -> Pixels {
+        self.scroll_y
+    }
+
+    pub fn sync_scroll_y(&mut self, y: Pixels, cx: &mut Context<Self>) {
+        let clamped = if let Some(layout) = &self.last_layout {
+            self.clamp_scroll_value(y, layout.bounds.size.height)
+        } else {
+            y.max(px(0.0))
+        };
+        if (f32::from(self.scroll_y) - f32::from(clamped)).abs() > 0.5 {
+            self.scroll_y = clamped;
+            self.scroll_target_y = clamped;
+            self.scroll_animating = false;
+            cx.notify();
         }
     }
 
@@ -240,6 +321,9 @@ impl EditorView {
         save_to_disk: bool,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.read_only {
+            return false;
+        }
         let current = self.buffer.text();
         if current == new_text {
             return false;
@@ -561,6 +645,9 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> &'static str {
+        if self.read_only {
+            return self.line_ending_label();
+        }
         let current = self.line_ending_label();
         let text = self.buffer.text();
         let (converted, next_label) = if current == "CRLF" {
@@ -585,6 +672,9 @@ impl EditorView {
     }
 
     pub fn delete_current_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         let head = self.selections.primary().head;
         self.marked_range = None;
         self.buffer.break_undo_group();
@@ -634,6 +724,9 @@ impl EditorView {
     }
 
     pub fn move_lines(&mut self, up: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         self.marked_range = None;
         self.selections.move_lines(&mut self.buffer, up);
         self.status_message = None;
@@ -644,6 +737,9 @@ impl EditorView {
     }
 
     pub fn copy_lines(&mut self, up: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         self.marked_range = None;
         self.selections.copy_lines(&mut self.buffer, up);
         self.status_message = None;
@@ -654,6 +750,9 @@ impl EditorView {
     }
 
     pub fn toggle_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         let prefix = self.comment_prefix();
         self.marked_range = None;
         self.selections
@@ -665,6 +764,9 @@ impl EditorView {
     }
 
     pub fn indent_lines(&mut self, outdent: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         self.marked_range = None;
         self.selections.indent_lines(&mut self.buffer, outdent);
         self.status_message = None;
@@ -674,6 +776,9 @@ impl EditorView {
     }
 
     pub fn insert_line_below(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         self.marked_range = None;
         self.selections.insert_line_below(&mut self.buffer);
         self.status_message = None;
@@ -684,6 +789,9 @@ impl EditorView {
     }
 
     pub fn insert_line_above(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         self.marked_range = None;
         self.selections.insert_line_above(&mut self.buffer);
         self.status_message = None;
@@ -849,6 +957,9 @@ impl EditorView {
 
     /// Toggles `/* ... */` around the current selection.
     pub fn toggle_block_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         let range = self.selections.primary().range();
         let selected = self.buffer.slice(range.clone()).unwrap_or_default();
         let replacement =
@@ -871,6 +982,9 @@ impl EditorView {
 
     /// Adds or removes line comments explicitly (`Ctrl+K Ctrl+C` / `Ctrl+K Ctrl+U`).
     pub fn set_line_comment(&mut self, add: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         let prefix = self.comment_prefix();
         let range = self.selections.primary().range();
         let start_line = self.buffer.line_index(range.start);
@@ -907,6 +1021,9 @@ impl EditorView {
 
     /// Removes trailing spaces and tabs from every line in the buffer (`Ctrl+K Ctrl+X`).
     pub fn trim_trailing_whitespace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         let count = self.buffer.line_count();
         self.marked_range = None;
         self.buffer.begin_group();
@@ -935,6 +1052,9 @@ impl EditorView {
 
     /// Transforms selected text to UPPERCASE or lowercase.
     pub fn transform_case(&mut self, upper: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         let range = self.selections.primary().range();
         if range.is_empty() {
             return;
@@ -958,6 +1078,9 @@ impl EditorView {
 
     /// Joins the current line with the next line (or joins all selected lines).
     pub fn join_lines(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         let range = self.selections.primary().range();
         let start_line = self.buffer.line_index(range.start);
         let mut end_line = self.buffer.line_index(range.end);
@@ -989,6 +1112,9 @@ impl EditorView {
 
     /// Sorts the selected lines (or all lines if no selection) ascending or descending.
     pub fn sort_lines(&mut self, descending: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         let range = self.selections.primary().range();
         let (start_line, end_line) = if range.is_empty() {
             (0, self.buffer.line_count().saturating_sub(1))
@@ -1041,6 +1167,9 @@ impl EditorView {
 
     /// Duplicates the current selection inline (or current line if empty).
     pub fn duplicate_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         if self.selections.primary().is_empty() {
             self.copy_lines(false, window, cx);
             return;
@@ -1297,6 +1426,9 @@ impl EditorView {
     }
 
     fn on_backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         self.marked_range = None;
         // VSCode-style pair backspace: deleting `(|)`, `[|]`, `{|}`, `"|"`, `'|'`, `` `|` `` removes both.
         if self.selections.len() == 1 && self.selections.primary().is_empty() {
@@ -1329,6 +1461,9 @@ impl EditorView {
     }
 
     fn on_delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         self.marked_range = None;
         if self.selections.delete_forward(&mut self.buffer).is_ok() {
             self.status_message = None;
@@ -1345,6 +1480,9 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only {
+            return;
+        }
         self.marked_range = None;
         self.buffer.break_undo_group();
         if self.selections.primary().is_empty() {
@@ -1366,6 +1504,9 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only {
+            return;
+        }
         self.marked_range = None;
         self.buffer.break_undo_group();
         if self.selections.primary().is_empty() {
@@ -1382,6 +1523,9 @@ impl EditorView {
     }
 
     fn on_enter(&mut self, _: &Enter, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         if let Some(item) = self.inline_completions.get(self.inline_selected).cloned() {
             self.accept_completion(&item.label, window, cx);
             return;
@@ -1446,6 +1590,9 @@ impl EditorView {
     }
 
     fn on_tab(&mut self, _: &Tab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         if let Some(item) = self.inline_completions.get(self.inline_selected).cloned() {
             self.accept_completion(&item.label, window, cx);
             return;
@@ -1458,6 +1605,9 @@ impl EditorView {
     }
 
     fn on_outdent(&mut self, _: &Outdent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         self.indent_lines(true, window, cx);
     }
 
@@ -1470,6 +1620,9 @@ impl EditorView {
     }
 
     fn on_undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         self.marked_range = None;
         if self.buffer.undo() {
             self.selections.clamp(&self.buffer);
@@ -1482,6 +1635,9 @@ impl EditorView {
     }
 
     fn on_redo(&mut self, _: &Redo, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         self.marked_range = None;
         if self.buffer.redo() {
             self.selections.clamp(&self.buffer);
@@ -1505,6 +1661,9 @@ impl EditorView {
     }
 
     fn on_cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         let mut text = self.selections.selected_text(&self.buffer);
         if text.is_empty() {
             let head = self.selections.primary().head;
@@ -1526,6 +1685,9 @@ impl EditorView {
     }
 
     fn on_paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             self.buffer.break_undo_group();
             self.insert_text(&text, window, cx);
@@ -1533,6 +1695,9 @@ impl EditorView {
     }
 
     fn on_save(&mut self, _: &Save, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         let Some(path) = self.file_path.clone() else {
             self.status_message = Some("No file path — use Save As (Ctrl+Shift+S)".to_string());
             cx.notify();
@@ -1555,6 +1720,9 @@ impl EditorView {
     }
 
     fn insert_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         self.marked_range = None;
         self.hover_text = None;
 
@@ -1842,6 +2010,9 @@ impl EntityInputHandler for EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only {
+            return;
+        }
         let replace_range = range_utf16
             .map(|r| utf16_to_byte(&self.buffer, r.start)..utf16_to_byte(&self.buffer, r.end))
             .or_else(|| self.marked_range.take());
@@ -1863,6 +2034,9 @@ impl EntityInputHandler for EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only {
+            return;
+        }
         let replace_range = range_utf16
             .map(|r| utf16_to_byte(&self.buffer, r.start)..utf16_to_byte(&self.buffer, r.end))
             .or_else(|| self.marked_range.take())
