@@ -530,6 +530,12 @@ pub struct Workbench {
     // Native agents: workspaces and agent sessions, plus agent id -> index into `terminals`
     agent_manager: AgentManagerState,
     agent_terminals: HashMap<u64, usize>,
+    // Optional toggleable LAN web bridge for viewing/interacting with agents from mobile/browser
+    agent_web: Option<agent_web::AgentWebServer>,
+    agent_web_error: Option<String>,
+    agent_web_dirty: bool,
+    agent_web_last_push: std::time::Instant,
+    agent_web_last_clients: usize,
     terminal_maximized: bool,
     left_maximized: bool,
     right_maximized: bool,
@@ -810,10 +816,14 @@ impl Workbench {
                 let next_sleep = this.update_in(cx, |wb, window, cx| {
                     wb.reap_exited_terminals(window, cx);
                     let mut changed = wb.sync_terminal_sizes_from_layout();
-                    if wb.terminal_open {
+                    let mut term_dirty = false;
+                    if wb.terminal_open || wb.agent_web.is_some() {
                         for term in &wb.terminals {
                             if term.take_dirty() {
-                                changed = true;
+                                term_dirty = true;
+                                if wb.terminal_open {
+                                    changed = true;
+                                }
                             }
                         }
                     }
@@ -901,6 +911,9 @@ impl Workbench {
                             wb.sync_active_diagnostics(cx);
                             changed = true;
                         }
+                    }
+                    if wb.poll_agent_web(term_dirty || changed, window, cx) {
+                        changed = true;
                     }
                     if changed {
                         cx.notify();
@@ -994,6 +1007,11 @@ impl Workbench {
             ignored_git_repos: saved_session.ignored_git_repos.iter().cloned().collect(),
             agent_manager,
             agent_terminals: HashMap::new(),
+            agent_web: None,
+            agent_web_error: None,
+            agent_web_dirty: false,
+            agent_web_last_push: std::time::Instant::now(),
+            agent_web_last_clients: 0,
             terminal_maximized: false,
             left_maximized: false,
             right_maximized: false,

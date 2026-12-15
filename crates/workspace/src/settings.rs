@@ -15,6 +15,8 @@ pub struct Settings {
     pub color_theme: String,
     pub color_theme_configured: bool,
     pub error_lens_enabled: bool,
+    pub agent_web_port: u16,
+    pub agent_web_bind_lan: bool,
 }
 
 impl Default for Settings {
@@ -29,6 +31,8 @@ impl Default for Settings {
             color_theme: "Dark+".to_string(),
             color_theme_configured: false,
             error_lens_enabled: true,
+            agent_web_port: 7842,
+            agent_web_bind_lan: true,
         }
     }
 }
@@ -104,6 +108,22 @@ impl Settings {
         }
         if let Some(v) = obj.get("errorLens.enabled").and_then(Value::as_bool) {
             self.error_lens_enabled = v;
+        }
+        if let Some(v) = obj
+            .get("agentWeb.port")
+            .or_else(|| obj.get("agents.web.port"))
+            .and_then(Value::as_u64)
+        {
+            if (1..=u16::MAX as u64).contains(&v) {
+                self.agent_web_port = v as u16;
+            }
+        }
+        if let Some(v) = obj
+            .get("agentWeb.bindLan")
+            .or_else(|| obj.get("agents.web.bind_lan"))
+            .and_then(Value::as_bool)
+        {
+            self.agent_web_bind_lan = v;
         }
 
         Ok(())
@@ -409,5 +429,43 @@ mod tests {
         assert!(reloaded.color_theme_configured);
         assert_eq!(reloaded.font_size, 15.0);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn parses_agent_web_settings_and_ignores_invalid_ports() {
+        let mut s = Settings::default();
+        assert_eq!(s.agent_web_port, 7842);
+        assert!(s.agent_web_bind_lan);
+
+        s.apply_jsonc(
+            r#"{
+                "agentWeb.port": 9123,
+                "agentWeb.bindLan": false,
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(s.agent_web_port, 9123);
+        assert!(!s.agent_web_bind_lan);
+
+        s.apply_jsonc(
+            r#"{
+                "agents.web.port": 8088,
+                "agents.web.bind_lan": true,
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(s.agent_web_port, 8088);
+        assert!(s.agent_web_bind_lan);
+
+        // Out-of-range, zero, negative, or wrong-typed ports leave previous value intact.
+        for bad in [
+            r#"{ "agents.web.port": 0 }"#,
+            r#"{ "agents.web.port": 70000 }"#,
+            r#"{ "agents.web.port": -1 }"#,
+            r#"{ "agents.web.port": "9000" }"#,
+        ] {
+            s.apply_jsonc(bad).unwrap();
+            assert_eq!(s.agent_web_port, 8088, "bad input: {bad}");
+        }
     }
 }

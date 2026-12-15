@@ -227,6 +227,11 @@ pub const BUILTIN_COMMANDS: &[CommandMeta] = &[
     CommandMeta::new("workbench.view.search", "View", "Show Search"),
     CommandMeta::new("workbench.view.scm", "View", "Show Source Control"),
     CommandMeta::new("workbench.view.agents", "View", "Show Agents"),
+    CommandMeta::new(
+        "agents.toggleRemoteWeb",
+        "Agents",
+        "Toggle Remote Web Server",
+    ),
     // Explorer
     CommandMeta::new("explorer.newFile", "File", "New File in Explorer"),
     CommandMeta::new("explorer.newFolder", "File", "New Folder in Explorer"),

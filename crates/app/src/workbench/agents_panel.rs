@@ -4,9 +4,13 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
+use agent_web::{
+    screen_to_web, AgentWebServer, WebAgent, WebCommand, WebConfig, WebSnapshot, WebWorkspace,
+};
 use gpui::{
-    div, px, rgb, Context, CursorStyle, Div, Hsla, InteractiveElement, MouseButton,
+    div, px, rgb, ClipboardItem, Context, CursorStyle, Div, Hsla, InteractiveElement, MouseButton,
     ParentElement, Stateful, StatefulInteractiveElement, Styled, Window,
 };
 use terminal::TerminalSession;
@@ -1029,6 +1033,7 @@ impl Workbench {
             .text_color(hsla(t.sidebar_fg))
             .overflow_hidden()
             .child(header)
+            .child(self.render_remote_web_card(cx))
             .child(self.render_agent_workspaces(cx))
             .child(self.render_quick_launch(cx));
         if let Some(prompt) = self.render_new_agent_prompt() {
@@ -1038,6 +1043,338 @@ impl Workbench {
             section = section.child(self.render_blocked_jump(counts.blocked, cx));
         }
         section.child(status_row).child(self.render_agent_list(cx))
+    }
+
+    /// Toggleable Remote Web module card at the top of the Agents sidebar.
+    fn render_remote_web_card(&self, cx: &Context<Self>) -> Div {
+        let t = &self.theme;
+        let running = self.agent_web.is_some();
+
+        let toggle_pill = div()
+            .id("agent-web-toggle")
+            .px(px(8.0))
+            .py(px(2.0))
+            .rounded(px(4.0))
+            .cursor(CursorStyle::PointingHand)
+            .text_size(px(10.0))
+            .bg(if running {
+                Hsla::from(rgb(0x89d185))
+            } else {
+                hsla(t.palette_input_bg)
+            })
+            .text_color(if running {
+                Hsla::from(rgb(0x1e1e1e))
+            } else {
+                hsla(t.muted_fg)
+            })
+            .hover(|s| s.opacity(0.9))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _e, _w, cx| this.toggle_agent_web(cx)),
+            )
+            .child(if running { "ON" } else { "OFF" });
+
+        let mut header_row = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(9.0))
+                            .text_color(if running {
+                                Hsla::from(rgb(0x89d185))
+                            } else {
+                                hsla(t.muted_fg)
+                            })
+                            .child("●"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(hsla(t.sidebar_header_fg))
+                            .child("REMOTE WEB"),
+                    ),
+            );
+
+        if let Some(server) = &self.agent_web {
+            let clients = server.client_count();
+            header_row = header_row.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(hsla(t.muted_fg))
+                            .child(format!("{clients} online")),
+                    )
+                    .child(toggle_pill),
+            );
+        } else {
+            header_row = header_row.child(toggle_pill);
+        }
+
+        let mut card = div()
+            .px(px(12.0))
+            .py(px(8.0))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(5.0))
+            .border_b_1()
+            .border_color(hsla(t.panel_border))
+            .child(header_row);
+
+        if let Some(server) = &self.agent_web {
+            let lan_url = server.lan_url();
+            let auth_url = server.auth_url();
+            let pin = server.pin().to_owned();
+            let pin_copy = pin.clone();
+
+            card = card
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_size(px(11.0))
+                                .text_color(hsla(t.tab_active_fg))
+                                .child(truncate_middle(&lan_url, 28)),
+                        )
+                        .child(
+                            div()
+                                .id("agent-web-copy-url")
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(3.0))
+                                .cursor(CursorStyle::PointingHand)
+                                .bg(hsla(t.palette_input_bg))
+                                .text_size(px(10.0))
+                                .text_color(hsla(t.tab_active_fg))
+                                .hover(|s| s.bg(hsla(t.palette_selected_bg)))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _e, _w, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            auth_url.clone(),
+                                        ));
+                                        this.notice =
+                                            Some("Copied direct Remote Web link".to_owned());
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("Copy Link"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(hsla(t.muted_fg))
+                                .child(format!("PIN: {pin}")),
+                        )
+                        .child(
+                            div()
+                                .id("agent-web-copy-pin")
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(3.0))
+                                .cursor(CursorStyle::PointingHand)
+                                .bg(hsla(t.palette_input_bg))
+                                .text_size(px(10.0))
+                                .text_color(hsla(t.tab_active_fg))
+                                .hover(|s| s.bg(hsla(t.palette_selected_bg)))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _e, _w, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            pin_copy.clone(),
+                                        ));
+                                        this.notice = Some("Copied Remote Web PIN".to_owned());
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("Copy PIN"),
+                        ),
+                );
+        } else if let Some(err) = &self.agent_web_error {
+            card = card.child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(Hsla::from(rgb(0xf48771)))
+                    .child(truncate_middle(err, 42)),
+            );
+        }
+
+        card
+    }
+
+    pub(super) fn toggle_agent_web(&mut self, cx: &mut Context<Self>) {
+        if let Some(mut server) = self.agent_web.take() {
+            server.stop();
+            self.agent_web_error = None;
+            self.agent_web_last_clients = 0;
+            self.notice = Some("Remote Web server stopped".to_owned());
+            cx.notify();
+            return;
+        }
+
+        let config = WebConfig {
+            port: self.settings.agent_web_port,
+            bind_lan: self.settings.agent_web_bind_lan,
+        };
+        match AgentWebServer::start(config) {
+            Ok(server) => {
+                let url = server.lan_url();
+                let snapshot = build_agent_web_snapshot(
+                    &self.agent_manager,
+                    &self.agent_terminals,
+                    &self.terminals,
+                );
+                server.update_snapshot(snapshot);
+                self.agent_web = Some(server);
+                self.agent_web_error = None;
+                self.agent_web_dirty = false;
+                self.agent_web_last_push = Instant::now();
+                self.agent_web_last_clients = 0;
+                self.notice = Some(format!("Remote Web listening on {url}"));
+            }
+            Err(err) => {
+                self.agent_web_error = Some(err.clone());
+                self.notice = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Drains remote web commands on the UI thread and pushes throttled snapshots while active.
+    pub(super) fn poll_agent_web(
+        &mut self,
+        state_changed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(commands) = self.agent_web.as_ref().map(AgentWebServer::drain_commands) else {
+            return false;
+        };
+
+        let mut ui_changed = false;
+        let mut command_ran = false;
+
+        for cmd in commands {
+            command_ran = true;
+            match cmd {
+                WebCommand::SendInput { agent_id, bytes } => {
+                    if let Some(slot) = self.live_agent_slot(agent_id) {
+                        if let Some(term) = self.terminals.get_mut(slot) {
+                            let _ = term.write_input(&bytes);
+                            ui_changed = true;
+                        }
+                    }
+                }
+                WebCommand::FocusAgent { agent_id } => {
+                    self.focus_agent(agent_id, window, cx);
+                    ui_changed = true;
+                }
+                WebCommand::SelectWorkspace { workspace_id } => {
+                    self.select_agent_workspace(workspace_id, cx);
+                    ui_changed = true;
+                }
+                WebCommand::RestartAgent { agent_id } => {
+                    self.restart_agent(agent_id, window, cx);
+                    ui_changed = true;
+                }
+                WebCommand::CloseAgent { agent_id } => {
+                    self.close_agent(agent_id, window, cx);
+                    ui_changed = true;
+                }
+                WebCommand::LaunchAgent {
+                    workspace_id,
+                    harness,
+                    name,
+                } => {
+                    if let Some(cwd) = self
+                        .agent_manager
+                        .workspaces()
+                        .iter()
+                        .find(|ws| ws.id == workspace_id)
+                        .map(|ws| ws.cwd.clone())
+                    {
+                        let agent_id = self.agent_manager.add_agent(
+                            workspace_id,
+                            harness,
+                            cwd.clone(),
+                        );
+                        if agent_id != 0 {
+                            if let Some(custom_name) = name {
+                                let _ = self.agent_manager.rename_agent(agent_id, &custom_name);
+                            }
+                            if let Some(slot) =
+                                self.spawn_agent_session(agent_id, harness, &cwd, window)
+                            {
+                                self.focus_terminal_slot(slot, window, cx);
+                            }
+                            self.save_session(cx);
+                            ui_changed = true;
+                        }
+                    }
+                }
+                WebCommand::ScrollAgent { agent_id, delta } => {
+                    if let Some(slot) = self.live_agent_slot(agent_id) {
+                        if let Some(term) = self.terminals.get_mut(slot) {
+                            term.scroll_by(delta);
+                            ui_changed = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if state_changed || command_ran {
+            self.agent_web_dirty = true;
+        }
+
+        if let Some(server) = &self.agent_web {
+            let clients = server.client_count();
+            if clients != self.agent_web_last_clients {
+                self.agent_web_last_clients = clients;
+                ui_changed = true;
+            }
+            if self.agent_web_dirty
+                && (command_ran
+                    || self.agent_web_last_push.elapsed() >= Duration::from_millis(80))
+            {
+                let snapshot = build_agent_web_snapshot(
+                    &self.agent_manager,
+                    &self.agent_terminals,
+                    &self.terminals,
+                );
+                server.update_snapshot(snapshot);
+                self.agent_web_dirty = false;
+                self.agent_web_last_push = Instant::now();
+            }
+        }
+
+        ui_changed
     }
 
     /// Workspaces section: one row per workspace (click to switch, edit to rename, `×` to close
@@ -1599,6 +1936,69 @@ impl Workbench {
     }
 }
 
+fn agent_status_key(status: AgentStatus) -> &'static str {
+    match status {
+        AgentStatus::Idle => "idle",
+        AgentStatus::Working => "working",
+        AgentStatus::Blocked => "blocked",
+        AgentStatus::Done => "done",
+        AgentStatus::Failed => "failed",
+    }
+}
+
+fn build_agent_web_snapshot(
+    manager: &AgentManagerState,
+    agent_terminals: &HashMap<u64, usize>,
+    terminals: &[terminal::TerminalSession],
+) -> WebSnapshot {
+    let workspaces = manager
+        .workspaces()
+        .iter()
+        .map(|ws| WebWorkspace {
+            id: ws.id,
+            name: ws.name.clone(),
+            cwd: ws.cwd.display().to_string(),
+            active_agent_id: ws.active_agent_id,
+        })
+        .collect();
+
+    let agents = manager
+        .agents()
+        .iter()
+        .map(|agent| {
+            let term = agent_terminals
+                .get(&agent.id)
+                .and_then(|&slot| terminals.get(slot));
+            let (alive, screen) = match term {
+                Some(t) => (t.is_alive(), Some(screen_to_web(&t.screen(false), t.size()))),
+                None => (false, None),
+            };
+            WebAgent {
+                id: agent.id,
+                workspace_id: agent.workspace_id,
+                name: agent.name.clone(),
+                harness_key: agent.harness.as_key().to_owned(),
+                harness_label: agent.harness.label().to_owned(),
+                harness_badge: agent.harness.short_badge().to_owned(),
+                cwd: agent.cwd.display().to_string(),
+                status_key: agent_status_key(agent.status).to_owned(),
+                status_label: agent.status.label().to_owned(),
+                needs_attention: agent.status.needs_attention(),
+                alive,
+                screen,
+            }
+        })
+        .collect();
+
+    WebSnapshot {
+        revision: 0,
+        active_workspace_id: manager.active_workspace_id(),
+        active_agent_id: manager.active_agent().map(|a| a.id),
+        workspaces,
+        agents,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1831,5 +2231,27 @@ mod tests {
         assert_eq!(truncate_middle("short", 10), "short");
         assert_eq!(truncate_middle("abcdefghij", 5), "ab…ij");
         assert_eq!(truncate_middle("áéíóúñ", 4), "áé…ñ");
+    }
+
+    #[test]
+    fn build_agent_web_snapshot_maps_workspaces_and_agents() {
+        let mut manager = AgentManagerState::new();
+        let ws_id = manager.create_workspace("api", PathBuf::from("/proj/api"));
+        let agent_id = manager.add_agent(ws_id, AgentHarness::Pi, PathBuf::from("/proj/api"));
+        manager.update_status(agent_id, AgentStatus::Blocked);
+
+        let snap = build_agent_web_snapshot(&manager, &HashMap::new(), &[]);
+        assert_eq!(snap.active_workspace_id, Some(ws_id));
+        assert_eq!(snap.active_agent_id, Some(agent_id));
+        assert_eq!(snap.workspaces.len(), 1);
+        assert_eq!(snap.workspaces[0].name, "api");
+        assert_eq!(snap.agents.len(), 1);
+        assert_eq!(snap.agents[0].id, agent_id);
+        assert_eq!(snap.agents[0].harness_key, "pi");
+        assert_eq!(snap.agents[0].harness_badge, "PI");
+        assert_eq!(snap.agents[0].status_key, "blocked");
+        assert!(snap.agents[0].needs_attention);
+        assert!(!snap.agents[0].alive);
+        assert!(snap.agents[0].screen.is_none());
     }
 }

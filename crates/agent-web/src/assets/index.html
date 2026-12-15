@@ -1,0 +1,977 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover" />
+  <title>fastIde Remote Agents</title>
+  <style>
+    :root {
+      --bg: #1e1e1e;
+      --sidebar: #252526;
+      --surface: #2d2d30;
+      --surface-hover: #37373d;
+      --border: #3c3c3c;
+      --fg: #d4d4d4;
+      --muted: #969696;
+      --accent: #007acc;
+      --accent-hover: #118ad4;
+      --working: #89d185;
+      --blocked: #ffb86c;
+      --failed: #f48771;
+      --idle: #858585;
+      --term-font: 13px;
+    }
+
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100dvh;
+      overflow: hidden;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 14px;
+    }
+
+    button, input {
+      font: inherit;
+      color: inherit;
+    }
+
+    .hidden { display: none !important; }
+
+    /* Auth screen */
+    #auth-screen {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      background: var(--bg);
+      z-index: 100;
+    }
+
+    .auth-card {
+      width: 100%;
+      max-width: 340px;
+      background: var(--sidebar);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 24px 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .auth-card h1 {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 600;
+    }
+
+    .auth-card p {
+      margin: 0;
+      color: var(--muted);
+      font-size: 13px;
+      line-height: 1.4;
+    }
+
+    .pin-input {
+      width: 100%;
+      padding: 12px;
+      font-size: 24px;
+      letter-spacing: 0.35em;
+      text-align: center;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      outline: none;
+    }
+
+    .pin-input:focus { border-color: var(--accent); }
+
+    .btn-primary {
+      background: var(--accent);
+      color: #fff;
+      border: none;
+      border-radius: 8px;
+      padding: 11px 16px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .btn-primary:active { background: var(--accent-hover); }
+
+    .auth-error {
+      color: var(--failed);
+      font-size: 13px;
+      min-height: 18px;
+    }
+
+    /* Main app shell */
+    #app {
+      display: flex;
+      width: 100%;
+      height: 100dvh;
+      overflow: hidden;
+    }
+
+    /* Sidebar (drawer on mobile, rail on desktop) */
+    #sidebar-backdrop {
+      display: none;
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.55);
+      z-index: 30;
+    }
+
+    #sidebar {
+      width: 280px;
+      flex-shrink: 0;
+      background: var(--sidebar);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      z-index: 40;
+    }
+
+    .sidebar-header {
+      padding: 12px 14px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .sidebar-title {
+      font-weight: 600;
+      font-size: 13px;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+      color: var(--muted);
+    }
+
+    .sidebar-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .section-label {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+      margin-bottom: 6px;
+      padding: 0 4px;
+    }
+
+    .ws-pills, .launch-grid {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .pill {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 10px;
+      font-size: 12px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+
+    .pill.active {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+
+    .agent-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .agent-card {
+      background: var(--surface);
+      border: 1px solid transparent;
+      border-radius: 8px;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      cursor: pointer;
+      text-align: left;
+      width: 100%;
+    }
+
+    .agent-card.active {
+      border-color: var(--accent);
+      background: var(--surface-hover);
+    }
+
+    .agent-card-top {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+    }
+
+    .agent-name {
+      flex: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-weight: 500;
+    }
+
+    .badge {
+      font-size: 10px;
+      font-weight: 600;
+      padding: 2px 5px;
+      border-radius: 4px;
+      background: var(--bg);
+      color: var(--fg);
+      flex-shrink: 0;
+    }
+
+    .agent-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      display: inline-block;
+    }
+
+    .dot.working, .dot.done { background: var(--working); }
+    .dot.blocked { background: var(--blocked); }
+    .dot.failed { background: var(--failed); }
+    .dot.idle { background: var(--idle); }
+
+    /* Main column */
+    #main {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      height: 100%;
+      overflow: hidden;
+    }
+
+    .topbar {
+      height: 48px;
+      flex-shrink: 0;
+      background: var(--sidebar);
+      border-bottom: 1px solid var(--border);
+      padding: 0 10px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .icon-btn {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      min-width: 34px;
+      height: 34px;
+      padding: 0 8px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      font-size: 13px;
+      flex-shrink: 0;
+    }
+
+    .icon-btn:active { background: var(--surface-hover); }
+
+    .topbar-title {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      overflow: hidden;
+    }
+
+    .topbar-name {
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .conn-pill {
+      font-size: 11px;
+      padding: 3px 7px;
+      border-radius: 99px;
+      background: var(--surface);
+      color: var(--muted);
+      flex-shrink: 0;
+    }
+    .conn-pill.live { color: var(--working); }
+    .conn-pill.reconnecting { color: var(--blocked); }
+
+    .blocked-jump {
+      background: var(--blocked);
+      color: #1e1e1e;
+      border: none;
+      border-radius: 99px;
+      padding: 4px 10px;
+      font-size: 11px;
+      font-weight: 700;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+
+    .term-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 6px 10px;
+      background: var(--bg);
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+      overflow-x: auto;
+    }
+
+    .toolbar-group {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+    }
+
+    .mini-btn {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 4px 8px;
+      font-size: 11px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .mini-btn.active {
+      border-color: var(--accent);
+      color: #fff;
+      background: var(--accent);
+    }
+    .mini-btn.danger { color: var(--failed); }
+
+    /* Terminal viewer */
+    .term-wrap-outer {
+      position: relative;
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+    }
+
+    #terminal-view {
+      flex: 1;
+      overflow: auto;
+      padding: 10px;
+      background: #141414;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+      font-size: var(--term-font);
+      line-height: 1.38;
+      -webkit-overflow-scrolling: touch;
+      user-select: text;
+    }
+
+    #terminal-view.nowrap .term-line { white-space: pre; }
+    #terminal-view.wrap .term-line { white-space: pre-wrap; word-break: break-word; }
+
+    .term-line {
+      min-height: 1.38em;
+    }
+
+    .term-empty {
+      color: var(--muted);
+      padding: 24px 12px;
+      text-align: center;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+
+    #jump-bottom {
+      position: absolute;
+      right: 12px;
+      bottom: 12px;
+      background: var(--accent);
+      color: #fff;
+      border: none;
+      border-radius: 99px;
+      padding: 6px 12px;
+      font-size: 12px;
+      font-weight: 600;
+      box-shadow: 0 3px 10px rgba(0, 0, 0, 0.45);
+      cursor: pointer;
+    }
+
+    /* Sticky bottom interaction bar */
+    .input-dock {
+      flex-shrink: 0;
+      background: var(--sidebar);
+      border-top: 1px solid var(--border);
+      padding: 6px 8px calc(8px + env(safe-area-inset-bottom));
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .quick-keys {
+      display: flex;
+      gap: 6px;
+      overflow-x: auto;
+      scrollbar-width: none;
+      padding-bottom: 2px;
+    }
+    .quick-keys::-webkit-scrollbar { display: none; }
+
+    .qkey {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 11px;
+      font-size: 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+    .qkey:active { background: var(--accent); border-color: var(--accent); color: #fff; }
+
+    .compose-row {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+    }
+
+    #cmd-input {
+      flex: 1;
+      min-width: 0;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-size: 15px;
+      outline: none;
+    }
+    #cmd-input:focus { border-color: var(--accent); }
+
+    #send-btn {
+      padding: 10px 16px;
+      border-radius: 8px;
+      flex-shrink: 0;
+    }
+
+    /* Mobile drawer behavior */
+    @media (max-width: 767px) {
+      #sidebar {
+        position: fixed;
+        top: 0;
+        left: 0;
+        bottom: 0;
+        width: min(84vw, 310px);
+        transform: translateX(-100%);
+        transition: transform 0.18s ease-out;
+      }
+      body.drawer-open #sidebar { transform: translateX(0); }
+      body.drawer-open #sidebar-backdrop { display: block; }
+    }
+
+    @media (min-width: 768px) {
+      #menu-btn, #close-drawer-btn { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <div id="auth-screen" class="hidden">
+    <form class="auth-card" id="auth-form">
+      <h1>fastIde Remote Agents</h1>
+      <p>Enter the 6-digit PIN shown in the fastIde Agents sidebar to connect.</p>
+      <input id="pin-input" class="pin-input" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="one-time-code" placeholder="000000" required />
+      <button type="submit" class="btn-primary">Connect</button>
+      <div id="auth-error" class="auth-error"></div>
+    </form>
+  </div>
+
+  <div id="sidebar-backdrop"></div>
+
+  <div id="app">
+    <aside id="sidebar">
+      <div class="sidebar-header">
+        <span class="sidebar-title">Agents</span>
+        <button id="close-drawer-btn" class="icon-btn" type="button" aria-label="Close menu">✕</button>
+      </div>
+      <div class="sidebar-body">
+        <div>
+          <div class="section-label">Workspaces</div>
+          <div id="ws-pills" class="ws-pills"></div>
+        </div>
+        <div>
+          <div class="section-label">Launch</div>
+          <div id="launch-grid" class="launch-grid"></div>
+        </div>
+        <div>
+          <div class="section-label">Active Sessions</div>
+          <div id="agent-list" class="agent-list"></div>
+        </div>
+      </div>
+    </aside>
+
+    <main id="main">
+      <header class="topbar">
+        <button id="menu-btn" class="icon-btn" type="button" aria-label="Open agents">☰</button>
+        <div class="topbar-title">
+          <span id="active-dot" class="dot idle"></span>
+          <span id="active-name" class="topbar-name">No agent selected</span>
+          <span id="active-badge" class="badge hidden"></span>
+        </div>
+        <button id="blocked-jump" class="blocked-jump hidden" type="button">Blocked</button>
+        <span id="conn-pill" class="conn-pill">Connecting</span>
+      </header>
+
+      <div class="term-toolbar">
+        <div class="toolbar-group">
+          <button id="wrap-btn" class="mini-btn active" type="button">Wrap</button>
+          <button id="font-dec" class="mini-btn" type="button">A-</button>
+          <button id="font-inc" class="mini-btn" type="button">A+</button>
+          <button id="scroll-up" class="mini-btn" type="button">PgUp</button>
+          <button id="scroll-down" class="mini-btn" type="button">PgDn</button>
+        </div>
+        <div class="toolbar-group">
+          <button id="restart-btn" class="mini-btn" type="button">Restart</button>
+          <button id="close-btn" class="mini-btn danger" type="button">Close</button>
+        </div>
+      </div>
+
+      <div class="term-wrap-outer">
+        <div id="terminal-view" class="wrap">
+          <div class="term-empty">Waiting for agent session…</div>
+        </div>
+        <button id="jump-bottom" class="hidden" type="button">↓ Bottom</button>
+      </div>
+
+      <div class="input-dock">
+        <div class="quick-keys">
+          <button class="qkey" data-key="enter" type="button">Enter</button>
+          <button class="qkey" data-key="esc" type="button">Esc</button>
+          <button class="qkey" data-key="tab" type="button">Tab</button>
+          <button class="qkey" data-key="ctrl_c" type="button">Ctrl+C</button>
+          <button class="qkey" data-key="up" type="button">↑</button>
+          <button class="qkey" data-key="down" type="button">↓</button>
+          <button class="qkey" data-text="y" data-enter="1" type="button">y</button>
+          <button class="qkey" data-text="n" data-enter="1" type="button">n</button>
+        </div>
+        <form id="compose-form" class="compose-row">
+          <input id="cmd-input" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Send message or command…" />
+          <button id="send-btn" class="btn-primary" type="submit">Send</button>
+        </form>
+      </div>
+    </main>
+  </div>
+
+  <script>
+    (() => {
+      const HARNESSES = [
+        ["pi", "Pi"],
+        ["claude", "Claude"],
+        ["codex", "Codex"],
+        ["opencode", "OpenCode"],
+        ["agy", "Agy"],
+        ["shell", "Terminal"]
+      ];
+
+      let state = { workspaces: [], agents: [], active_workspace_id: null, active_agent_id: null };
+      let selectedAgentId = null;
+      let eventSource = null;
+      let fontSize = 13;
+      let wrapMode = true;
+      let autoFollow = true;
+
+      const $ = (id) => document.getElementById(id);
+      const authScreen = $("auth-screen");
+      const authForm = $("auth-form");
+      const pinInput = $("pin-input");
+      const authError = $("auth-error");
+      const wsPills = $("ws-pills");
+      const launchGrid = $("launch-grid");
+      const agentList = $("agent-list");
+      const activeDot = $("active-dot");
+      const activeName = $("active-name");
+      const activeBadge = $("active-badge");
+      const blockedJump = $("blocked-jump");
+      const connPill = $("conn-pill");
+      const termView = $("terminal-view");
+      const jumpBottom = $("jump-bottom");
+      const cmdInput = $("cmd-input");
+
+      function setDrawer(open) {
+        document.body.classList.toggle("drawer-open", open);
+      }
+
+      $("menu-btn").onclick = () => setDrawer(true);
+      $("close-drawer-btn").onclick = () => setDrawer(false);
+      $("sidebar-backdrop").onclick = () => setDrawer(false);
+
+      // Keep layout sized properly above mobile virtual keyboards.
+      if (window.visualViewport) {
+        const syncHeight = () => {
+          $("app").style.height = `${window.visualViewport.height}px`;
+        };
+        window.visualViewport.addEventListener("resize", syncHeight);
+        syncHeight();
+      }
+
+      function showAuth(msg) {
+        if (eventSource) { eventSource.close(); eventSource = null; }
+        authError.textContent = msg || "";
+        authScreen.classList.remove("hidden");
+        setTimeout(() => pinInput.focus(), 50);
+      }
+
+      function hideAuth() {
+        authScreen.classList.add("hidden");
+        authError.textContent = "";
+      }
+
+      async function apiPost(url, payload) {
+        const res = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload || {})
+        });
+        if (res.status === 401) {
+          showAuth("Session expired. Enter PIN again.");
+          return null;
+        }
+        return res;
+      }
+
+      authForm.onsubmit = async (e) => {
+        e.preventDefault();
+        authError.textContent = "";
+        const res = await fetch("/api/auth", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ pin: pinInput.value.trim() })
+        });
+        if (res.ok) {
+          pinInput.value = "";
+          hideAuth();
+          bootstrap();
+        } else {
+          authError.textContent = "Invalid PIN";
+          pinInput.select();
+        }
+      };
+
+      function currentAgent() {
+        if (selectedAgentId != null) {
+          const found = state.agents.find((a) => a.id === selectedAgentId);
+          if (found) return found;
+        }
+        if (state.active_agent_id != null) {
+          const found = state.agents.find((a) => a.id === state.active_agent_id);
+          if (found) return found;
+        }
+        return state.agents[0] || null;
+      }
+
+      function renderLaunchButtons() {
+        launchGrid.innerHTML = "";
+        const wsId = state.active_workspace_id ?? (state.workspaces[0] && state.workspaces[0].id);
+        for (const [key, label] of HARNESSES) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "pill";
+          btn.textContent = `+ ${label}`;
+          btn.disabled = wsId == null;
+          btn.onclick = async () => {
+            if (wsId == null) return;
+            await apiPost("/api/agents/launch", { workspace_id: wsId, harness: key });
+            setDrawer(false);
+          };
+          launchGrid.appendChild(btn);
+        }
+      }
+
+      function renderSidebar() {
+        wsPills.innerHTML = "";
+        for (const ws of state.workspaces) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "pill" + (ws.id === state.active_workspace_id ? " active" : "");
+          btn.textContent = ws.name;
+          btn.onclick = () => apiPost(`/api/workspaces/${ws.id}/select`, {});
+          wsPills.appendChild(btn);
+        }
+
+        renderLaunchButtons();
+
+        const active = currentAgent();
+        agentList.innerHTML = "";
+        if (!state.agents.length) {
+          const empty = document.createElement("div");
+          empty.className = "term-empty";
+          empty.textContent = "No active agents.";
+          agentList.appendChild(empty);
+          return;
+        }
+
+        const wsNames = new Map(state.workspaces.map((w) => [w.id, w.name]));
+        for (const agent of state.agents) {
+          const card = document.createElement("button");
+          card.type = "button";
+          card.className = "agent-card" + (active && active.id === agent.id ? " active" : "");
+          card.onclick = () => {
+            selectedAgentId = agent.id;
+            apiPost(`/api/agents/${agent.id}/action`, { action: "focus" });
+            render();
+            setDrawer(false);
+          };
+
+          const top = document.createElement("div");
+          top.className = "agent-card-top";
+          const dot = document.createElement("span");
+          dot.className = `dot ${agent.status_key}`;
+          const name = document.createElement("span");
+          name.className = "agent-name";
+          name.textContent = agent.name;
+          const badge = document.createElement("span");
+          badge.className = "badge";
+          badge.textContent = agent.harness_badge;
+          top.append(dot, name, badge);
+
+          const meta = document.createElement("div");
+          meta.className = "agent-meta";
+          const wsSpan = document.createElement("span");
+          wsSpan.textContent = wsNames.get(agent.workspace_id) || "";
+          const stSpan = document.createElement("span");
+          stSpan.textContent = agent.status_label;
+          meta.append(wsSpan, stSpan);
+
+          card.append(top, meta);
+          agentList.appendChild(card);
+        }
+      }
+
+      function renderTerminal(agent) {
+        if (!agent || !agent.screen) {
+          termView.innerHTML = `<div class="term-empty">${agent ? "No terminal output yet." : "Select or launch an agent."}</div>`;
+          return;
+        }
+
+        const frag = document.createDocumentFragment();
+        const rows = agent.screen.rows || [];
+        for (let r = 0; r < rows.length; r++) {
+          const lineEl = document.createElement("div");
+          lineEl.className = "term-line";
+          const spans = rows[r];
+          if (!spans || spans.length === 0) {
+            lineEl.textContent = " ";
+          } else {
+            let cursorCol = 0;
+            for (const sp of spans) {
+              if (sp.col > cursorCol) {
+                lineEl.appendChild(document.createTextNode(" ".repeat(sp.col - cursorCol)));
+              }
+              const sEl = document.createElement("span");
+              sEl.textContent = sp.t;
+              if (sp.fg) sEl.style.color = sp.fg;
+              if (sp.bg) sEl.style.backgroundColor = sp.bg;
+              if (sp.b) sEl.style.fontWeight = "700";
+              if (sp.i) sEl.style.fontStyle = "italic";
+              if (sp.u) sEl.style.textDecoration = "underline";
+              lineEl.appendChild(sEl);
+              cursorCol = sp.col + sp.cols;
+            }
+          }
+          frag.appendChild(lineEl);
+        }
+        termView.innerHTML = "";
+        termView.appendChild(frag);
+
+        if (autoFollow) {
+          termView.scrollTop = termView.scrollHeight;
+        }
+      }
+
+      function render() {
+        const active = currentAgent();
+        if (active) {
+          selectedAgentId = active.id;
+          activeDot.className = `dot ${active.status_key}`;
+          activeName.textContent = active.name;
+          activeBadge.textContent = active.harness_badge;
+          activeBadge.classList.remove("hidden");
+        } else {
+          activeDot.className = "dot idle";
+          activeName.textContent = "No agent selected";
+          activeBadge.classList.add("hidden");
+        }
+
+        const blocked = state.agents.filter((a) => a.needs_attention);
+        if (blocked.length > 0) {
+          blockedJump.textContent = `${blocked.length} blocked`;
+          blockedJump.classList.remove("hidden");
+          blockedJump.onclick = () => {
+            const target = blocked.find((a) => !active || a.id !== active.id) || blocked[0];
+            selectedAgentId = target.id;
+            apiPost(`/api/agents/${target.id}/action`, { action: "focus" });
+            render();
+          };
+        } else {
+          blockedJump.classList.add("hidden");
+        }
+
+        renderSidebar();
+        renderTerminal(active);
+      }
+
+      termView.addEventListener("scroll", () => {
+        const dist = termView.scrollHeight - termView.scrollTop - termView.clientHeight;
+        autoFollow = dist < 36;
+        jumpBottom.classList.toggle("hidden", autoFollow);
+      });
+
+      jumpBottom.onclick = () => {
+        autoFollow = true;
+        termView.scrollTop = termView.scrollHeight;
+        jumpBottom.classList.add("hidden");
+      };
+
+      $("wrap-btn").onclick = () => {
+        wrapMode = !wrapMode;
+        $("wrap-btn").classList.toggle("active", wrapMode);
+        termView.classList.toggle("wrap", wrapMode);
+        termView.classList.toggle("nowrap", !wrapMode);
+      };
+
+      $("font-dec").onclick = () => {
+        fontSize = Math.max(9, fontSize - 1);
+        document.documentElement.style.setProperty("--term-font", `${fontSize}px`);
+      };
+
+      $("font-inc").onclick = () => {
+        fontSize = Math.min(20, fontSize + 1);
+        document.documentElement.style.setProperty("--term-font", `${fontSize}px`);
+      };
+
+      $("scroll-up").onclick = () => {
+        const a = currentAgent();
+        if (a) apiPost(`/api/agents/${a.id}/action`, { action: "scroll", delta: 10 });
+      };
+
+      $("scroll-down").onclick = () => {
+        const a = currentAgent();
+        if (a) apiPost(`/api/agents/${a.id}/action`, { action: "scroll", delta: -10 });
+      };
+
+      $("restart-btn").onclick = () => {
+        const a = currentAgent();
+        if (a) apiPost(`/api/agents/${a.id}/action`, { action: "restart" });
+      };
+
+      $("close-btn").onclick = () => {
+        const a = currentAgent();
+        if (a && confirm(`Close ${a.name}?`)) {
+          apiPost(`/api/agents/${a.id}/action`, { action: "close" });
+        }
+      };
+
+      document.querySelectorAll(".qkey").forEach((btn) => {
+        btn.onclick = () => {
+          const a = currentAgent();
+          if (!a) return;
+          if (btn.dataset.key) {
+            apiPost(`/api/agents/${a.id}/input`, { key: btn.dataset.key });
+          } else if (btn.dataset.text) {
+            apiPost(`/api/agents/${a.id}/input`, {
+              text: btn.dataset.text,
+              enter: btn.dataset.enter === "1"
+            });
+          }
+        };
+      });
+
+      $("compose-form").onsubmit = async (e) => {
+        e.preventDefault();
+        const a = currentAgent();
+        if (!a) return;
+        const text = cmdInput.value;
+        cmdInput.value = "";
+        await apiPost(`/api/agents/${a.id}/input`, { text, enter: true });
+      };
+
+      function connectSse() {
+        if (eventSource) eventSource.close();
+        connPill.textContent = "Connecting";
+        connPill.className = "conn-pill reconnecting";
+
+        eventSource = new EventSource("/api/events");
+        eventSource.onopen = () => {
+          connPill.textContent = "Live";
+          connPill.className = "conn-pill live";
+        };
+        eventSource.addEventListener("state", (ev) => {
+          try {
+            state = JSON.parse(ev.data);
+            render();
+          } catch (_) {}
+        });
+        eventSource.onerror = async () => {
+          connPill.textContent = "Reconnecting";
+          connPill.className = "conn-pill reconnecting";
+          try {
+            const check = await fetch("/api/state");
+            if (check.status === 401) showAuth("");
+          } catch (_) {}
+        };
+      }
+
+      async function bootstrap() {
+        try {
+          const res = await fetch("/api/state");
+          if (res.status === 401) {
+            showAuth("");
+            return;
+          }
+          if (res.ok) {
+            state = await res.json();
+            hideAuth();
+            render();
+            connectSse();
+          }
+        } catch (_) {
+          connPill.textContent = "Offline";
+          connPill.className = "conn-pill reconnecting";
+        }
+      }
+
+      bootstrap();
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,901 @@
+//! Toggleable LAN web server for viewing and interacting with fastIde agents from a phone or
+//! desktop browser over HTTP + Server-Sent Events (SSE). Zero async runtime dependencies.
+
+mod http;
+
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::{json, Value};
+use terminal::TermScreen;
+use workspace::AgentHarness;
+
+/// Configuration for [`AgentWebServer::start`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WebConfig {
+    /// TCP port to bind. `0` selects an OS-assigned ephemeral port (useful for tests).
+    pub port: u16,
+    /// When `true`, binds `0.0.0.0` so devices on the local network can connect.
+    /// When `false`, binds `127.0.0.1` (loopback only).
+    pub bind_lan: bool,
+}
+
+impl Default for WebConfig {
+    fn default() -> Self {
+        Self {
+            port: 7842,
+            bind_lan: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebWorkspace {
+    pub id: u64,
+    pub name: String,
+    pub cwd: String,
+    pub active_agent_id: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebSpan {
+    pub col: u16,
+    pub cols: u16,
+    pub text: String,
+    pub fg: Option<String>,
+    pub bg: Option<String>,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebScreen {
+    pub rows: Vec<Vec<WebSpan>>,
+    pub cursor: Option<(u16, u16)>,
+    pub cols: u16,
+    pub lines: u16,
+    pub scrollback: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebAgent {
+    pub id: u64,
+    pub workspace_id: u64,
+    pub name: String,
+    pub harness_key: String,
+    pub harness_label: String,
+    pub harness_badge: String,
+    pub cwd: String,
+    pub status_key: String,
+    pub status_label: String,
+    pub needs_attention: bool,
+    pub alive: bool,
+    pub screen: Option<WebScreen>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WebSnapshot {
+    pub revision: u64,
+    pub active_workspace_id: Option<u64>,
+    pub active_agent_id: Option<u64>,
+    pub workspaces: Vec<WebWorkspace>,
+    pub agents: Vec<WebAgent>,
+}
+
+impl WebSnapshot {
+    pub fn to_json_string(&self) -> String {
+        let workspaces: Vec<Value> = self
+            .workspaces
+            .iter()
+            .map(|ws| {
+                json!({
+                    "id": ws.id,
+                    "name": ws.name,
+                    "cwd": ws.cwd,
+                    "active_agent_id": ws.active_agent_id,
+                })
+            })
+            .collect();
+        let agents: Vec<Value> = self
+            .agents
+            .iter()
+            .map(|a| {
+                let screen = a.screen.as_ref().map(|s| {
+                    let rows: Vec<Value> = s
+                        .rows
+                        .iter()
+                        .map(|row| {
+                            let spans: Vec<Value> = row
+                                .iter()
+                                .map(|sp| {
+                                    json!({
+                                        "col": sp.col,
+                                        "cols": sp.cols,
+                                        "t": sp.text,
+                                        "fg": sp.fg,
+                                        "bg": sp.bg,
+                                        "b": sp.bold,
+                                        "i": sp.italic,
+                                        "u": sp.underline,
+                                    })
+                                })
+                                .collect();
+                            Value::Array(spans)
+                        })
+                        .collect();
+                    json!({
+                        "rows": rows,
+                        "cursor": s.cursor.map(|(r, c)| [r, c]),
+                        "cols": s.cols,
+                        "lines": s.lines,
+                        "scrollback": s.scrollback,
+                    })
+                });
+                json!({
+                    "id": a.id,
+                    "workspace_id": a.workspace_id,
+                    "name": a.name,
+                    "harness_key": a.harness_key,
+                    "harness_label": a.harness_label,
+                    "harness_badge": a.harness_badge,
+                    "cwd": a.cwd,
+                    "status_key": a.status_key,
+                    "status_label": a.status_label,
+                    "needs_attention": a.needs_attention,
+                    "alive": a.alive,
+                    "screen": screen,
+                })
+            })
+            .collect();
+        json!({
+            "revision": self.revision,
+            "active_workspace_id": self.active_workspace_id,
+            "active_agent_id": self.active_agent_id,
+            "workspaces": workspaces,
+            "agents": agents,
+        })
+        .to_string()
+    }
+}
+
+/// Commands submitted by authenticated web clients to be executed on the UI thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WebCommand {
+    SendInput {
+        agent_id: u64,
+        bytes: Vec<u8>,
+    },
+    FocusAgent {
+        agent_id: u64,
+    },
+    SelectWorkspace {
+        workspace_id: u64,
+    },
+    RestartAgent {
+        agent_id: u64,
+    },
+    CloseAgent {
+        agent_id: u64,
+    },
+    LaunchAgent {
+        workspace_id: u64,
+        harness: AgentHarness,
+        name: Option<String>,
+    },
+    ScrollAgent {
+        agent_id: u64,
+        delta: isize,
+    },
+}
+
+/// Converts a [`TermScreen`] snapshot and `(rows, cols)` into a JSON-ready [`WebScreen`].
+pub fn screen_to_web(screen: &TermScreen, size: (u16, u16)) -> WebScreen {
+    let rows = screen
+        .rows
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|span| WebSpan {
+                    col: span.col,
+                    cols: span.cols,
+                    text: span.text.clone(),
+                    fg: span.fg.map(rgb_to_hex),
+                    bg: span.bg.map(rgb_to_hex),
+                    bold: span.bold,
+                    italic: span.italic,
+                    underline: span.underline,
+                })
+                .collect()
+        })
+        .collect();
+    WebScreen {
+        rows,
+        cursor: Some(screen.cursor),
+        lines: size.0,
+        cols: size.1,
+        scrollback: screen.scrollback,
+    }
+}
+
+fn rgb_to_hex(rgb: u32) -> String {
+    format!("#{:06x}", rgb & 0x00ff_ffff)
+}
+
+/// Best-effort detection of the host's primary LAN IPv4 address using a non-transmitting UDP
+/// route lookup. Returns `None` if no non-loopback route is available.
+pub fn detect_lan_ip() -> Option<IpAddr> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect("8.8.8.8:80").ok()?;
+    let addr = socket.local_addr().ok()?.ip();
+    if addr.is_loopback() || addr.is_unspecified() {
+        None
+    } else {
+        Some(addr)
+    }
+}
+
+pub(crate) const MAX_ACTIVE_CONNECTIONS: usize = 32;
+const MAX_FAILED_AUTH_ATTEMPTS: u32 = 5;
+const AUTH_LOCKOUT_DURATION: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+pub(crate) struct AuthRateLimit {
+    failed_attempts: u32,
+    locked_until: Option<Instant>,
+}
+
+impl AuthRateLimit {
+    pub(crate) fn check_locked(&mut self) -> Option<u64> {
+        let until = self.locked_until?;
+        let now = Instant::now();
+        if now < until {
+            Some(until.duration_since(now).as_secs().max(1))
+        } else {
+            self.locked_until = None;
+            self.failed_attempts = 0;
+            None
+        }
+    }
+
+    pub(crate) fn record_failure(&mut self) {
+        self.failed_attempts = self.failed_attempts.saturating_add(1);
+        if self.failed_attempts >= MAX_FAILED_AUTH_ATTEMPTS {
+            self.locked_until = Some(Instant::now() + AUTH_LOCKOUT_DURATION);
+        }
+    }
+
+    pub(crate) fn record_success(&mut self) {
+        self.failed_attempts = 0;
+        self.locked_until = None;
+    }
+}
+
+struct ConnectionGuard {
+    shared: Arc<SharedState>,
+}
+
+impl ConnectionGuard {
+    fn try_acquire(shared: &Arc<SharedState>) -> Option<Self> {
+        let mut current = shared.active_connections.load(Ordering::Acquire);
+        loop {
+            if current >= MAX_ACTIVE_CONNECTIONS {
+                return None;
+            }
+            match shared.active_connections.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(Self {
+                        shared: Arc::clone(shared),
+                    })
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.shared.active_connections.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Shared state read by HTTP/SSE handler threads.
+pub(crate) struct SharedState {
+    pub(crate) pin: String,
+    pub(crate) token: String,
+    pub(crate) snapshot_json: RwLock<(u64, Arc<String>)>,
+    pub(crate) revision_notify: (Mutex<u64>, Condvar),
+    pub(crate) shutdown: AtomicBool,
+    pub(crate) clients: AtomicUsize,
+    pub(crate) active_connections: AtomicUsize,
+    pub(crate) auth_limit: Mutex<AuthRateLimit>,
+    pub(crate) cmd_tx: Mutex<Sender<WebCommand>>,
+}
+
+/// Running local HTTP/SSE server bridging fastIde's agents to web/mobile clients.
+pub struct AgentWebServer {
+    shared: Arc<SharedState>,
+    cmd_rx: Receiver<WebCommand>,
+    port: u16,
+    bind_lan: bool,
+    lan_ip: Option<IpAddr>,
+    accept_thread: Option<JoinHandle<()>>,
+    next_revision: AtomicU64,
+}
+
+impl AgentWebServer {
+    /// Starts the local web server on `config.port` (`0` picks an ephemeral port).
+    pub fn start(config: WebConfig) -> Result<Self, String> {
+        let bind_ip: IpAddr = if config.bind_lan {
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        } else {
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        };
+        let listener = TcpListener::bind(SocketAddr::new(bind_ip, config.port))
+            .map_err(|e| format!("Could not bind port {}: {e}", config.port))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("Could not read bound address: {e}"))?
+            .port();
+
+        let (pin, token) = generate_credentials();
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let initial_json = Arc::new(WebSnapshot::default().to_json_string());
+        let shared = Arc::new(SharedState {
+            pin,
+            token,
+            snapshot_json: RwLock::new((0, initial_json)),
+            revision_notify: (Mutex::new(0), Condvar::new()),
+            shutdown: AtomicBool::new(false),
+            clients: AtomicUsize::new(0),
+            active_connections: AtomicUsize::new(0),
+            auth_limit: Mutex::new(AuthRateLimit::default()),
+            cmd_tx: Mutex::new(cmd_tx),
+        });
+
+        let accept_shared = Arc::clone(&shared);
+        let accept_thread = thread::Builder::new()
+            .name("fastide-agent-web".to_owned())
+            .spawn(move || {
+                for incoming in listener.incoming() {
+                    if accept_shared.shutdown.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let Ok(stream) = incoming else {
+                        if accept_shared.shutdown.load(Ordering::Acquire) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(50));
+                        continue;
+                    };
+                    let Some(conn_guard) = ConnectionGuard::try_acquire(&accept_shared) else {
+                        http::write_service_unavailable(stream);
+                        continue;
+                    };
+                    let conn_shared = Arc::clone(&accept_shared);
+                    let _ = thread::Builder::new()
+                        .name("fastide-agent-web-conn".to_owned())
+                        .spawn(move || {
+                            let _guard = conn_guard;
+                            http::handle_connection(stream, conn_shared);
+                        });
+                }
+            })
+            .map_err(|e| format!("Could not spawn web server thread: {e}"))?;
+
+        let lan_ip = if config.bind_lan {
+            detect_lan_ip()
+        } else {
+            None
+        };
+
+        Ok(Self {
+            shared,
+            cmd_rx,
+            port,
+            bind_lan: config.bind_lan,
+            lan_ip,
+            accept_thread: Some(accept_thread),
+            next_revision: AtomicU64::new(1),
+        })
+    }
+
+    /// Publishes a fresh snapshot and wakes all connected SSE clients.
+    pub fn update_snapshot(&self, mut snapshot: WebSnapshot) {
+        let rev = self.next_revision.fetch_add(1, Ordering::Relaxed);
+        snapshot.revision = rev;
+        let encoded = Arc::new(snapshot.to_json_string());
+        if let Ok(mut guard) = self.shared.snapshot_json.write() {
+            *guard = (rev, encoded);
+        }
+        let (lock, cvar) = &self.shared.revision_notify;
+        if let Ok(mut notified) = lock.lock() {
+            *notified = rev;
+            cvar.notify_all();
+        }
+    }
+
+    /// Drains all queued commands from web clients without blocking.
+    pub fn drain_commands(&self) -> Vec<WebCommand> {
+        let mut out = Vec::new();
+        while let Ok(cmd) = self.cmd_rx.try_recv() {
+            out.push(cmd);
+        }
+        out
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn bind_lan(&self) -> bool {
+        self.bind_lan
+    }
+
+    pub fn pin(&self) -> &str {
+        &self.shared.pin
+    }
+
+    pub fn token(&self) -> &str {
+        &self.shared.token
+    }
+
+    pub fn local_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    pub fn lan_url(&self) -> String {
+        match self.lan_ip {
+            Some(ip) => format!("http://{ip}:{}", self.port),
+            None => self.local_url(),
+        }
+    }
+
+    pub fn auth_url(&self) -> String {
+        format!("{}/?token={}", self.lan_url(), self.shared.token)
+    }
+
+    pub fn client_count(&self) -> usize {
+        self.shared.clients.load(Ordering::Relaxed)
+    }
+
+    /// Stops the listener and wakes any waiting SSE streams.
+    pub fn stop(&mut self) {
+        if self.shared.shutdown.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let (lock, cvar) = &self.shared.revision_notify;
+        if let Ok(mut notified) = lock.lock() {
+            *notified = notified.wrapping_add(1);
+            cvar.notify_all();
+        }
+        // Unblock `TcpListener::incoming()` cleanly.
+        let _ = TcpStream::connect_timeout(
+            &SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), self.port),
+            Duration::from_millis(200),
+        );
+        if let Some(handle) = self.accept_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for AgentWebServer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn random_u64(salt: u64) -> u64 {
+    let state = RandomState::new();
+    let mut hasher = state.build_hasher();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    hasher.write_u64(nanos);
+    hasher.write_u32(std::process::id());
+    hasher.write_u64(salt);
+    hasher.finish()
+}
+
+fn generate_credentials() -> (String, String) {
+    let pin_num = random_u64(1) % 1_000_000;
+    let pin = format!("{pin_num:06}");
+    let hi = random_u64(2);
+    let lo = random_u64(3);
+    let token = format!("{hi:016x}{lo:016x}");
+    (pin, token)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
+
+    use terminal::TermSpan;
+
+    use super::*;
+
+    fn http_request(port: u16, raw: &str) -> String {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        stream.write_all(raw.as_bytes()).unwrap();
+        let mut resp = String::new();
+        let _ = stream.read_to_string(&mut resp);
+        resp
+    }
+
+    #[test]
+    fn screen_to_web_converts_colors_and_styles() {
+        let screen = TermScreen {
+            rows: vec![vec![TermSpan {
+                col: 2,
+                cols: 5,
+                is_ascii: true,
+                text: "hello".to_owned(),
+                fg: Some(0x00ff_8800),
+                bg: Some(0x001e_1e1e),
+                bold: true,
+                italic: false,
+                underline: true,
+            }]],
+            cursor: (0, 7),
+            scrollback: 12,
+        };
+        let web = screen_to_web(&screen, (24, 80));
+        assert_eq!(web.lines, 24);
+        assert_eq!(web.cols, 80);
+        assert_eq!(web.cursor, Some((0, 7)));
+        assert_eq!(web.scrollback, 12);
+        assert_eq!(web.rows[0][0].fg.as_deref(), Some("#ff8800"));
+        assert_eq!(web.rows[0][0].bg.as_deref(), Some("#1e1e1e"));
+        assert!(web.rows[0][0].bold);
+        assert!(!web.rows[0][0].italic);
+        assert!(web.rows[0][0].underline);
+    }
+
+    #[test]
+    fn unauthenticated_api_returns_401_and_valid_pin_sets_cookie() {
+        let mut server = AgentWebServer::start(WebConfig {
+            port: 0,
+            bind_lan: false,
+        })
+        .unwrap();
+        let port = server.port();
+
+        let unauth = http_request(
+            port,
+            "GET /api/state HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(unauth.starts_with("HTTP/1.1 401 "), "{unauth}");
+
+        let bad_body = r#"{"pin":"000000"}"#;
+        let bad_pin = if server.pin() == "000000" {
+            r#"{"pin":"111111"}"#
+        } else {
+            bad_body
+        };
+        let bad_resp = http_request(
+            port,
+            &format!(
+                "POST /api/auth HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                bad_pin.len(),
+                bad_pin
+            ),
+        );
+        assert!(bad_resp.starts_with("HTTP/1.1 401 "), "{bad_resp}");
+
+        let ok_body = format!(r#"{{"pin":"{}"}}"#, server.pin());
+        let ok_resp = http_request(
+            port,
+            &format!(
+                "POST /api/auth HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                ok_body.len(),
+                ok_body
+            ),
+        );
+        assert!(ok_resp.starts_with("HTTP/1.1 200 "), "{ok_resp}");
+        assert!(ok_resp.contains("Set-Cookie: fastide_web="), "{ok_resp}");
+        assert!(ok_resp.contains("HttpOnly; SameSite=Strict"), "{ok_resp}");
+
+        // Token query login sets cookie and redirects to /.
+        let token_resp = http_request(
+            port,
+            &format!(
+                "GET /?token={} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                server.token()
+            ),
+        );
+        assert!(token_resp.starts_with("HTTP/1.1 302 "), "{token_resp}");
+        assert!(token_resp.contains("Location: /"), "{token_resp}");
+        assert!(token_resp.contains("Set-Cookie: fastide_web="), "{token_resp}");
+
+        server.stop();
+    }
+
+    #[test]
+    fn authenticated_state_commands_and_sse_updates_work_end_to_end() {
+        let mut server = AgentWebServer::start(WebConfig {
+            port: 0,
+            bind_lan: false,
+        })
+        .unwrap();
+        let port = server.port();
+        let cookie = format!("fastide_web={}", server.token());
+
+        server.update_snapshot(WebSnapshot {
+            revision: 0,
+            active_workspace_id: Some(1),
+            active_agent_id: Some(42),
+            workspaces: vec![WebWorkspace {
+                id: 1,
+                name: "fastIde".to_owned(),
+                cwd: "/proj".to_owned(),
+                active_agent_id: Some(42),
+            }],
+            agents: vec![WebAgent {
+                id: 42,
+                workspace_id: 1,
+                name: "Pi".to_owned(),
+                harness_key: "pi".to_owned(),
+                harness_label: "Pi".to_owned(),
+                harness_badge: "PI".to_owned(),
+                cwd: "/proj".to_owned(),
+                status_key: "working".to_owned(),
+                status_label: "working".to_owned(),
+                needs_attention: false,
+                alive: true,
+                screen: None,
+            }],
+        });
+
+        let state_resp = http_request(
+            port,
+            &format!(
+                "GET /api/state HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        assert!(state_resp.starts_with("HTTP/1.1 200 "), "{state_resp}");
+        assert!(state_resp.contains("\"name\":\"Pi\""), "{state_resp}");
+
+        // Dispatch input, action, and launch commands.
+        let input_body = r#"{"text":"hello","enter":true}"#;
+        let input_resp = http_request(
+            port,
+            &format!(
+                "POST /api/agents/42/input HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                input_body.len(),
+                input_body
+            ),
+        );
+        assert!(input_resp.starts_with("HTTP/1.1 200 "), "{input_resp}");
+
+        let key_body = r#"{"key":"ctrl_c"}"#;
+        let key_resp = http_request(
+            port,
+            &format!(
+                "POST /api/agents/42/input HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                key_body.len(),
+                key_body
+            ),
+        );
+        assert!(key_resp.starts_with("HTTP/1.1 200 "), "{key_resp}");
+
+        let launch_body = r#"{"workspace_id":1,"harness":"claude","name":"Reviewer"}"#;
+        let launch_resp = http_request(
+            port,
+            &format!(
+                "POST /api/agents/launch HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                launch_body.len(),
+                launch_body
+            ),
+        );
+        assert!(launch_resp.starts_with("HTTP/1.1 200 "), "{launch_resp}");
+
+        let cmds = server.drain_commands();
+        assert_eq!(
+            cmds,
+            vec![
+                WebCommand::SendInput {
+                    agent_id: 42,
+                    bytes: b"hello\r".to_vec(),
+                },
+                WebCommand::SendInput {
+                    agent_id: 42,
+                    bytes: vec![0x03],
+                },
+                WebCommand::LaunchAgent {
+                    workspace_id: 1,
+                    harness: AgentHarness::Claude,
+                    name: Some("Reviewer".to_owned()),
+                },
+            ]
+        );
+
+        // Open SSE stream, read initial state, push update, verify pushed event.
+        let mut sse = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        sse.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        sse.write_all(
+            format!(
+                "GET /api/events HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let mut reader = BufReader::new(sse);
+        let mut line = String::new();
+        // Read response headers until empty line.
+        let mut status_line = String::new();
+        reader.read_line(&mut status_line).unwrap();
+        assert!(status_line.starts_with("HTTP/1.1 200 "), "{status_line}");
+        loop {
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            if line == "\r\n" || line == "\n" || line.is_empty() {
+                break;
+            }
+        }
+        // Read initial SSE event.
+        let mut event_line = String::new();
+        let mut data_line = String::new();
+        reader.read_line(&mut event_line).unwrap();
+        reader.read_line(&mut data_line).unwrap();
+        assert_eq!(event_line.trim(), "event: state");
+        assert!(data_line.contains("\"name\":\"Pi\""), "{data_line}");
+        // Blank separator line.
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+
+        // Push a new snapshot and verify SSE delivers it.
+        server.update_snapshot(WebSnapshot {
+            revision: 0,
+            active_workspace_id: Some(1),
+            active_agent_id: Some(42),
+            workspaces: vec![],
+            agents: vec![WebAgent {
+                id: 42,
+                workspace_id: 1,
+                name: "Pi Updated".to_owned(),
+                harness_key: "pi".to_owned(),
+                harness_label: "Pi".to_owned(),
+                harness_badge: "PI".to_owned(),
+                cwd: "/proj".to_owned(),
+                status_key: "blocked".to_owned(),
+                status_label: "blocked".to_owned(),
+                needs_attention: true,
+                alive: true,
+                screen: None,
+            }],
+        });
+
+        event_line.clear();
+        data_line.clear();
+        reader.read_line(&mut event_line).unwrap();
+        reader.read_line(&mut data_line).unwrap();
+        assert_eq!(event_line.trim(), "event: state");
+        assert!(data_line.contains("\"name\":\"Pi Updated\""), "{data_line}");
+
+        drop(reader);
+        server.stop();
+    }
+
+    #[test]
+    fn slow_sse_client_does_not_block_update_snapshot() {
+        let mut server = AgentWebServer::start(WebConfig {
+            port: 0,
+            bind_lan: false,
+        })
+        .unwrap();
+        let port = server.port();
+        let auth_hdr = format!("Authorization: Bearer {}\r\n", server.token());
+
+        // Connect an SSE client and intentionally stop reading from it so its TCP
+        // receive buffer can fill up under large snapshots.
+        let mut sse = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(
+            sse,
+            "GET /api/events HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth_hdr}\r\n"
+        )
+        .unwrap();
+        sse.flush().unwrap();
+
+        // Wait briefly for the server to register the SSE client.
+        for _ in 0..50 {
+            if server.client_count() >= 1 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // Push two ~200 KiB snapshots; update_snapshot must never wait on the stalled socket.
+        let big_text = "x".repeat(200_000);
+        let start = std::time::Instant::now();
+        for i in 0..2 {
+            server.update_snapshot(WebSnapshot {
+                revision: 0,
+                active_workspace_id: Some(1),
+                active_agent_id: Some(1),
+                workspaces: vec![],
+                agents: vec![WebAgent {
+                    id: 1,
+                    workspace_id: 1,
+                    name: format!("Big {i} {big_text}"),
+                    harness_key: "pi".to_owned(),
+                    harness_label: "Pi".to_owned(),
+                    harness_badge: "PI".to_owned(),
+                    cwd: "/proj".to_owned(),
+                    status_key: "working".to_owned(),
+                    status_label: "working".to_owned(),
+                    needs_attention: false,
+                    alive: true,
+                    screen: None,
+                }],
+            });
+        }
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "update_snapshot stalled for {:?}",
+            start.elapsed()
+        );
+
+        drop(sse);
+        server.stop();
+    }
+
+    #[test]
+    fn repeated_bad_pins_trigger_global_lockout() {
+        let mut server = AgentWebServer::start(WebConfig {
+            port: 0,
+            bind_lan: false,
+        })
+        .unwrap();
+        let port = server.port();
+
+        let bad_pin = if server.pin() == "000000" {
+            r#"{"pin":"999999"}"#
+        } else {
+            r#"{"pin":"000000"}"#
+        };
+
+        for _ in 0..MAX_FAILED_AUTH_ATTEMPTS {
+            let resp = http_request(
+                port,
+                &format!(
+                    "POST /api/auth HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    bad_pin.len(),
+                    bad_pin
+                ),
+            );
+            assert!(resp.starts_with("HTTP/1.1 401 "), "{resp}");
+        }
+
+        // Even a valid PIN is rejected with 429 while locked out.
+        let valid_body = format!("{{\"pin\":\"{}\"}}", server.pin());
+        let resp = http_request(
+            port,
+            &format!(
+                "POST /api/auth HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                valid_body.len(),
+                valid_body
+            ),
+        );
+        assert!(resp.starts_with("HTTP/1.1 429 "), "{resp}");
+
+        server.stop();
+    }
+}

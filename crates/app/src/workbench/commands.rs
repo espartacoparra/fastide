@@ -196,6 +196,9 @@ impl Workbench {
             "workbench.view.agents" => {
                 self.show_agents_panel(cx);
             }
+            "agents.toggleRemoteWeb" => {
+                self.toggle_agent_web(cx);
+            }
             "workbench.view.scm" => {
                 self.right_open = true;
                 self.refresh_git(cx);

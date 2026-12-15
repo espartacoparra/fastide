@@ -13,6 +13,7 @@ gpui-platform = { package = "gpui-pre-platform", version = "=0.3.15", features =
 serde_json = "1"
 regex = "1"
 commands = { path = "../commands" }
+agent-web = { path = "../agent-web" }
 git = { path = "../git" }
 keymap = { path = "../keymap" }
 lsp-client = { path = "../lsp-client" }
