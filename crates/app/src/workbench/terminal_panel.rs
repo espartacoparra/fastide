@@ -1,6 +1,7 @@
 //! Integrated terminal panel: PTY tabs, fixed-grid ANSI renderer, mouse & TUI input.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::panic::Location;
 use std::rc::Rc;
 
@@ -13,9 +14,12 @@ use gpui::{
     Window,
 };
 use terminal::{MouseButtonCode, MouseEventKind, MouseModifiers, TermScreen, TerminalSession};
-use workspace::AgentHarness;
+use workspace::{AgentHarness, AgentSessionMeta, AgentStatus};
 
-use super::agents_panel::{shift_agent_terminals_after_removal, terminal_tab_slots, truncate_middle};
+use super::agents_panel::{
+    shift_agent_terminals_after_removal, status_color, status_glyph, terminal_tab_slots,
+    truncate_middle,
+};
 use super::{InputFocus, Workbench, ACTIVITY_BAR_WIDTH};
 use crate::editor::EditorView;
 use crate::icons;
@@ -780,50 +784,79 @@ impl Workbench {
                 continue;
             };
             let active = idx == self.active_terminal;
-            tabs = tabs.child(
-                div()
-                    .id(("term-tab", idx))
-                    .h(px(22.0))
-                    .px(px(8.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .cursor(CursorStyle::PointingHand)
-                    .text_size(px(12.0))
-                    .bg(if active {
-                        hsla(t.current_line_bg)
-                    } else {
-                        hsla(t.panel_bg)
-                    })
-                    .text_color(if active {
-                        hsla(t.tab_active_fg)
-                    } else {
-                        hsla(t.muted_fg)
-                    })
-                    .hover(|s| s.bg(hsla(t.current_line_bg)))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _e, w, cx| {
-                            this.active_terminal = idx;
-                            this.focus_terminal(w, cx);
-                        }),
-                    )
-                    .child(format!("{} {}", term.title(), idx + 1))
+            let tab_label = terminal_tab_label(
+                idx,
+                term.title(),
+                &self.agent_terminals,
+                self.agent_manager.agents(),
+            );
+            let mut tab = div()
+                .id(("term-tab", idx))
+                .h(px(22.0))
+                .px(px(8.0))
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .whitespace_nowrap()
+                .cursor(CursorStyle::PointingHand)
+                .text_size(px(12.0))
+                .bg(if active {
+                    hsla(t.current_line_bg)
+                } else {
+                    hsla(t.panel_bg)
+                })
+                .text_color(if active {
+                    hsla(t.tab_active_fg)
+                } else {
+                    hsla(t.muted_fg)
+                })
+                .hover(|s| s.bg(hsla(t.current_line_bg)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _e, w, cx| {
+                        this.active_terminal = idx;
+                        this.focus_terminal(w, cx);
+                    }),
+                );
+            tab = match tab_label {
+                TerminalTabLabel::Agent {
+                    name,
+                    badge,
+                    status,
+                } => tab
                     .child(
                         div()
-                            .id(("term-tab-close", idx))
-                            .px(px(3.0))
-                            .text_color(hsla(t.muted_fg))
-                            .hover(|s| s.text_color(hsla(t.tab_active_fg)))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _e, w, cx| {
-                                    cx.stop_propagation();
-                                    this.kill_terminal(idx, w, cx);
-                                }),
-                            )
-                            .child("×"),
+                            .text_size(px(10.0))
+                            .text_color(status_color(status, hsla(t.muted_fg)))
+                            .child(status_glyph(status)),
+                    )
+                    .child(name)
+                    .child(
+                        div()
+                            .px(px(4.0))
+                            .bg(hsla(t.palette_input_bg))
+                            .text_size(px(9.0))
+                            .text_color(hsla(t.tab_active_fg))
+                            .child(badge),
                     ),
+                TerminalTabLabel::Standalone(label) => tab.child(label),
+            };
+            tabs = tabs.child(
+                tab.child(
+                    div()
+                        .id(("term-tab-close", idx))
+                        .px(px(3.0))
+                        .text_color(hsla(t.muted_fg))
+                        .hover(|s| s.text_color(hsla(t.tab_active_fg)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _e, w, cx| {
+                                cx.stop_propagation();
+                                this.kill_terminal(idx, w, cx);
+                            }),
+                        )
+                        .child("×"),
+                ),
             );
         }
 
@@ -1001,9 +1034,114 @@ impl Workbench {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TerminalTabLabel {
+    Agent {
+        name: String,
+        badge: &'static str,
+        status: AgentStatus,
+    },
+    Standalone(String),
+}
+
+/// Resolves the tab label for terminal `slot`. If an agent owns the slot, mirrors the
+/// agents tab bar (status glyph, agent name, harness badge); otherwise falls back to
+/// `"{title} {slot + 1}"`.
+fn terminal_tab_label(
+    slot: usize,
+    term_title: &str,
+    agent_terminals: &HashMap<u64, usize>,
+    agents: &[AgentSessionMeta],
+) -> TerminalTabLabel {
+    if let Some(agent) = agent_terminals
+        .iter()
+        .find(|(_, bound)| **bound == slot)
+        .and_then(|(agent_id, _)| agents.iter().find(|agent| agent.id == *agent_id))
+    {
+        TerminalTabLabel::Agent {
+            name: agent.name.clone(),
+            badge: agent.harness.short_badge(),
+            status: agent.status,
+        }
+    } else {
+        TerminalTabLabel::Standalone(format!("{term_title} {}", slot + 1))
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
+
+    #[test]
+    fn terminal_tab_label_uses_agent_name_badge_and_status_when_owned() {
+        let agents = vec![
+            AgentSessionMeta {
+                id: 1,
+                workspace_id: 10,
+                name: "Terminal #2".to_owned(),
+                harness: AgentHarness::Shell,
+                cwd: PathBuf::from("/proj"),
+                status: AgentStatus::Working,
+            },
+            AgentSessionMeta {
+                id: 2,
+                workspace_id: 10,
+                name: "Backend API".to_owned(),
+                harness: AgentHarness::Claude,
+                cwd: PathBuf::from("/proj"),
+                status: AgentStatus::Blocked,
+            },
+        ];
+        let slots = HashMap::from([(1, 0), (2, 3)]);
+
+        assert_eq!(
+            terminal_tab_label(0, "bash", &slots, &agents),
+            TerminalTabLabel::Agent {
+                name: "Terminal #2".to_owned(),
+                badge: "TERM",
+                status: AgentStatus::Working,
+            }
+        );
+        assert_eq!(
+            terminal_tab_label(3, "claude", &slots, &agents),
+            TerminalTabLabel::Agent {
+                name: "Backend API".to_owned(),
+                badge: "CL",
+                status: AgentStatus::Blocked,
+            }
+        );
+    }
+
+    #[test]
+    fn terminal_tab_label_falls_back_to_title_and_index_for_standalone_slots() {
+        let agents = vec![AgentSessionMeta {
+            id: 1,
+            workspace_id: 10,
+            name: "Pi".to_owned(),
+            harness: AgentHarness::Pi,
+            cwd: PathBuf::from("/proj"),
+            status: AgentStatus::Idle,
+        }];
+        let slots = HashMap::from([(1, 1)]);
+
+        assert_eq!(
+            terminal_tab_label(0, "zsh", &slots, &agents),
+            TerminalTabLabel::Standalone("zsh 1".to_owned())
+        );
+    }
+
+    #[test]
+    fn terminal_tab_label_falls_back_when_agent_binding_is_stale() {
+        let agents: Vec<AgentSessionMeta> = Vec::new();
+        let slots = HashMap::from([(99, 2)]);
+
+        assert_eq!(
+            terminal_tab_label(2, "bash", &slots, &agents),
+            TerminalTabLabel::Standalone("bash 3".to_owned())
+        );
+    }
 
     #[test]
     fn encodes_tui_function_alt_and_ctrl_keys() {
