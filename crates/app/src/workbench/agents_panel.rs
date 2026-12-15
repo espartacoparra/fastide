@@ -228,6 +228,7 @@ impl Workbench {
         } else {
             format!("Agent workspace {label} already exists")
         });
+        self.save_session(cx);
         cx.notify();
     }
 
@@ -270,6 +271,7 @@ impl Workbench {
                 Err(message) => message.to_owned(),
             },
         );
+        self.save_session(cx);
         self.focus_active_editor(window, cx);
         cx.notify();
     }
@@ -292,6 +294,7 @@ impl Workbench {
             {
                 self.active_terminal = slot;
             }
+            self.save_session(cx);
         }
         cx.notify();
     }
@@ -315,6 +318,7 @@ impl Workbench {
             self.kill_terminal(slot, window, cx);
         }
         self.notice = Some("Closed agent workspace".to_owned());
+        self.save_session(cx);
         cx.notify();
     }
 
@@ -401,6 +405,7 @@ impl Workbench {
             return;
         };
         self.notice = Some(format!("Launched {}", harness.label()));
+        self.save_session(cx);
         self.focus_terminal_slot(slot, window, cx);
     }
 
@@ -422,12 +427,14 @@ impl Workbench {
         self.agent_manager.update_status(agent_id, AgentStatus::Idle);
         self.agent_manager.select_agent(agent_id);
         self.notice = Some(format!("Restarted {}", meta.name));
+        self.save_session(cx);
         self.focus_terminal_slot(slot, window, cx);
     }
 
     /// Row click / agent tab: selects the agent and shows its terminal.
     pub(super) fn focus_agent(&mut self, agent_id: u64, window: &mut Window, cx: &mut Context<Self>) {
         self.agent_manager.select_agent(agent_id);
+        self.save_session(cx);
         match self.agent_terminals.get(&agent_id).copied() {
             Some(slot) if slot < self.terminals.len() => {
                 self.focus_terminal_slot(slot, window, cx);
@@ -445,6 +452,88 @@ impl Workbench {
             self.kill_terminal(slot, window, cx);
         }
         self.agent_manager.remove_agent(agent_id);
+        self.save_session(cx);
+        cx.notify();
+    }
+
+    /// Starts a PTY for every restored agent off the UI thread, then attaches each one on the UI
+    /// thread. Sessions are discarded if the workspace changed while they were starting.
+    pub(super) fn restore_agent_sessions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let specs: Vec<(u64, AgentHarness, PathBuf)> = self
+            .agent_manager
+            .agents()
+            .iter()
+            .map(|agent| (agent.id, agent.harness, agent.cwd.clone()))
+            .collect();
+        if specs.is_empty() {
+            return;
+        }
+        let (rows, cols) = self.terminal_grid(window);
+        let generation = self.workspace_gen;
+        cx.spawn(async move |this, cx| {
+            let spawned = cx
+                .background_executor()
+                .spawn(async move {
+                    specs
+                        .into_iter()
+                        .map(|(agent_id, harness, cwd)| {
+                            let session = match harness.program() {
+                                Some(program) => TerminalSession::spawn_program(
+                                    program,
+                                    harness.args(),
+                                    Some(cwd.as_path()),
+                                    rows,
+                                    cols,
+                                ),
+                                None => TerminalSession::spawn(Some(cwd.as_path()), rows, cols),
+                            };
+                            (agent_id, harness, session)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                wb.attach_restored_agent_sessions(generation, spawned, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Binds sessions started by [`Self::restore_agent_sessions`] to their agents. Agents that were
+    /// closed or restarted in the meantime keep their current terminal, and their new session is dropped.
+    fn attach_restored_agent_sessions(
+        &mut self,
+        generation: u64,
+        spawned: Vec<(u64, AgentHarness, Result<TerminalSession, String>)>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.workspace_gen != generation {
+            return;
+        }
+        for (agent_id, harness, result) in spawned {
+            let still_restorable = self.agent_manager.agents().iter().any(|a| a.id == agent_id)
+                && self.live_agent_slot(agent_id).is_none();
+            if !still_restorable {
+                continue;
+            }
+            match result {
+                Ok(session) => {
+                    self.terminals.push(session);
+                    self.agent_terminals
+                        .insert(agent_id, self.terminals.len() - 1);
+                }
+                Err(err) => {
+                    self.notice = Some(format!("Could not restore {}: {err}", harness.label()));
+                }
+            }
+        }
+        if let Some(slot) = self
+            .agent_manager
+            .active_agent_id()
+            .and_then(|agent_id| self.live_agent_slot(agent_id))
+        {
+            self.active_terminal = slot;
+        }
         cx.notify();
     }
 

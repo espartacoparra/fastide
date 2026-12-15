@@ -12,7 +12,7 @@ pub mod wsl;
 
 pub use agents::{
     classify_agent_status, AgentHarness, AgentManagerState, AgentSessionMeta, AgentStatus,
-    AgentStatusCounts, AgentWorkspace,
+    AgentStatusCounts, AgentWorkspace, SavedAgentSession, SavedAgentState, SavedAgentWorkspace,
 };
 pub use config::{
     canonicalize_dir, expand_user_path, resolve_startup_workspace_roots, search_directories,

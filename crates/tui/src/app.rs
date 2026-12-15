@@ -1001,6 +1001,14 @@ impl TuiApp {
         let theme = resolve_startup_theme(effective_theme);
         let layout = saved_session.layout.clamped();
 
+        // Agent workspaces, terminals, and agents persist across restarts. Restored
+        // sessions are respawned below once the struct exists.
+        let agent_manager = if saved_session.agent_state.is_empty() {
+            AgentManagerState::new()
+        } else {
+            AgentManagerState::from_saved(&saved_session.agent_state)
+        };
+
         let file_tree = root_dir.as_deref().and_then(|r| FileTree::open(r).ok());
         let watcher = root_dir
             .as_deref()
@@ -1086,7 +1094,7 @@ impl TuiApp {
             terminal_height,
             terminal: None,
             terminal_selection: None,
-            agent_manager: AgentManagerState::new(),
+            agent_manager,
             agent_terminals: HashMap::new(),
             active_agent_terminal: None,
             agents_selected: 0,
@@ -1129,6 +1137,7 @@ impl TuiApp {
         };
 
         app.sync_agent_workspace();
+        app.restore_agent_terminals();
         app.refresh_active_decorations();
         app.start_git_discovery(root_dir);
         app.request_git_status_refresh();
@@ -1144,6 +1153,7 @@ impl TuiApp {
             workspace: self.workspace_dir().map(Path::to_path_buf),
             color_theme: Some(self.theme.name.clone()),
             layout: self.layout,
+            agent_state: self.agent_manager.to_saved(),
         };
         state.save_to(path);
     }
@@ -3811,9 +3821,39 @@ impl TuiApp {
         if roots.is_empty() {
             return None;
         }
-        self.agent_manager.sync_editor_roots(&roots);
+        let created = self.agent_manager.sync_editor_roots(&roots);
         self.sync_active_agent_terminal();
+        if !created.is_empty() {
+            self.save_session();
+        }
         self.agent_manager.active_workspace_id()
+    }
+
+    /// Respawns a PTY for every agent restored from the session file. An agent whose
+    /// harness fails to start is dropped from the manager and reported in the notice.
+    fn restore_agent_terminals(&mut self) {
+        let rows = self.terminal_height.max(4);
+        let agents: Vec<AgentSessionMeta> = self.agent_manager.agents().to_vec();
+        let mut failed = Vec::new();
+        for agent in agents {
+            match spawn_agent_terminal(agent.harness, &agent.cwd, rows, 80) {
+                Ok(term) => {
+                    self.agent_terminals.insert(agent.id, term);
+                }
+                Err(err) => {
+                    self.agent_manager.remove_agent(agent.id);
+                    failed.push(format!("{} ({err})", agent.name));
+                }
+            }
+        }
+        self.sync_active_agent_terminal();
+        if !failed.is_empty() {
+            self.notice = Some(format!(
+                "Could not restore {} agent session(s): {}",
+                failed.len(),
+                failed.join(", ")
+            ));
+        }
     }
 
     /// Folder agents run in: the open workspace, else the process cwd.
@@ -3945,6 +3985,7 @@ impl TuiApp {
         self.terminal_selection = None;
         self.select_agent_row(id);
         self.reveal_terminal_pane();
+        self.save_session();
         self.notice = Some(format!("Started {}", harness.label()));
     }
 
@@ -3961,6 +4002,7 @@ impl TuiApp {
         } else {
             self.notice = Some("Agent has no live terminal".to_string());
         }
+        self.save_session();
     }
 
     /// Blocked jump: focuses the next agent that needs attention.
@@ -4002,6 +4044,7 @@ impl TuiApp {
         self.terminal_selection = None;
         self.select_agent_row(new_id);
         self.reveal_terminal_pane();
+        self.save_session();
         self.notice = Some(format!("Restarted {}", meta.name));
     }
 
@@ -4016,6 +4059,7 @@ impl TuiApp {
             self.terminal_selection = None;
         }
         self.clamp_agents_selection();
+        self.save_session();
         self.notice = Some("Closed agent".to_string());
     }
 
@@ -4028,6 +4072,7 @@ impl TuiApp {
         self.sync_active_agent_terminal();
         self.agents_selected = 0;
         self.agents_scroll = 0;
+        self.save_session();
     }
 
     /// Creates an agent workspace for `dir`, named after its folder, and makes it active.
@@ -4038,6 +4083,7 @@ impl TuiApp {
         self.sync_active_agent_terminal();
         self.agents_selected = 0;
         self.agents_scroll = 0;
+        self.save_session();
         self.notice = Some(format!("Created agent workspace {name}"));
     }
 
@@ -4080,6 +4126,7 @@ impl TuiApp {
     /// Applies a confirmed agent workspace rename.
     fn rename_agent_workspace(&mut self, workspace_id: u64, name: &str) {
         self.notice = Some(if self.agent_manager.rename_workspace(workspace_id, name) {
+            self.save_session();
             format!("Renamed agent workspace to {name}")
         } else {
             "Agent workspace no longer exists".to_string()
@@ -4100,6 +4147,7 @@ impl TuiApp {
         self.sync_active_agent_terminal();
         self.agents_selected = 0;
         self.agents_scroll = 0;
+        self.save_session();
         self.notice = Some(format!(
             "Closed workspace {} ({} agents stopped)",
             ws.name,
@@ -6593,6 +6641,97 @@ mod agents_tests {
             app.agent_terminals.insert(id, shell(6, 30));
         }
         id
+    }
+
+    #[test]
+    fn restored_session_respawns_agent_terminals_and_keeps_active_selection() {
+        let base =
+            std::env::temp_dir().join(format!("fastide-tui-agent-restore-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir_a = base.join("alpha");
+        let dir_b = base.join("beta");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let session_path = base.join("tui-session.conf");
+
+        let saved = workspace::SavedAgentState {
+            workspaces: vec![
+                workspace::SavedAgentWorkspace {
+                    name: "alpha".to_string(),
+                    cwd: dir_a.clone(),
+                },
+                workspace::SavedAgentWorkspace {
+                    name: "beta".to_string(),
+                    cwd: dir_b.clone(),
+                },
+            ],
+            sessions: vec![
+                workspace::SavedAgentSession {
+                    workspace_index: 0,
+                    harness: AgentHarness::Shell,
+                    name: "one".to_string(),
+                    cwd: dir_a.clone(),
+                },
+                workspace::SavedAgentSession {
+                    workspace_index: 1,
+                    harness: AgentHarness::Shell,
+                    name: "two".to_string(),
+                    cwd: dir_b.clone(),
+                },
+                workspace::SavedAgentSession {
+                    workspace_index: 1,
+                    harness: AgentHarness::Shell,
+                    name: "three".to_string(),
+                    cwd: dir_b.clone(),
+                },
+            ],
+            active_workspace: Some(1),
+            active_sessions: vec![(0, 0), (1, 2)],
+            dismissed_roots: Vec::new(),
+        };
+        TuiSessionState {
+            agent_state: saved,
+            ..TuiSessionState::default()
+        }
+        .save_to(&session_path);
+
+        let app = TuiApp::new_with_session_path(Vec::new(), Some(session_path.clone()));
+
+        // Saved workspaces are restored with the saved active workspace kept.
+        let active_ws = app
+            .agent_manager
+            .active_workspace()
+            .expect("active workspace");
+        assert_eq!(active_ws.name, "beta");
+        assert_eq!(active_ws.cwd, dir_b);
+        assert!(app
+            .agent_manager
+            .workspaces()
+            .iter()
+            .any(|ws| ws.name == "alpha"));
+
+        // Every restored agent gets a live PTY, and the saved active agent is shown.
+        let agents = app.agent_manager.agents().to_vec();
+        let names: Vec<&str> = agents.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["one", "two", "three"]);
+        for agent in &agents {
+            assert!(
+                app.agent_terminals.contains_key(&agent.id),
+                "restored agent {} has a PTY",
+                agent.name
+            );
+        }
+        let three = agents[2].id;
+        assert_eq!(app.agent_manager.active_agent_id(), Some(three));
+        assert_eq!(app.active_agent_terminal, Some(three));
+
+        // The restored layout is written back, so the next restart sees the same state.
+        let reloaded = TuiSessionState::load_from(&session_path).expect("session saved");
+        assert_eq!(reloaded.agent_state.sessions.len(), 3);
+        assert_eq!(reloaded.agent_state.active_workspace, Some(1));
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

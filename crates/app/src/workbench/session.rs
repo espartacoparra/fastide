@@ -4,6 +4,8 @@
 
 use std::path::{Path, PathBuf};
 
+use workspace::SavedAgentState;
+
 use super::layout::{LayoutConfig, LayoutPreset, PanelSlot, TerminalSlot};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -21,6 +23,8 @@ pub(super) struct SessionState {
     pub terminal_height: f32,
     pub editor_font_scale: f32,
     pub color_theme: Option<String>,
+    /// Open agent workspaces, terminals, and agents (`agent_*` keys).
+    pub agent_state: SavedAgentState,
 }
 
 impl Default for SessionState {
@@ -39,6 +43,7 @@ impl Default for SessionState {
             terminal_height: 190.0,
             editor_font_scale: 1.0,
             color_theme: None,
+            agent_state: SavedAgentState::default(),
         }
     }
 }
@@ -87,6 +92,7 @@ impl SessionState {
         for tab in &self.tabs {
             out.push_str(&format!("tab={}\n", tab.display()));
         }
+        self.agent_state.encode_lines(&mut out);
         out
     }
 
@@ -96,6 +102,9 @@ impl SessionState {
             let Some((k, v)) = line.split_once('=') else {
                 continue;
             };
+            // Agent values use tabs as field separators and may start with an empty field,
+            // so they are handed to `decode_line` untrimmed.
+            let raw_v = v;
             let v = v.trim();
             match k.trim() {
                 "workspace" if !v.is_empty() => state.workspace = Some(PathBuf::from(v)),
@@ -170,7 +179,9 @@ impl SessionState {
                 }
                 "color_theme" if !v.is_empty() => state.color_theme = Some(v.to_string()),
                 "tab" if !v.is_empty() => state.tabs.push(PathBuf::from(v)),
-                _ => {}
+                other => {
+                    state.agent_state.decode_line(other, raw_v);
+                }
             }
         }
         state
@@ -230,10 +241,80 @@ mod tests {
             terminal_height: 220.0,
             editor_font_scale: 1.2,
             color_theme: Some("Tokyo Night".to_string()),
+            agent_state: SavedAgentState::default(),
         };
         let encoded = orig.encode();
         let decoded = SessionState::decode(&encoded);
         assert_eq!(decoded, orig);
+    }
+
+    #[test]
+    fn session_roundtrip_preserves_agent_state() {
+        let agent_state = workspace::SavedAgentState {
+            workspaces: vec![
+                workspace::SavedAgentWorkspace {
+                    name: "Frontend".to_string(),
+                    cwd: PathBuf::from("/home/dev/front"),
+                },
+                workspace::SavedAgentWorkspace {
+                    name: "Backend".to_string(),
+                    cwd: PathBuf::from("/home/dev/back"),
+                },
+            ],
+            sessions: vec![
+                workspace::SavedAgentSession {
+                    workspace_index: 0,
+                    harness: workspace::AgentHarness::Pi,
+                    name: "Pi".to_string(),
+                    cwd: PathBuf::from("/home/dev/front"),
+                },
+                workspace::SavedAgentSession {
+                    workspace_index: 1,
+                    harness: workspace::AgentHarness::Shell,
+                    name: "Terminal".to_string(),
+                    cwd: PathBuf::from("/home/dev/back/sub"),
+                },
+            ],
+            active_workspace: Some(1),
+            active_sessions: vec![(0, 0), (1, 1)],
+            dismissed_roots: vec![PathBuf::from("/home/dev/closed")],
+        };
+        let orig = SessionState {
+            // Decoding a layout marks it Custom, so start from that preset to compare equal.
+            layout: LayoutConfig {
+                preset: LayoutPreset::Custom,
+                ..LayoutConfig::default()
+            },
+            agent_state,
+            ..SessionState::default()
+        };
+        let encoded = orig.encode();
+        assert!(encoded.contains("agent_session="));
+        let decoded = SessionState::decode(&encoded);
+        assert_eq!(decoded, orig);
+    }
+
+    #[test]
+    fn agent_workspace_with_empty_name_keeps_its_row() {
+        // An empty name is encoded as `agent_workspace=\t<cwd>`. The leading tab is part
+        // of the format, so decoding must not trim it away and drop the workspace.
+        let raw = "agent_workspace=\t/home/dev/unnamed\n";
+        let decoded = SessionState::decode(raw);
+        assert_eq!(decoded.agent_state.workspaces.len(), 1);
+        assert_eq!(decoded.agent_state.workspaces[0].name, "workspace");
+        assert_eq!(
+            decoded.agent_state.workspaces[0].cwd,
+            PathBuf::from("/home/dev/unnamed")
+        );
+    }
+
+    #[test]
+    fn old_session_without_agent_keys_decodes_with_empty_agent_state() {
+        let old = "workspace=/home/dev/project\nactive_tab=0\nleft_open=true\ntab=/home/dev/project/src/main.rs\n";
+        let decoded = SessionState::decode(old);
+        assert!(decoded.agent_state.is_empty());
+        assert_eq!(decoded.workspace, Some(PathBuf::from("/home/dev/project")));
+        assert_eq!(decoded.tabs, vec![PathBuf::from("/home/dev/project/src/main.rs")]);
     }
 
     #[test]

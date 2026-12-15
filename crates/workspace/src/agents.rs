@@ -72,6 +72,31 @@ impl AgentHarness {
     pub fn is_shell(self) -> bool {
         matches!(self, Self::Shell)
     }
+
+    /// Stable lowercase persistence key used in session files.
+    pub fn as_key(self) -> &'static str {
+        match self {
+            Self::Pi => "pi",
+            Self::OpenCode => "opencode",
+            Self::Agy => "agy",
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Shell => "terminal",
+        }
+    }
+
+    /// Parses a persisted harness key (case-insensitive).
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "pi" => Some(Self::Pi),
+            "opencode" => Some(Self::OpenCode),
+            "agy" => Some(Self::Agy),
+            "claude" => Some(Self::Claude),
+            "codex" => Some(Self::Codex),
+            "terminal" | "shell" => Some(Self::Shell),
+            _ => None,
+        }
+    }
 }
 
 /// Activity state of an agent session.
@@ -197,6 +222,159 @@ pub struct AgentStatusCounts {
     pub done: usize,
     pub failed: usize,
     pub total: usize,
+}
+
+/// Persisted description of one agent workspace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedAgentWorkspace {
+    pub name: String,
+    pub cwd: PathBuf,
+}
+
+/// Persisted description of one terminal or agent session inside a workspace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedAgentSession {
+    pub workspace_index: usize,
+    pub harness: AgentHarness,
+    pub name: String,
+    pub cwd: PathBuf,
+}
+
+/// Serializable snapshot of [`AgentManagerState`] for lightweight `key=value`
+/// session files (`session.conf` and `tui-session.conf`).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SavedAgentState {
+    pub workspaces: Vec<SavedAgentWorkspace>,
+    pub sessions: Vec<SavedAgentSession>,
+    pub active_workspace: Option<usize>,
+    /// Pairs of `(workspace_index, session_index_in_sessions)` marking the
+    /// active terminal/agent inside each workspace.
+    pub active_sessions: Vec<(usize, usize)>,
+    pub dismissed_roots: Vec<PathBuf>,
+}
+
+fn sanitize_field(s: &str) -> String {
+    s.chars()
+        .map(|c| if matches!(c, '\t' | '\r' | '\n') { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+impl SavedAgentState {
+    pub fn is_empty(&self) -> bool {
+        self.workspaces.is_empty()
+            && self.sessions.is_empty()
+            && self.dismissed_roots.is_empty()
+    }
+
+    /// Appends `agent_*` key=value lines to `out`.
+    pub fn encode_lines(&self, out: &mut String) {
+        for ws in &self.workspaces {
+            let name = sanitize_field(&ws.name);
+            let cwd = sanitize_field(&ws.cwd.display().to_string());
+            if !cwd.is_empty() {
+                out.push_str(&format!("agent_workspace={name}\t{cwd}\n"));
+            }
+        }
+        for s in &self.sessions {
+            let name = sanitize_field(&s.name);
+            let cwd = sanitize_field(&s.cwd.display().to_string());
+            if !cwd.is_empty() {
+                out.push_str(&format!(
+                    "agent_session={}\t{}\t{}\t{}\n",
+                    s.workspace_index,
+                    s.harness.as_key(),
+                    name,
+                    cwd
+                ));
+            }
+        }
+        if let Some(active_ws) = self.active_workspace {
+            out.push_str(&format!("agent_active_ws={active_ws}\n"));
+        }
+        for (ws_idx, sess_idx) in &self.active_sessions {
+            out.push_str(&format!("agent_active_session={ws_idx}\t{sess_idx}\n"));
+        }
+        for root in &self.dismissed_roots {
+            let cwd = sanitize_field(&root.display().to_string());
+            if !cwd.is_empty() {
+                out.push_str(&format!("agent_dismissed_root={cwd}\n"));
+            }
+        }
+    }
+
+    /// Parses one `key=value` pair if it is an `agent_*` session key.
+    /// Returns `true` when the key was recognized.
+    pub fn decode_line(&mut self, key: &str, value: &str) -> bool {
+        match key {
+            "agent_workspace" => {
+                if let Some((name, cwd)) = value.split_once('\t') {
+                    let cwd = cwd.trim();
+                    if !cwd.is_empty() {
+                        let name = name.trim();
+                        let name = if name.is_empty() { "workspace" } else { name };
+                        self.workspaces.push(SavedAgentWorkspace {
+                            name: name.to_string(),
+                            cwd: PathBuf::from(cwd),
+                        });
+                    }
+                }
+                true
+            }
+            "agent_session" => {
+                let mut parts = value.splitn(4, '\t');
+                if let (Some(ws_s), Some(harness_s), Some(name_s), Some(cwd_s)) =
+                    (parts.next(), parts.next(), parts.next(), parts.next())
+                {
+                    if let (Ok(workspace_index), Some(harness)) =
+                        (ws_s.trim().parse::<usize>(), AgentHarness::from_key(harness_s))
+                    {
+                        let cwd = cwd_s.trim();
+                        if !cwd.is_empty() {
+                            let name = name_s.trim();
+                            let name = if name.is_empty() {
+                                harness.label()
+                            } else {
+                                name
+                            };
+                            self.sessions.push(SavedAgentSession {
+                                workspace_index,
+                                harness,
+                                name: name.to_string(),
+                                cwd: PathBuf::from(cwd),
+                            });
+                        }
+                    }
+                }
+                true
+            }
+            "agent_active_ws" => {
+                if let Ok(idx) = value.trim().parse::<usize>() {
+                    self.active_workspace = Some(idx);
+                }
+                true
+            }
+            "agent_active_session" => {
+                if let Some((ws_s, sess_s)) = value.split_once('\t') {
+                    if let (Ok(ws_idx), Ok(sess_idx)) =
+                        (ws_s.trim().parse::<usize>(), sess_s.trim().parse::<usize>())
+                    {
+                        self.active_sessions.push((ws_idx, sess_idx));
+                    }
+                }
+                true
+            }
+            "agent_dismissed_root" => {
+                let cwd = value.trim();
+                if !cwd.is_empty() {
+                    self.dismissed_roots.push(PathBuf::from(cwd));
+                }
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 /// Owns all workspaces and agents plus the current selection.
@@ -458,6 +636,144 @@ impl AgentManagerState {
             .collect()
     }
 
+    /// Exports the current workspaces, open terminals/agents, active selection,
+    /// and dismissed editor roots for session persistence.
+    pub fn to_saved(&self) -> SavedAgentState {
+        let workspaces: Vec<SavedAgentWorkspace> = self
+            .workspaces
+            .iter()
+            .map(|ws| SavedAgentWorkspace {
+                name: ws.name.clone(),
+                cwd: ws.cwd.clone(),
+            })
+            .collect();
+        let active_workspace = self
+            .active_workspace_id
+            .and_then(|id| self.workspaces.iter().position(|ws| ws.id == id));
+
+        let mut sessions = Vec::with_capacity(self.agents.len());
+        let mut agent_id_to_sess_idx = std::collections::HashMap::new();
+        for agent in &self.agents {
+            if let Some(ws_idx) = self
+                .workspaces
+                .iter()
+                .position(|ws| ws.id == agent.workspace_id)
+            {
+                let sess_idx = sessions.len();
+                agent_id_to_sess_idx.insert(agent.id, (ws_idx, sess_idx));
+                sessions.push(SavedAgentSession {
+                    workspace_index: ws_idx,
+                    harness: agent.harness,
+                    name: agent.name.clone(),
+                    cwd: agent.cwd.clone(),
+                });
+            }
+        }
+
+        let mut active_sessions = Vec::new();
+        for (ws_idx, ws) in self.workspaces.iter().enumerate() {
+            if let Some(active_id) = ws.active_agent_id {
+                if let Some(&(mapped_ws, sess_idx)) = agent_id_to_sess_idx.get(&active_id) {
+                    if mapped_ws == ws_idx {
+                        active_sessions.push((ws_idx, sess_idx));
+                    }
+                }
+            }
+        }
+
+        let mut dismissed_roots: Vec<PathBuf> = self.dismissed_roots.iter().cloned().collect();
+        dismissed_roots.sort();
+
+        SavedAgentState {
+            workspaces,
+            sessions,
+            active_workspace,
+            active_sessions,
+            dismissed_roots,
+        }
+    }
+
+    /// Restores workspaces, open terminals/agents, and dismissed roots from a
+    /// saved session snapshot. Workspaces whose `cwd` no longer exists on disk
+    /// are skipped cleanly.
+    pub fn from_saved(saved: &SavedAgentState) -> Self {
+        Self::from_saved_with_check(saved, |p| p.is_dir())
+    }
+
+    fn from_saved_with_check(
+        saved: &SavedAgentState,
+        dir_exists: impl Fn(&std::path::Path) -> bool,
+    ) -> Self {
+        let mut state = Self::new();
+        let mut ws_idx_to_id: Vec<Option<u64>> = Vec::with_capacity(saved.workspaces.len());
+        for ws in &saved.workspaces {
+            if dir_exists(&ws.cwd) {
+                let id = state.next_id();
+                state.workspaces.push(AgentWorkspace {
+                    id,
+                    name: ws.name.clone(),
+                    cwd: ws.cwd.clone(),
+                    active_agent_id: None,
+                });
+                ws_idx_to_id.push(Some(id));
+            } else {
+                ws_idx_to_id.push(None);
+            }
+        }
+
+        let mut sess_idx_to_agent_id: Vec<Option<u64>> = Vec::with_capacity(saved.sessions.len());
+        for s in &saved.sessions {
+            let Some(Some(ws_id)) = ws_idx_to_id.get(s.workspace_index) else {
+                sess_idx_to_agent_id.push(None);
+                continue;
+            };
+            let cwd = if dir_exists(&s.cwd) {
+                s.cwd.clone()
+            } else if let Some(ws) = state.workspace(*ws_id) {
+                ws.cwd.clone()
+            } else {
+                sess_idx_to_agent_id.push(None);
+                continue;
+            };
+            let id = state.next_id();
+            state.agents.push(AgentSessionMeta {
+                id,
+                workspace_id: *ws_id,
+                name: s.name.clone(),
+                harness: s.harness,
+                cwd,
+                status: AgentStatus::Idle,
+            });
+            if let Some(ws) = state.workspace_mut(*ws_id) {
+                if ws.active_agent_id.is_none() {
+                    ws.active_agent_id = Some(id);
+                }
+            }
+            sess_idx_to_agent_id.push(Some(id));
+        }
+
+        for &(ws_idx, sess_idx) in &saved.active_sessions {
+            if let (Some(Some(ws_id)), Some(Some(agent_id))) =
+                (ws_idx_to_id.get(ws_idx), sess_idx_to_agent_id.get(sess_idx))
+            {
+                if let Some(ws) = state.workspace_mut(*ws_id) {
+                    ws.active_agent_id = Some(*agent_id);
+                }
+            }
+        }
+
+        state.active_workspace_id = saved
+            .active_workspace
+            .and_then(|idx| ws_idx_to_id.get(idx).copied().flatten())
+            .or_else(|| state.workspaces.first().map(|ws| ws.id));
+
+        for root in &saved.dismissed_roots {
+            state.dismissed_roots.insert(root.clone());
+        }
+
+        state
+    }
+
     /// Counts agents per status across all workspaces.
     pub fn counts(&self) -> AgentStatusCounts {
         let mut counts = AgentStatusCounts {
@@ -583,6 +899,45 @@ mod tests {
         let recreated = mgr.create_workspace("beta", cwd("/beta"));
         assert_eq!(mgr.workspaces().len(), 2);
         assert_eq!(mgr.active_workspace_id(), Some(recreated));
+    }
+
+    #[test]
+    fn saved_agent_state_roundtrips_encoding_and_skips_missing_dirs() {
+        let mut mgr = AgentManagerState::new();
+        let ws_a = mgr.create_workspace("Frontend", cwd("/proj/front"));
+        let ws_b = mgr.create_workspace("Backend", cwd("/proj/back"));
+        let ws_c = mgr.create_workspace("Closed", cwd("/proj/closed"));
+        let _a1 = mgr.add_agent(ws_a, AgentHarness::Shell, cwd("/proj/front"));
+        let a2 = mgr.add_agent(ws_a, AgentHarness::Pi, cwd("/proj/front"));
+        let _b1 = mgr.add_agent(ws_b, AgentHarness::OpenCode, cwd("/proj/back"));
+        mgr.remove_workspace(ws_c);
+        mgr.select_agent(a2);
+
+        let saved = mgr.to_saved();
+        let mut encoded = String::new();
+        saved.encode_lines(&mut encoded);
+
+        let mut decoded = SavedAgentState::default();
+        for line in encoded.lines() {
+            let (k, v) = line.split_once('=').unwrap();
+            assert!(decoded.decode_line(k, v));
+        }
+        assert_eq!(decoded, saved);
+
+        // Restoring when /proj/back is gone skips Backend cleanly and preserves Frontend + dismissed_roots.
+        let restored = AgentManagerState::from_saved_with_check(&decoded, |p| {
+            p == std::path::Path::new("/proj/front")
+        });
+        assert_eq!(restored.workspaces().len(), 1);
+        assert_eq!(restored.workspaces()[0].name, "Frontend");
+        assert_eq!(restored.agents().len(), 2);
+        assert_eq!(restored.agents()[0].harness, AgentHarness::Shell);
+        assert_eq!(restored.agents()[1].harness, AgentHarness::Pi);
+        assert_eq!(restored.active_agent().map(|a| a.name.as_str()), Some("Pi"));
+        assert!(restored
+            .to_saved()
+            .dismissed_roots
+            .contains(&cwd("/proj/closed")));
     }
 
     #[test]

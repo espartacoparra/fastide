@@ -517,6 +517,7 @@ impl Workbench {
         }
         if let Some(agent_id) = self.remove_terminal_slot(idx) {
             self.agent_manager.remove_agent(agent_id);
+            self.save_session(cx);
         }
         self.finish_terminal_removal(window, cx);
     }

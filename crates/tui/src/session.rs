@@ -16,6 +16,8 @@ pub struct TuiSessionState {
     pub workspace: Option<PathBuf>,
     pub color_theme: Option<String>,
     pub layout: TuiLayoutConfig,
+    /// Agent workspaces, open terminals/agents, and their active selection.
+    pub agent_state: workspace::SavedAgentState,
 }
 
 impl TuiSessionState {
@@ -54,16 +56,22 @@ impl TuiSessionState {
             "show_status_bar={}\n",
             if self.layout.show_status_bar { 1 } else { 0 }
         ));
+        self.agent_state.encode_lines(&mut out);
         out
     }
 
     pub fn decode(raw: &str) -> Self {
         let mut state = Self::default();
         for line in raw.lines() {
-            let Some((k, v)) = line.split_once('=') else {
+            let Some((k, raw_v)) = line.split_once('=') else {
                 continue;
             };
-            let v = v.trim();
+            // Agent values are tab-separated and may start with an empty field,
+            // so they are decoded from the untrimmed value.
+            if state.agent_state.decode_line(k.trim(), raw_v) {
+                continue;
+            }
+            let v = raw_v.trim();
             if v.is_empty() {
                 continue;
             }
@@ -189,10 +197,81 @@ mod tests {
                 show_tab_bar: false,
                 show_status_bar: true,
             },
+            agent_state: Default::default(),
         };
         let encoded = state.encode();
         let decoded = TuiSessionState::decode(&encoded);
         assert_eq!(decoded, state);
+    }
+
+    fn sample_agent_state() -> workspace::SavedAgentState {
+        use workspace::{SavedAgentSession, SavedAgentWorkspace};
+        workspace::SavedAgentState {
+            workspaces: vec![
+                SavedAgentWorkspace {
+                    name: "alpha".to_string(),
+                    cwd: PathBuf::from("/tmp/alpha"),
+                },
+                SavedAgentWorkspace {
+                    name: "beta".to_string(),
+                    cwd: PathBuf::from("/tmp/beta"),
+                },
+            ],
+            sessions: vec![
+                SavedAgentSession {
+                    workspace_index: 0,
+                    harness: workspace::AgentHarness::Claude,
+                    name: "Claude".to_string(),
+                    cwd: PathBuf::from("/tmp/alpha"),
+                },
+                SavedAgentSession {
+                    workspace_index: 1,
+                    harness: workspace::AgentHarness::Shell,
+                    name: "Terminal".to_string(),
+                    cwd: PathBuf::from("/tmp/beta/sub"),
+                },
+            ],
+            active_workspace: Some(1),
+            active_sessions: vec![(0, 0), (1, 1)],
+            dismissed_roots: vec![PathBuf::from("/tmp/closed")],
+        }
+    }
+
+    #[test]
+    fn session_roundtrip_preserves_agent_state() {
+        let state = TuiSessionState {
+            workspace: Some(PathBuf::from("/tmp/alpha")),
+            agent_state: sample_agent_state(),
+            ..TuiSessionState::default()
+        };
+        let encoded = state.encode();
+        assert!(encoded.contains("agent_workspace="), "{encoded}");
+        let decoded = TuiSessionState::decode(&encoded);
+        assert_eq!(decoded, state);
+        assert_eq!(decoded.agent_state, sample_agent_state());
+    }
+
+    #[test]
+    fn session_decode_keeps_workspace_with_empty_name_from_leading_tab() {
+        // The name is empty, so the value starts with a tab; trimming would drop the
+        // separator and lose the workspace entirely.
+        let raw = "agent_workspace=\t/tmp/beta\n";
+        let decoded = TuiSessionState::decode(raw);
+        assert_eq!(decoded.agent_state.workspaces.len(), 1);
+        assert_eq!(decoded.agent_state.workspaces[0].name, "workspace");
+        assert_eq!(
+            decoded.agent_state.workspaces[0].cwd,
+            PathBuf::from("/tmp/beta")
+        );
+    }
+
+    #[test]
+    fn session_decode_without_agent_lines_yields_empty_agent_state() {
+        let legacy = "workspace=/tmp/old\nlayout_preset=default\nterminal_height=12\n";
+        let decoded = TuiSessionState::decode(legacy);
+        assert!(decoded.agent_state.is_empty());
+        assert_eq!(decoded.agent_state, workspace::SavedAgentState::default());
+        assert_eq!(decoded.workspace, Some(PathBuf::from("/tmp/old")));
     }
 
     #[test]
@@ -215,6 +294,7 @@ mod tests {
             workspace: Some(PathBuf::from("/tmp/project-a")),
             color_theme: Some("Dracula".to_string()),
             layout: TuiLayoutConfig::from_preset(TuiLayoutPreset::RightHand),
+            agent_state: Default::default(),
         };
         state.save_to(&path);
 

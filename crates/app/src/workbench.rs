@@ -896,7 +896,15 @@ impl Workbench {
         })
         .detach();
 
-        let mut agent_manager = AgentManagerState::new();
+        // Agent workspaces and sessions are restored only for the folder they were saved
+        // with, mirroring how editor tabs are restored.
+        let empty_agent_state = workspace::SavedAgentState::default();
+        let saved_agent_state = if same_workspace {
+            &saved_session.agent_state
+        } else {
+            &empty_agent_state
+        };
+        let mut agent_manager = AgentManagerState::from_saved(saved_agent_state);
         if let Some(tree) = &file_tree {
             let roots: Vec<(String, PathBuf)> = tree
                 .roots()
@@ -1040,6 +1048,7 @@ impl Workbench {
             }
             wb.refresh_quick_open_index(cx);
         }
+        wb.restore_agent_sessions(window, cx);
         wb.refresh_active_editor_decorations(cx);
         wb.sync_title(window, cx);
         wb.focus_active_editor(window, cx);
@@ -1095,6 +1104,7 @@ impl Workbench {
             terminal_height: self.terminal_height,
             editor_font_scale: self.editor_font_scale,
             color_theme: Some(self.theme.name.clone()),
+            agent_state: self.agent_manager.to_saved(),
         };
         state.save_to(&path);
         if let (Some(ws), Some(cfg_dir)) = (workspace.as_deref(), path.parent()) {
