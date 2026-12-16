@@ -38,7 +38,7 @@ mod palette;
 mod text_input;
 use text_input::{TextInputOutcome, TextInputState};
 mod git_panel;
-mod layout;
+pub(crate) mod layout;
 mod session;
 mod settings;
 mod terminal_panel;
@@ -3121,6 +3121,38 @@ impl Workbench {
         cx.notify();
     }
 
+    fn open_find_bar(&mut self, with_replace: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.find_open = true;
+        self.find_with_replace = with_replace;
+        self.input_focus = InputFocus::FindQuery;
+        let cs = self.find_case_sensitive;
+        let ww = self.find_whole_word;
+        let re = self.find_regex;
+        let q = self.find_query.as_str().to_string();
+        if !q.is_empty() {
+            self.with_active_editor(window, cx, |e, _w, cx| {
+                e.set_find_options(cs, ww, re, &q, cx);
+            });
+        }
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn close_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find_open = false;
+        self.with_active_editor(window, cx, |e, _w, cx| e.clear_find(cx));
+        if let Some(diff) = &self.git_diff {
+            if let Some(left) = &diff.left_editor {
+                left.update(cx, |e, cx| e.clear_find(cx));
+            }
+            if let Some(right) = &diff.right_editor {
+                right.update(cx, |e, cx| e.clear_find(cx));
+            }
+        }
+        self.focus_active_editor(window, cx);
+        cx.notify();
+    }
+
     fn handle_find_input_key(
         &mut self,
         event: &KeyDownEvent,
@@ -3135,12 +3167,7 @@ impl Workbench {
         };
         match outcome {
             TextInputOutcome::Escape => {
-                self.find_open = false;
-                if let Some(editor) = self.tabs.get(self.active_tab).cloned() {
-                    editor.update(cx, |e, cx| e.clear_find(cx));
-                }
-                self.focus_active_editor(window, cx);
-                cx.notify();
+                self.close_find_bar(window, cx);
             }
             TextInputOutcome::Tab if self.find_with_replace => {
                 self.input_focus = if is_find {
@@ -3165,11 +3192,12 @@ impl Workbench {
             TextInputOutcome::Changed => {
                 if is_find {
                     let q = self.find_query.as_str().to_string();
-                    if let Some(editor) = self.tabs.get(self.active_tab).cloned() {
-                        editor.update(cx, |e, cx| {
-                            e.update_find(&q, cx);
-                        });
-                    }
+                    let cs = self.find_case_sensitive;
+                    let ww = self.find_whole_word;
+                    let re = self.find_regex;
+                    self.with_active_editor(window, cx, |e, _w, cx| {
+                        e.set_find_options(cs, ww, re, &q, cx);
+                    });
                 }
                 cx.notify();
             }
@@ -3261,34 +3289,6 @@ impl Workbench {
             cx.notify();
             cx.stop_propagation();
             return;
-        }
-
-        if self.diff_open && event.keystroke.key == "escape" {
-            self.close_git_diff();
-            self.focus_active_editor(window, cx);
-            cx.notify();
-            cx.stop_propagation();
-            return;
-        }
-
-        if self.git_graph_open
-            && event.keystroke.key == "escape"
-            && self.input_focus != InputFocus::Terminal
-        {
-            self.close_git_graph();
-            self.focus_active_editor(window, cx);
-            cx.notify();
-            cx.stop_propagation();
-            return;
-        }
-
-        if event.keystroke.key == "escape" {
-            if let Some(editor) = self.tabs.get(self.active_tab).cloned() {
-                if editor.update(cx, |e, cx| e.dismiss_inline_completions(cx)) {
-                    cx.stop_propagation();
-                    return;
-                }
-            }
         }
 
         // Terminal focus: workbench shortcuts (like VS Code's `commandsToSkipShell`)
@@ -3401,6 +3401,19 @@ impl Workbench {
             return;
         }
 
+        // Dismiss inline completions on Escape before multi-cursor, Find bar, or diff close.
+        if event.keystroke.key == "escape" {
+            if let Some(editor) = self
+                .focused_diff_editor(window, cx)
+                .or_else(|| self.tabs.get(self.active_tab).cloned())
+            {
+                if editor.update(cx, |e, cx| e.dismiss_inline_completions(cx)) {
+                    cx.stop_propagation();
+                    return;
+                }
+            }
+        }
+
         // Global keymap resolver (VSCode preset + user JSONC overrides + chords + `when`)
         let mods = event.keystroke.modifiers;
         let key_lc = event.keystroke.key.to_ascii_lowercase();
@@ -3408,12 +3421,13 @@ impl Workbench {
             && key_lc.len() >= 2
             && key_lc[1..].chars().all(|c| c.is_ascii_digit());
         let is_escape = key_lc == "escape";
+        let had_pending_chord = !self.resolver.pending().is_empty();
         let should_resolve = mods.control
             || mods.alt
             || mods.platform
             || is_function_key
             || is_escape
-            || !self.resolver.pending().is_empty();
+            || had_pending_chord;
 
         if !should_resolve {
             return;
@@ -3437,6 +3451,27 @@ impl Workbench {
                 cx.stop_propagation();
             }
             ResolveOutcome::NoMatch => {
+                if is_escape && !had_pending_chord {
+                    if self.find_open {
+                        self.close_find_bar(window, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if self.diff_open {
+                        self.close_git_diff();
+                        self.focus_active_editor(window, cx);
+                        cx.notify();
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if self.git_graph_open {
+                        self.close_git_graph();
+                        self.focus_active_editor(window, cx);
+                        cx.notify();
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
                 cx.notify();
             }
         }
@@ -3512,7 +3547,11 @@ impl Workbench {
                     (drag.start_size + delta).clamp(MIN_SIDEBAR_WIDTH, max_sidebar_w);
             }
             ResizeTarget::Terminal => {
-                let delta = drag.start_pos - f32::from(event.position.y);
+                let delta = if self.layout.terminal == TerminalSlot::Top {
+                    f32::from(event.position.y) - drag.start_pos
+                } else {
+                    drag.start_pos - f32::from(event.position.y)
+                };
                 let next_h = (drag.start_size + delta).clamp(MIN_TERMINAL_HEIGHT, max_term_h);
                 self.terminal_height = next_h;
                 if next_h >= max_term_h - TABS_BAR_HEIGHT {
@@ -4817,8 +4856,9 @@ impl Workbench {
                         .text_size(px(13.0))
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|this, _e, _w, cx| {
+                            cx.listener(|this, _e, w, cx| {
                                 this.diff_open = true;
+                                this.focus_active_editor(w, cx);
                                 cx.notify();
                             }),
                         )
@@ -4835,9 +4875,10 @@ impl Workbench {
                                 .hover(move |s| s.bg(tokens.active_bg).text_color(tokens.fg_primary))
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(|this, _e, _w, cx| {
+                                    cx.listener(|this, _e, w, cx| {
                                         cx.stop_propagation();
                                         this.close_git_diff();
+                                        this.focus_active_editor(w, cx);
                                         cx.notify();
                                     }),
                                 )
@@ -4965,12 +5006,12 @@ impl Workbench {
         bar
     }
 
-    fn render_find_bar(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn render_find_bar(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let t = &self.theme;
         let tokens = self.ui_tokens();
         let match_count = self
-            .tabs
-            .get(self.active_tab)
+            .focused_diff_editor(window, cx)
+            .or_else(|| self.tabs.get(self.active_tab).cloned())
             .map(|e| e.read(cx).find_matches.len())
             .unwrap_or(0);
         let find_focused = self.input_focus == InputFocus::FindQuery;
@@ -5204,12 +5245,7 @@ impl Workbench {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _e, w, cx| {
-                        this.find_open = false;
-                        if let Some(editor) = this.tabs.get(this.active_tab).cloned() {
-                            editor.update(cx, |e, cx| e.clear_find(cx));
-                        }
-                        this.focus_active_editor(w, cx);
-                        cx.notify();
+                        this.close_find_bar(w, cx);
                     }),
                 )
                 .child("×"),
@@ -5856,6 +5892,173 @@ impl Workbench {
             )
     }
 
+    /// Compact bottom-right floating status pill used by chromeless / inverted
+    /// layouts when the full-width status bar is hidden.
+    fn render_floating_status_pill(&self, cx: &Context<Self>) -> impl IntoElement {
+        let tokens = self.ui_tokens();
+        let metrics = self.ui_metrics();
+        let active_name = self
+            .tabs
+            .get(self.active_tab)
+            .map(|e| e.read(cx).title())
+            .unwrap_or_else(|| "No file".to_string());
+        div()
+            .id("floating-status-pill")
+            .absolute()
+            .right(px(16.0))
+            .bottom(px(12.0))
+            .px(px(12.0))
+            .py(px(5.0))
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .rounded(px(999.0))
+            .bg(tokens.surface_elevated)
+            .border_1()
+            .border_color(tokens.border_strong)
+            .shadow(crate::theme::overlay_shadow(tokens.is_light))
+            .text_size(px(11.0))
+            .text_color(tokens.fg_secondary)
+            .child(
+                div()
+                    .text_color(tokens.fg_primary)
+                    .child(active_name),
+            )
+            .child(div().text_color(tokens.border_strong).child("·"))
+            .child(self.layout.preset.short_label())
+            .child(div().text_color(tokens.border_strong).child("·"))
+            .child(
+                div()
+                    .id("pill-open-layout")
+                    .px(px(8.0))
+                    .py(px(2.0))
+                    .rounded(px(metrics.control_radius))
+                    .cursor(CursorStyle::PointingHand)
+                    .bg(tokens.selected_bg)
+                    .text_color(tokens.selected_fg)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _e, _w, cx| {
+                            cx.stop_propagation();
+                            this.layout_modal_open = true;
+                            cx.notify();
+                        }),
+                    )
+                    .child("Layout"),
+            )
+            .child(
+                div()
+                    .id("pill-open-style")
+                    .px(px(8.0))
+                    .py(px(2.0))
+                    .rounded(px(metrics.control_radius))
+                    .cursor(CursorStyle::PointingHand)
+                    .bg(tokens.input_bg)
+                    .text_color(tokens.fg_primary)
+                    .hover(move |s| s.bg(tokens.hover_bg))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _e, w, cx| {
+                            cx.stop_propagation();
+                            w.focus(&this.focus_handle, cx);
+                            this.open_ui_style_picker(cx);
+                        }),
+                    )
+                    .child("Style"),
+            )
+    }
+
+    /// Floating bottom-center split & drawer dock for Twin-Tower layouts.
+    fn render_floating_split_dock(&self, cx: &Context<Self>) -> impl IntoElement {
+        let tokens = self.ui_tokens();
+        let presets: [(&'static str, f32); 4] = [
+            ("60/40", 0.40),
+            ("50/50", 0.50),
+            ("Code 75%", 0.25),
+            ("Term 60%", 0.60),
+        ];
+
+        let mut dock = div()
+            .id("floating-split-dock")
+            .px(px(6.0))
+            .py(px(4.0))
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .rounded(px(999.0))
+            .bg(tokens.surface_elevated)
+            .border_1()
+            .border_color(tokens.border_strong)
+            .shadow(crate::theme::overlay_shadow(tokens.is_light))
+            .child(
+                div()
+                    .id("split-dock-files")
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .rounded(px(999.0))
+                    .cursor(CursorStyle::PointingHand)
+                    .text_size(px(11.5))
+                    .bg(if self.left_open {
+                        tokens.selected_bg
+                    } else {
+                        tokens.input_bg
+                    })
+                    .text_color(if self.left_open {
+                        tokens.selected_fg
+                    } else {
+                        tokens.fg_primary
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _e, _w, cx| {
+                            cx.stop_propagation();
+                            this.left_open = !this.left_open;
+                            cx.notify();
+                        }),
+                    )
+                    .child("Files"),
+            );
+
+        for (idx, (label, right_frac)) in presets.into_iter().enumerate() {
+            dock = dock.child(
+                div()
+                    .id(("split-dock-ratio", idx))
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .rounded(px(999.0))
+                    .cursor(CursorStyle::PointingHand)
+                    .text_size(px(11.5))
+                    .text_color(tokens.fg_secondary)
+                    .hover(move |s| s.bg(tokens.hover_bg).text_color(tokens.fg_primary))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _e, w, cx| {
+                            cx.stop_propagation();
+                            let vp_w = f32::from(w.viewport_size().width).max(640.0);
+                            this.layout.terminal = TerminalSlot::Right;
+                            this.terminal_open = true;
+                            this.right_open = true;
+                            this.right_maximized = false;
+                            this.right_width = (vp_w * right_frac).clamp(220.0, vp_w - 240.0);
+                            this.sync_terminal_sizes(w);
+                            this.save_session(cx);
+                            cx.notify();
+                        }),
+                    )
+                    .child(label),
+            );
+        }
+
+        div()
+            .absolute()
+            .bottom(px(12.0))
+            .left(px(0.0))
+            .right(px(0.0))
+            .flex()
+            .justify_center()
+            .child(dock)
+    }
+
     /// Empty state shown when no file is open: shortcut card plus quick actions.
     fn render_empty_state(&self, cx: &Context<Self>) -> impl IntoElement {
         let tokens = self.ui_tokens();
@@ -6124,6 +6327,24 @@ impl Focusable for Workbench {
 
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.diff_open {
+            if let Some(diff) = self.git_diff.as_mut() {
+                if diff.needs_focus {
+                    if let Some(ed) = diff
+                        .right_editor
+                        .clone()
+                        .or_else(|| diff.left_editor.clone())
+                    {
+                        diff.needs_focus = false;
+                        if self.input_focus == InputFocus::Editor {
+                            let fh = ed.read(cx).focus_handle(cx);
+                            window.focus(&fh, cx);
+                        }
+                    }
+                }
+            }
+        }
+
         let tokens = self.ui_tokens();
         let metrics = self.ui_metrics();
         let t = &self.theme;
@@ -6212,8 +6433,8 @@ impl Render for Workbench {
             }
         }
 
-        if self.find_open && !self.diff_open && !self.git_graph_open {
-            center = center.child(self.render_find_bar(cx));
+        if self.find_open && !self.git_graph_open {
+            center = center.child(self.render_find_bar(window, cx));
         }
 
         if self.diff_open && self.git_diff.is_some() {
@@ -6322,7 +6543,34 @@ impl Render for Workbench {
             if metrics.show_floating_editor_dock {
                 editor_row = editor_row.child(self.render_floating_editor_dock(cx));
             }
-            center = center.child(editor_row);
+            if self.layout.centered_editor && self.split_editor.is_none() {
+                center = center.child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .flex()
+                        .justify_center()
+                        .bg(tokens.canvas_bg)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .w_full()
+                                .max_w(px(920.0))
+                                .h_full()
+                                .flex()
+                                .flex_col()
+                                .bg(tokens.editor_bg)
+                                .border_l_1()
+                                .border_r_1()
+                                .border_color(tokens.border_subtle)
+                                .overflow_hidden()
+                                .child(editor_row),
+                        ),
+                );
+            } else {
+                center = center.child(editor_row);
+            }
         } else {
             center = center.child(self.render_empty_state(cx));
         }
@@ -6495,6 +6743,7 @@ impl Render for Workbench {
 
         // Shell below the titlebar: outer padding and pane gutters only apply to padded styles.
         let mut shell = div()
+            .relative()
             .flex_1()
             .min_h_0()
             .w_full()
@@ -6503,10 +6752,33 @@ impl Render for Workbench {
             .overflow_hidden()
             .bg(tokens.canvas_bg)
             .p(px(metrics.outer_padding))
-            .gap(px(metrics.pane_gap))
-            .child(body);
+            .gap(px(metrics.pane_gap));
+
+        // Top-docked collapsible terminal ribbon (Command-First Inverted layout).
+        if !in_agents_view && self.terminal_open && self.layout.terminal == TerminalSlot::Top {
+            let term_h = self.effective_terminal_height(window);
+            shell = shell
+                .child(self.pane_frame(self.render_terminal_panel(Some(term_h), cx), false))
+                .child(resize_handle(
+                    "resize-terminal-top",
+                    false,
+                    &tokens,
+                    self.handle_thickness(),
+                    CursorStyle::ResizeUpDown,
+                    cx.listener(|this, e, _w, cx| {
+                        this.start_resize(ResizeTarget::Terminal, e, cx)
+                    }),
+                ));
+        }
+
+        shell = shell.child(body);
         if self.layout.status_bar {
             shell = shell.child(self.render_status_bar(cx));
+        } else if self.layout.floating_status_pill {
+            shell = shell.child(self.render_floating_status_pill(cx));
+        }
+        if self.layout.floating_split_dock {
+            shell = shell.child(self.render_floating_split_dock(cx));
         }
 
         let mut root = div()

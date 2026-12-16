@@ -22,11 +22,17 @@ use crate::editor::EditorView;
 impl Workbench {
     pub(super) fn build_context(&self, window: &Window, cx: &Context<Self>) -> ContextMap {
         let mut ctx = ContextMap::new();
-        let active = self.tabs.get(self.active_tab);
+        let active = self
+            .focused_diff_editor(window, cx)
+            .or_else(|| self.tabs.get(self.active_tab).cloned());
         let editor_focused = self.input_focus == InputFocus::Editor
-            && active.is_some_and(|e| e.read(cx).focus_handle(cx).is_focused(window));
-        let has_selection = active.is_some_and(|e| e.read(cx).has_selection());
-        let has_multi = active.is_some_and(|e| e.read(cx).has_multiple_selections());
+            && active
+                .as_ref()
+                .is_some_and(|e| e.read(cx).focus_handle(cx).is_focused(window));
+        let has_selection = active.as_ref().is_some_and(|e| e.read(cx).has_selection());
+        let has_multi = active
+            .as_ref()
+            .is_some_and(|e| e.read(cx).has_multiple_selections());
         ctx.set_bool(
             "editorTextFocus",
             editor_focused && !self.palette_open && self.explorer_prompt.is_none(),
@@ -86,7 +92,10 @@ impl Workbench {
                 self.open_palette(PaletteMode::GoToLine, window, cx);
             }
             "workbench.action.gotoSymbol" => {
-                if let Some(editor) = self.tabs.get(self.active_tab) {
+                if let Some(editor) = self
+                    .focused_diff_editor(window, cx)
+                    .or_else(|| self.tabs.get(self.active_tab).cloned())
+                {
                     let v = editor.read(cx);
                     self.symbol_items = extract_symbols(&v.buffer_text(), v.language());
                 } else {
@@ -709,18 +718,10 @@ impl Workbench {
             }
             // Phase 8: In-file Find / Replace
             "actions.find" => {
-                self.find_open = true;
-                self.find_with_replace = false;
-                self.input_focus = InputFocus::FindQuery;
-                window.focus(&self.focus_handle, cx);
-                cx.notify();
+                self.open_find_bar(false, window, cx);
             }
             "editor.action.startFindReplaceAction" => {
-                self.find_open = true;
-                self.find_with_replace = true;
-                self.input_focus = InputFocus::FindQuery;
-                window.focus(&self.focus_handle, cx);
-                cx.notify();
+                self.open_find_bar(true, window, cx);
             }
             "editor.action.nextMatchFindAction" => {
                 self.with_active_editor(window, cx, |e, w, cx| e.find_step(false, w, cx));

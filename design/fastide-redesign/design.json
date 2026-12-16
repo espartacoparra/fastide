@@ -1,6 +1,6 @@
 {
   "title": "fastIde Desktop UI Redesign",
-  "brief": "Explore eleven distinct structural and visual directions for fastIde (native Rust + GPUI desktop IDE) designed to be switchable live like Color Themes.",
+  "brief": "Explore fifteen distinct structural, layout-topology, and visual directions for fastIde (native Rust + GPUI desktop IDE) designed to be switchable live like Color Themes and Layout Presets.",
   "artboards": [
     {
       "file": "01-layered-atelier.html",
@@ -76,6 +76,34 @@
       "file": "11-evangelion-nerv.html",
       "title": "Evangelion NERV (MAGI Tactical System)",
       "tradeoff": "Iconic MAGI orange/red/green tactical HUD (plus EVA Unit-01 toggle) with hazard header stripe and consensus rail; high dramatic intensity.",
+      "width": 1440,
+      "height": 900
+    },
+    {
+      "file": "12-right-rail-command-first.html",
+      "title": "Command-First Inverted (Right Dock + Top Terminal Ribbon)",
+      "tradeoff": "Anchors code flush to the left edge so toggling Explorer/Git never shifts code horizontally, with a Quake-style top build/terminal drawer; breaks classic left-sidebar muscle memory.",
+      "width": 1440,
+      "height": 900
+    },
+    {
+      "file": "13-spatial-columns-canvas.html",
+      "title": "Infinite Columnar Stack (Miller / Andy Matuschak Panes)",
+      "tradeoff": "Replaces tabs and fixed sidebars with collapsible horizontal columns (vertical spines) plus Daylight/Night Ink toggle for side-by-side call-chain tracing; requires collapsing or horizontal scrolling past 3 open files.",
+      "width": 1440,
+      "height": 900
+    },
+    {
+      "file": "14-twin-tower-terminal.html",
+      "title": "Twin-Tower Workbench (Full-Height Terminal + Floating Split Dock)",
+      "tradeoff": "Gives cargo diagnostics and PTY full vertical height with an on-demand overlay file drawer and floating split presets; narrows editor width compared to a bottom-terminal layout.",
+      "width": 1440,
+      "height": 900
+    },
+    {
+      "file": "15-adaptive-layout-studio.html",
+      "title": "Modular Layout Studio (4 Live Layout Presets + Copy as Prompt)",
+      "tradeoff": "Switches live between Right Cockpit, Focus Center, Dual Diff Split, and Bottom Command Deck with gap/density/ratio controls and prompt export; adds layout-configuration chrome.",
       "width": 1440,
       "height": 900
     }

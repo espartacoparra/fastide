@@ -1,0 +1,577 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>fastIde — 13 Infinite Columnar Stack (Miller / Andy Matuschak Panes)</title>
+<style>
+  :root {
+    --bg-canvas: #f6f4ef;
+    --bg-col: #ffffff;
+    --bg-spine: #ebe7df;
+    --bg-elevated: #f1ede5;
+    --border: #d6d1c7;
+    --border-active: #c2410c;
+    --text-primary: #1c1b18;
+    --text-secondary: #57534e;
+    --text-muted: #78716c;
+    --accent: #c2410c;
+    --accent-soft: rgba(194, 65, 12, 0.10);
+    --teal: #0f766e;
+    --teal-soft: rgba(15, 118, 110, 0.11);
+    --kw: #9a3412;
+    --fn: #0f766e;
+    --ty: #1d4ed8;
+    --str: #15803d;
+    --cm: #78716c;
+    --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    --font-mono: "JetBrains Mono", "Cascadia Code", "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+
+  [data-theme="dark"] {
+    --bg-canvas: #141311;
+    --bg-col: #1c1a17;
+    --bg-spine: #23201c;
+    --bg-elevated: #27231e;
+    --border: #332e28;
+    --border-active: #fb923c;
+    --text-primary: #f3efe6;
+    --text-secondary: #b8b0a2;
+    --text-muted: #8c8376;
+    --accent: #fb923c;
+    --accent-soft: rgba(251, 146, 60, 0.14);
+    --teal: #2dd4bf;
+    --teal-soft: rgba(45, 212, 191, 0.12);
+    --kw: #fb923c;
+    --fn: #2dd4bf;
+    --ty: #93c5fd;
+    --str: #86efac;
+    --cm: #8c8376;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  html, body {
+    height: 100%;
+    background: var(--bg-canvas);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    font-size: 13px;
+    line-height: 1.5;
+    overflow: hidden;
+  }
+
+  button { font: inherit; color: inherit; background: none; border: none; cursor: pointer; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  .shell {
+    display: grid;
+    grid-template-rows: 42px 1fr;
+    height: 100vh;
+    width: 100vw;
+    position: relative;
+  }
+
+  /* Top Column Sequence Bar (replaces tabs) */
+  .chain-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 14px;
+    background: var(--bg-spine);
+    border-bottom: 1px solid var(--border);
+    gap: 12px;
+  }
+
+  .chain-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    overflow-x: auto;
+  }
+
+  .logo-tag {
+    font-weight: 800;
+    font-size: 13px;
+    letter-spacing: -0.02em;
+    padding-right: 8px;
+    border-right: 1px solid var(--border);
+  }
+
+  .chain-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    color: var(--text-secondary);
+    background: var(--bg-col);
+    border: 1px solid var(--border);
+  }
+
+  .chain-chip.open {
+    color: var(--text-primary);
+    border-color: var(--border-active);
+    background: var(--accent-soft);
+    font-weight: 600;
+  }
+
+  .chain-arrow { color: var(--text-muted); font-size: 11px; }
+
+  .theme-btn {
+    padding: 4px 11px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    background: var(--bg-col);
+    border: 1px solid var(--border);
+    color: var(--text-primary);
+  }
+
+  .theme-btn:hover { border-color: var(--accent); }
+
+  /* Horizontal Sliding Column Stack */
+  .columns-track {
+    display: flex;
+    height: 100%;
+    min-height: 0;
+    overflow-x: auto;
+    background: var(--bg-canvas);
+  }
+
+  .col {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    background: var(--bg-col);
+    border-right: 1px solid var(--border);
+    transition: width 160ms ease, flex-basis 160ms ease;
+    position: relative;
+  }
+
+  .col-nav { flex: 0 0 236px; background: var(--bg-elevated); }
+  .col-code { flex: 1 1 440px; min-width: 340px; }
+  .col-term { flex: 0 0 320px; background: var(--bg-elevated); border-right: none; }
+
+  .col.collapsed {
+    flex: 0 0 42px !important;
+    min-width: 42px !important;
+    background: var(--bg-spine);
+    cursor: pointer;
+  }
+
+  .col.collapsed .col-header,
+  .col.collapsed .col-body { display: none; }
+
+  .col-spine {
+    display: none;
+    height: 100%;
+    width: 100%;
+    align-items: center;
+    justify-content: flex-start;
+    padding-top: 16px;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .col.collapsed .col-spine { display: flex; }
+
+  .spine-label {
+    writing-mode: vertical-rl;
+    transform: rotate(180deg);
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    letter-spacing: 0.03em;
+  }
+
+  .spine-index {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--accent);
+    font-weight: 700;
+  }
+
+  .col-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border);
+    gap: 8px;
+  }
+
+  .col-title-wrap {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+
+  .col-kicker {
+    font-size: 10.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--accent);
+  }
+
+  .col-title {
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    font-weight: 700;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .collapse-btn {
+    padding: 3px 8px;
+    border-radius: 5px;
+    font-size: 11px;
+    color: var(--text-secondary);
+    border: 1px solid var(--border);
+    background: var(--bg-canvas);
+  }
+
+  .collapse-btn:hover { color: var(--text-primary); border-color: var(--accent); }
+
+  .col-body {
+    flex: 1;
+    overflow-y: auto;
+    padding: 12px 14px 64px;
+  }
+
+  /* Nav column items */
+  .nav-group { margin-bottom: 16px; }
+  .nav-heading {
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-muted);
+    margin-bottom: 6px;
+  }
+
+  .nav-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 8px;
+    border-radius: 6px;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: var(--text-secondary);
+    margin-bottom: 2px;
+  }
+
+  .nav-row.current {
+    background: var(--accent-soft);
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+
+  .nav-pill {
+    font-size: 10px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--teal-soft);
+    color: var(--teal);
+    font-weight: 700;
+  }
+
+  /* Code styling */
+  .code-block {
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    line-height: 1.7;
+  }
+
+  .cl {
+    display: grid;
+    grid-template-columns: 34px 1fr;
+    gap: 8px;
+    padding: 1px 4px;
+    border-radius: 4px;
+  }
+
+  .cl.hl { background: var(--accent-soft); }
+  .ln { text-align: right; color: var(--text-muted); user-select: none; }
+  .src { white-space: pre; }
+  .kw { color: var(--kw); font-weight: 600; }
+  .fn { color: var(--fn); font-weight: 600; }
+  .ty { color: var(--ty); }
+  .str { color: var(--str); }
+  .cm { color: var(--cm); font-style: italic; }
+
+  .link-callout {
+    margin-top: 14px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--bg-elevated);
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  .link-callout strong { color: var(--text-primary); }
+
+  /* Terminal & Diff Column */
+  .term-card {
+    background: var(--bg-col);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+    margin-bottom: 10px;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+  }
+
+  .term-card-head {
+    display: flex;
+    justify-content: space-between;
+    margin-bottom: 6px;
+    font-weight: 700;
+  }
+
+  .ok { color: var(--teal); }
+  .diff-add { color: var(--str); display: block; }
+  .diff-del { color: var(--accent); display: block; }
+
+  /* Floating bottom-left command pill */
+  .cmd-pill {
+    position: fixed;
+    left: 16px;
+    bottom: 14px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 7px 14px;
+    border-radius: 999px;
+    background: var(--bg-col);
+    border: 1px solid var(--border);
+    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.14);
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    z-index: 10;
+  }
+
+  .kbd {
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: var(--bg-spine);
+    border: 1px solid var(--border);
+    font-weight: 700;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { transition: none !important; animation: none !important; }
+  }
+</style>
+</head>
+<body data-theme="light">
+<div class="shell">
+  <header class="chain-bar" aria-label="Column sequence navigation">
+    <div class="chain-left">
+      <span class="logo-tag">fastIde · Stack</span>
+      <button class="chain-chip open" type="button" data-focus-col="col1">1. Workspace</button>
+      <span class="chain-arrow" aria-hidden="true">→</span>
+      <button class="chain-chip open" type="button" data-focus-col="col2">2. app/main.rs</button>
+      <span class="chain-arrow" aria-hidden="true">→</span>
+      <button class="chain-chip open" type="button" data-focus-col="col3">3. lsp-client/lib.rs</button>
+      <span class="chain-arrow" aria-hidden="true">→</span>
+      <button class="chain-chip open" type="button" data-focus-col="col4">4. Cargo &amp; Diff</button>
+    </div>
+    <button class="theme-btn" type="button" id="themeToggle" aria-pressed="false">Switch to Night Ink</button>
+  </header>
+
+  <main class="columns-track" aria-label="Horizontal Miller column workspace">
+    <!-- Column 1: Workspace & Symbols -->
+    <section class="col col-nav" id="col1" aria-label="Workspace navigator column">
+      <button class="col-spine" type="button" data-expand="col1" aria-label="Expand Workspace column">
+        <span class="spine-index">01</span>
+        <span class="spine-label">Workspace &amp; Symbols</span>
+      </button>
+      <div class="col-header">
+        <div class="col-title-wrap">
+          <span class="col-kicker">Column 01 · Index</span>
+          <span class="col-title">fastIde crates</span>
+        </div>
+        <button class="collapse-btn" type="button" data-collapse="col1">Spine</button>
+      </div>
+      <div class="col-body">
+        <div class="nav-group">
+          <div class="nav-heading">Open Stack</div>
+          <div class="nav-row current"><span>app/src/main.rs</span><span class="nav-pill">C2</span></div>
+          <div class="nav-row current"><span>lsp-client/src/lib.rs</span><span class="nav-pill">C3</span></div>
+        </div>
+        <div class="nav-group">
+          <div class="nav-heading">Other Crates</div>
+          <div class="nav-row"><span>git/src/lib.rs</span></div>
+          <div class="nav-row"><span>workspace/src/watcher.rs</span></div>
+          <div class="nav-row"><span>terminal/src/lib.rs</span></div>
+        </div>
+        <div class="nav-group">
+          <div class="nav-heading">Symbols · main.rs</div>
+          <div class="nav-row"><span>fn main()</span><span>:4</span></div>
+          <div class="nav-row"><span>fn spawn_detached()</span><span>:11</span></div>
+          <div class="nav-row"><span>fn init_lsp_async()</span><span>:19</span></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Column 2: Primary Editor -->
+    <section class="col col-code" id="col2" aria-label="Primary editor main.rs">
+      <button class="col-spine" type="button" data-expand="col2" aria-label="Expand main.rs column">
+        <span class="spine-index">02</span>
+        <span class="spine-label">crates/app/src/main.rs</span>
+      </button>
+      <div class="col-header">
+        <div class="col-title-wrap">
+          <span class="col-kicker">Column 02 · Caller</span>
+          <span class="col-title">crates/app/src/main.rs</span>
+        </div>
+        <button class="collapse-btn" type="button" data-collapse="col2">Spine</button>
+      </div>
+      <div class="col-body">
+        <div class="code-block">
+          <div class="cl"><span class="ln">1</span><span class="src"><span class="kw">#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]</span></span></div>
+          <div class="cl"><span class="ln">2</span><span class="src"></span></div>
+          <div class="cl"><span class="ln">3</span><span class="src"><span class="kw">use</span> fastide_lsp::<span class="ty">LspClient</span>;</span></div>
+          <div class="cl"><span class="ln">4</span><span class="src"><span class="kw">fn</span> <span class="fn">main</span>() {</span></div>
+          <div class="cl"><span class="ln">5</span><span class="src">    <span class="kw">#[cfg(unix)]</span></span></div>
+          <div class="cl"><span class="ln">6</span><span class="src">    <span class="fn">spawn_detached</span>();</span></div>
+          <div class="cl"><span class="ln">7</span><span class="src"></span></div>
+          <div class="cl"><span class="ln">8</span><span class="src">    gpui::<span class="ty">App</span>::<span class="fn">new</span>().<span class="fn">run</span>(|cx| {</span></div>
+          <div class="cl"><span class="ln">9</span><span class="src">        <span class="cm">// Never block GPUI UI thread on startup</span></span></div>
+          <div class="cl hl"><span class="ln">10</span><span class="src">        cx.<span class="fn">background_executor</span>().<span class="fn">spawn</span>(<span class="kw">async move</span> {</span></div>
+          <div class="cl hl"><span class="ln">11</span><span class="src">            <span class="ty">LspClient</span>::<span class="fn">uri_from_path</span>(&amp;workspace_root)</span></div>
+          <div class="cl"><span class="ln">12</span><span class="src">        }).<span class="fn">detach</span>();</span></div>
+          <div class="cl"><span class="ln">13</span><span class="src">    });</span></div>
+          <div class="cl"><span class="ln">14</span><span class="src">}</span></div>
+        </div>
+        <div class="link-callout">
+          <strong>Linked to Column 03 →</strong> <code>LspClient::uri_from_path</code> opened side-by-side without replacing your current buffer or creating nested splits.
+        </div>
+      </div>
+    </section>
+
+    <!-- Column 3: Reference Definition -->
+    <section class="col col-code" id="col3" aria-label="Linked definition lsp-client/lib.rs">
+      <button class="col-spine" type="button" data-expand="col3" aria-label="Expand lsp-client column">
+        <span class="spine-index">03</span>
+        <span class="spine-label">crates/lsp-client/src/lib.rs</span>
+      </button>
+      <div class="col-header">
+        <div class="col-title-wrap">
+          <span class="col-kicker">Column 03 · Definition</span>
+          <span class="col-title">crates/lsp-client/src/lib.rs</span>
+        </div>
+        <button class="collapse-btn" type="button" data-collapse="col3">Spine</button>
+      </div>
+      <div class="col-body">
+        <div class="code-block">
+          <div class="cl"><span class="ln">41</span><span class="src"><span class="cm">/// Strip Windows \\?\ verbatim prefix before building file:/// URI.</span></span></div>
+          <div class="cl hl"><span class="ln">42</span><span class="src"><span class="kw">pub fn</span> <span class="fn">uri_from_path</span>(path: &amp;<span class="ty">Path</span>) -&gt; <span class="ty">String</span> {</span></div>
+          <div class="cl"><span class="ln">43</span><span class="src">    <span class="kw">let</span> raw = path.<span class="fn">to_string_lossy</span>();</span></div>
+          <div class="cl"><span class="ln">44</span><span class="src">    <span class="kw">let</span> clean = raw.<span class="fn">strip_prefix</span>(<span class="str">r"\\?\"</span>).<span class="fn">unwrap_or</span>(&amp;raw);</span></div>
+          <div class="cl"><span class="ln">45</span><span class="src">    <span class="kw">let</span> normalized = clean.<span class="fn">replace</span>(<span class="str">'\\'</span>, <span class="str">"/"</span>);</span></div>
+          <div class="cl"><span class="ln">46</span><span class="src">    <span class="kw">if</span> normalized.<span class="fn">starts_with</span>(<span class="str">'/'</span>) {</span></div>
+          <div class="cl"><span class="ln">47</span><span class="src">        <span class="fn">format!</span>(<span class="str">"file://{normalized}"</span>)</span></div>
+          <div class="cl"><span class="ln">48</span><span class="src">    } <span class="kw">else</span> {</span></div>
+          <div class="cl"><span class="ln">49</span><span class="src">        <span class="fn">format!</span>(<span class="str">"file:///{normalized}"</span>)</span></div>
+          <div class="cl"><span class="ln">50</span><span class="src">    }</span></div>
+          <div class="cl"><span class="ln">51</span><span class="src">}</span></div>
+        </div>
+        <div class="link-callout">
+          <strong>Spine collapse tip:</strong> Click <code>Spine</code> on any column header to fold it into a 42px vertical spine while keeping it one click away.
+        </div>
+      </div>
+    </section>
+
+    <!-- Column 4: Live Cargo & Diff -->
+    <section class="col col-term" id="col4" aria-label="Live terminal and diff column">
+      <button class="col-spine" type="button" data-expand="col4" aria-label="Expand Cargo and Diff column">
+        <span class="spine-index">04</span>
+        <span class="spine-label">Cargo &amp; Git Diff</span>
+      </button>
+      <div class="col-header">
+        <div class="col-title-wrap">
+          <span class="col-kicker">Column 04 · Output</span>
+          <span class="col-title">Cargo &amp; Diff Stream</span>
+        </div>
+        <button class="collapse-btn" type="button" data-collapse="col4">Spine</button>
+      </div>
+      <div class="col-body">
+        <div class="term-card">
+          <div class="term-card-head">
+            <span>cargo test -p fastide-lsp</span>
+            <span class="ok">PASS · 0.29s</span>
+          </div>
+          <div>test uri::windows_verbatim ... ok</div>
+          <div>test uri::unix_absolute ... ok</div>
+          <div>test cache::lsp_attempted ... ok</div>
+        </div>
+        <div class="term-card">
+          <div class="term-card-head">
+            <span>git diff --stat</span>
+            <span>2 files</span>
+          </div>
+          <span class="diff-add">+ let clean = raw.strip_prefix(r"\\?\")</span>
+          <span class="diff-del">- let normalized = raw.replace('\\', "/")</span>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div class="cmd-pill" role="status">
+    <span class="kbd">⌘K</span>
+    <span>Command</span>
+    <span>·</span>
+    <span>main</span>
+    <span>·</span>
+    <span>rust-analyzer: 0 err</span>
+  </div>
+</div>
+
+<script>
+  function syncChip(colId) {
+    const col = document.getElementById(colId);
+    const chip = document.querySelector(`[data-focus-col="${colId}"]`);
+    if (chip) chip.classList.toggle("open", !col.classList.contains("collapsed"));
+  }
+
+  document.querySelectorAll("[data-collapse]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.collapse;
+      document.getElementById(id).classList.add("collapsed");
+      syncChip(id);
+    });
+  });
+
+  document.querySelectorAll("[data-expand]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.expand;
+      document.getElementById(id).classList.remove("collapsed");
+      syncChip(id);
+    });
+  });
+
+  document.querySelectorAll("[data-focus-col]").forEach(chip => {
+    chip.addEventListener("click", () => {
+      const id = chip.dataset.focusCol;
+      document.getElementById(id).classList.toggle("collapsed");
+      syncChip(id);
+    });
+  });
+
+  document.getElementById("themeToggle").addEventListener("click", (e) => {
+    const isDark = document.body.dataset.theme === "dark";
+    document.body.dataset.theme = isDark ? "light" : "dark";
+    e.currentTarget.setAttribute("aria-pressed", String(!isDark));
+    e.currentTarget.textContent = isDark ? "Switch to Night Ink" : "Switch to Studio Daylight";
+  });
+</script>
+</body>
+</html>

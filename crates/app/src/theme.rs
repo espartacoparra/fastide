@@ -1,6 +1,8 @@
 use gpui::{black, point, px, rgb, BoxShadow, Hsla};
 use theme::Rgb;
 
+use crate::workbench::layout::LayoutPreset;
+
 /// Converts a pure `theme::Rgb` token into a GPUI `Hsla` color.
 pub fn hsla(color: Rgb) -> Hsla {
     rgb(color.0).into()
@@ -56,6 +58,9 @@ pub enum UiStyle {
     QuietFocus,
     FrostStudio,
     AgenticDeck,
+    CommandFirst,
+    TwinTower,
+    ModularStudio,
     CyberpunkNetrunner,
     OrbitalFuture,
     GhostInTheShell,
@@ -71,6 +76,9 @@ impl UiStyle {
         UiStyle::QuietFocus,
         UiStyle::FrostStudio,
         UiStyle::AgenticDeck,
+        UiStyle::CommandFirst,
+        UiStyle::TwinTower,
+        UiStyle::ModularStudio,
         UiStyle::CyberpunkNetrunner,
         UiStyle::OrbitalFuture,
         UiStyle::GhostInTheShell,
@@ -86,6 +94,9 @@ impl UiStyle {
             UiStyle::QuietFocus => "quiet-focus",
             UiStyle::FrostStudio => "frost-studio",
             UiStyle::AgenticDeck => "agentic-deck",
+            UiStyle::CommandFirst => "command-first",
+            UiStyle::TwinTower => "twin-tower",
+            UiStyle::ModularStudio => "modular-studio",
             UiStyle::CyberpunkNetrunner => "cyberpunk-netrunner",
             UiStyle::OrbitalFuture => "orbital-future",
             UiStyle::GhostInTheShell => "ghost-in-the-shell",
@@ -102,6 +113,9 @@ impl UiStyle {
             UiStyle::QuietFocus => "Quiet Focus",
             UiStyle::FrostStudio => "Frost Studio",
             UiStyle::AgenticDeck => "Agentic Deck",
+            UiStyle::CommandFirst => "Command-First Inverted",
+            UiStyle::TwinTower => "Twin-Tower Terminal",
+            UiStyle::ModularStudio => "Modular Layout Studio",
             UiStyle::CyberpunkNetrunner => "Cyberpunk Netrunner",
             UiStyle::OrbitalFuture => "Orbital Future",
             UiStyle::GhostInTheShell => "Section 9 (Ghost in the Shell)",
@@ -111,10 +125,28 @@ impl UiStyle {
         }
     }
 
+    /// Signature structural layout paired with this UI style.
+    pub(crate) fn recommended_layout(self) -> LayoutPreset {
+        match self {
+            UiStyle::LayeredAtelier => LayoutPreset::Classic,
+            UiStyle::FloatingPanes => LayoutPreset::VsCode,
+            UiStyle::QuietFocus => LayoutPreset::FocusCenter,
+            UiStyle::FrostStudio => LayoutPreset::VsCode,
+            UiStyle::AgenticDeck => LayoutPreset::RightCockpit,
+            UiStyle::CommandFirst => LayoutPreset::CommandFirst,
+            UiStyle::TwinTower => LayoutPreset::TwinTower,
+            UiStyle::ModularStudio => LayoutPreset::RightCockpit,
+            UiStyle::CyberpunkNetrunner
+            | UiStyle::OrbitalFuture
+            | UiStyle::GhostInTheShell
+            | UiStyle::MarathonRunner
+            | UiStyle::FalloutPipBoy
+            | UiStyle::EvangelionNerv => LayoutPreset::Classic,
+        }
+    }
+
     /// Built-in `theme::Theme` name paired with this style. Resolvable through
-    /// `theme::Theme::find_by_name`. Reserved for pairing UI styles with a
-    /// default syntax theme; only tests read it today.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// `theme::Theme::find_by_name`.
     pub fn default_theme_name(self) -> &'static str {
         match self {
             UiStyle::LayeredAtelier => "Layered Atelier",
@@ -122,6 +154,9 @@ impl UiStyle {
             UiStyle::QuietFocus => "Quiet Focus",
             UiStyle::FrostStudio => "Frost Studio",
             UiStyle::AgenticDeck => "Agentic Deck",
+            UiStyle::CommandFirst => "Tokyo Night",
+            UiStyle::TwinTower => "Catppuccin Mocha",
+            UiStyle::ModularStudio => "GitHub Dark",
             UiStyle::CyberpunkNetrunner => "Cyberpunk Netrunner",
             UiStyle::OrbitalFuture => "Orbital Future",
             UiStyle::GhostInTheShell => "Section 9 (Ghost in the Shell)",
@@ -135,9 +170,18 @@ impl UiStyle {
         match self {
             UiStyle::LayeredAtelier => "Zed / Linear layered surfaces, hairline dividers & shadows",
             UiStyle::FloatingPanes => "Spatial bento cards on recessed canvas, segmented switcher",
-            UiStyle::QuietFocus => "Borderless minimal chrome, underline tabs & unified drawer",
+            UiStyle::QuietFocus => "Centered borderless column, underline tabs & floating status pill",
             UiStyle::FrostStudio => "macOS / Raycast / Warp tinted chrome & pill tabs",
-            UiStyle::AgenticDeck => "Cursor / Fleet AI-first layout with floating action dock",
+            UiStyle::AgenticDeck => "Cursor / Fleet AI-first right cockpit with floating action dock",
+            UiStyle::CommandFirst => {
+                "Inverted layout: left-anchored editor, top terminal ribbon & right explorer"
+            }
+            UiStyle::TwinTower => {
+                "Full-height right terminal tower, zero left sidebar & floating split dock"
+            }
+            UiStyle::ModularStudio => {
+                "Swiss graphite bento cards with cobalt accents & modular cockpit layout"
+            }
             UiStyle::CyberpunkNetrunner => {
                 "Night City angular HUD with neon yellow/pink/cyan accents"
             }
@@ -172,6 +216,9 @@ impl UiStyle {
             UiStyle::QuietFocus => [0x1a1a1a, 0x222222, 0xbbbbbb],
             UiStyle::FrostStudio => [0x2a3140, 0x3b4456, 0x8fb8ff],
             UiStyle::AgenticDeck => [0x181a1f, 0x262a33, 0xa78bfa],
+            UiStyle::CommandFirst => [0x111318, 0x171a21, 0x38bdf8],
+            UiStyle::TwinTower => [0x0b0f0e, 0x111816, 0x10b981],
+            UiStyle::ModularStudio => [0x0e1116, 0x151a22, 0x3b82f6],
             UiStyle::CyberpunkNetrunner => [0x0d0b1a, 0xfcee09, 0xff2a6d],
             UiStyle::OrbitalFuture => [0x0b1420, 0x5ee7ff, 0xb388ff],
             UiStyle::GhostInTheShell => [0x06140b, 0x39ff7a, 0xffb000],
@@ -210,6 +257,27 @@ impl UiStyle {
             },
             UiStyle::AgenticDeck => UiMetrics {
                 show_floating_editor_dock: true,
+                ..DOCKED
+            },
+            UiStyle::CommandFirst => UiMetrics {
+                control_radius: 7.0,
+                overlay_radius: 14.0,
+                tab_style: TabStyle::TopAccent,
+                ..DOCKED
+            },
+            UiStyle::TwinTower => UiMetrics {
+                control_radius: 8.0,
+                overlay_radius: 16.0,
+                tab_style: TabStyle::Capsule,
+                ..DOCKED
+            },
+            UiStyle::ModularStudio => UiMetrics {
+                pane_gap: 8.0,
+                outer_padding: 8.0,
+                pane_radius: 10.0,
+                control_radius: 8.0,
+                overlay_radius: 12.0,
+                tab_style: TabStyle::Capsule,
                 ..DOCKED
             },
             UiStyle::CyberpunkNetrunner => UiMetrics {
@@ -336,7 +404,10 @@ impl UiTokens {
             | UiStyle::FloatingPanes
             | UiStyle::QuietFocus
             | UiStyle::FrostStudio
-            | UiStyle::AgenticDeck => modern_tokens(theme, style),
+            | UiStyle::AgenticDeck
+            | UiStyle::CommandFirst
+            | UiStyle::TwinTower
+            | UiStyle::ModularStudio => modern_tokens(theme, style),
             _ => signature_tokens(theme, style),
         }
     }
@@ -361,6 +432,15 @@ fn modern_tokens(theme: &theme::Theme, style: UiStyle) -> UiTokens {
         ),
         // AI-first: plain sidebar chrome, dock floats over the canvas.
         UiStyle::AgenticDeck => (theme.sidebar_bg, theme.canvas_bg()),
+        // Command-First Inverted: crisp slate dock over deep editor canvas.
+        UiStyle::CommandFirst => (theme.sidebar_bg, theme.canvas_bg()),
+        // Twin-Tower: subtly tinted terminal workstation chrome.
+        UiStyle::TwinTower => (
+            theme.sidebar_bg.blend(accent_rgb, 0.05),
+            theme.canvas_bg(),
+        ),
+        // Modular Studio: floating bento cards on recessed canvas.
+        UiStyle::ModularStudio => (theme.canvas_bg(), theme.canvas_bg()),
         _ => (theme.sidebar_bg, theme.canvas_bg()),
     };
 
@@ -554,14 +634,17 @@ mod tests {
     }
 
     #[test]
-    fn default_theme_names_match_spec_for_all_11_styles() {
-        assert_eq!(UiStyle::ALL.len(), 11);
+    fn default_theme_names_match_spec_for_all_styles() {
+        assert_eq!(UiStyle::ALL.len(), 14);
         let expected = [
             (UiStyle::LayeredAtelier, "Layered Atelier"),
             (UiStyle::FloatingPanes, "Floating Panes"),
             (UiStyle::QuietFocus, "Quiet Focus"),
             (UiStyle::FrostStudio, "Frost Studio"),
             (UiStyle::AgenticDeck, "Agentic Deck"),
+            (UiStyle::CommandFirst, "Tokyo Night"),
+            (UiStyle::TwinTower, "Catppuccin Mocha"),
+            (UiStyle::ModularStudio, "GitHub Dark"),
             (UiStyle::CyberpunkNetrunner, "Cyberpunk Netrunner"),
             (UiStyle::OrbitalFuture, "Orbital Future"),
             (UiStyle::GhostInTheShell, "Section 9 (Ghost in the Shell)"),

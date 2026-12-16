@@ -452,6 +452,7 @@ pub(super) struct GitDiffView {
     pub staged: bool,
     pub is_commit: bool,
     pub editable: bool,
+    pub needs_focus: bool,
     pub left_editor: Option<Entity<EditorView>>,
     pub right_editor: Option<Entity<EditorView>>,
     pub last_left_scroll_y: Pixels,
@@ -1075,6 +1076,7 @@ impl Workbench {
             staged,
             is_commit,
             editable,
+            needs_focus: true,
             left_editor: Some(left_editor),
             right_editor: Some(right_editor),
             last_left_scroll_y: px(0.0),
@@ -1158,6 +1160,7 @@ impl Workbench {
                 staged,
                 is_commit: false,
                 editable,
+                needs_focus: true,
                 left_editor: None,
                 right_editor: None,
                 last_left_scroll_y: px(0.0),
@@ -1834,7 +1837,7 @@ impl Workbench {
                                 MouseButton::Left,
                                 cx.listener(|this, _e, w, cx| {
                                     this.close_git_diff();
-                                    w.focus(&this.focus_handle, cx);
+                                    this.focus_active_editor(w, cx);
                                     cx.notify();
                                 }),
                             )

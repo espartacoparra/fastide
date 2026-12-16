@@ -1,0 +1,482 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>fastIde — 14 Twin-Tower Workbench (Full-Height Terminal + Floating Split Dock)</title>
+<style>
+  :root {
+    --bg-base: #0b0f0e;
+    --bg-panel: #111816;
+    --bg-card: #16201d;
+    --bg-hover: #1c2a26;
+    --border: #1f2e29;
+    --border-strong: #2b4039;
+    --text-primary: #e6f1ed;
+    --text-secondary: #8ca39b;
+    --text-muted: #5d756d;
+    --emerald: #10b981;
+    --emerald-soft: rgba(16, 185, 129, 0.14);
+    --lime: #a3e635;
+    --rose: #fb7185;
+    --amber: #fbbf24;
+    --sky: #38bdf8;
+    --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    --font-mono: "JetBrains Mono", "Cascadia Code", "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace;
+    --split-left: 60%;
+    --split-right: 40%;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  html, body {
+    height: 100%;
+    background: var(--bg-base);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    font-size: 13px;
+    line-height: 1.5;
+    overflow: hidden;
+  }
+
+  button, input { font: inherit; color: inherit; background: none; border: none; }
+  button { cursor: pointer; }
+  :focus-visible { outline: 2px solid var(--emerald); outline-offset: 2px; }
+
+  .workbench {
+    display: grid;
+    grid-template-rows: 46px 1fr;
+    height: 100vh;
+    width: 100vw;
+    position: relative;
+  }
+
+  /* Top Horizontal Workspace Strip (Zero Left Sidebar) */
+  .file-strip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 14px;
+    background: var(--bg-panel);
+    border-bottom: 1px solid var(--border);
+    gap: 12px;
+  }
+
+  .strip-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    overflow-x: auto;
+  }
+
+  .brand {
+    font-weight: 800;
+    color: var(--emerald);
+    letter-spacing: -0.02em;
+    margin-right: 6px;
+  }
+
+  .drawer-trigger {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 10px;
+    border-radius: 7px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-strong);
+    font-size: 12px;
+    font-weight: 600;
+  }
+
+  .drawer-trigger:hover { background: var(--bg-hover); }
+
+  .file-pill {
+    padding: 5px 11px;
+    border-radius: 7px;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: var(--text-secondary);
+    border: 1px solid transparent;
+  }
+
+  .file-pill:hover { background: var(--bg-card); color: var(--text-primary); }
+
+  .file-pill[aria-selected="true"] {
+    background: var(--emerald-soft);
+    color: var(--text-primary);
+    border-color: rgba(16, 185, 129, 0.45);
+    font-weight: 600;
+  }
+
+  .strip-meta {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--text-secondary);
+  }
+
+  .pill-ok {
+    color: var(--lime);
+    background: rgba(163, 230, 53, 0.12);
+    border: 1px solid rgba(163, 230, 53, 0.3);
+    padding: 2px 8px;
+    border-radius: 999px;
+  }
+
+  /* Twin-Tower Split */
+  .towers {
+    display: grid;
+    grid-template-columns: var(--split-left) var(--split-right);
+    min-height: 0;
+    transition: grid-template-columns 150ms ease;
+  }
+
+  /* Left Tower: Distraction-Free Editor */
+  .editor-tower {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    background: var(--bg-base);
+    border-right: 1px solid var(--border);
+  }
+
+  .editor-subbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 18px;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    border-bottom: 1px solid rgba(31, 46, 41, 0.7);
+  }
+
+  .code-view {
+    flex: 1;
+    overflow: auto;
+    padding: 16px 0 80px;
+    font-family: var(--font-mono);
+    font-size: 13px;
+    line-height: 1.7;
+  }
+
+  .line {
+    display: grid;
+    grid-template-columns: 52px 10px 1fr;
+    padding-right: 20px;
+  }
+
+  .line.jump-hl {
+    background: rgba(251, 191, 36, 0.14);
+    box-shadow: inset 3px 0 0 var(--amber);
+  }
+
+  .ln { text-align: right; padding-right: 12px; color: var(--text-muted); user-select: none; }
+  .g-add { width: 3px; background: var(--emerald); border-radius: 2px; }
+  .code { white-space: pre; }
+  .kw { color: #34d399; font-weight: 600; }
+  .fn { color: #38bdf8; }
+  .ty { color: #a3e635; }
+  .str { color: #fde047; }
+  .cm { color: #647d74; font-style: italic; }
+
+  /* Right Tower: Full-Height Terminal & Diagnostics */
+  .terminal-tower {
+    display: grid;
+    grid-template-rows: 44% 56%;
+    min-width: 0;
+    min-height: 0;
+    background: var(--bg-panel);
+  }
+
+  .tower-section {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .tower-section:last-child { border-bottom: none; }
+
+  .section-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 14px;
+    background: rgba(11, 15, 14, 0.45);
+    border-bottom: 1px solid var(--border);
+    font-size: 11.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-secondary);
+  }
+
+  .feed-list {
+    flex: 1;
+    overflow-y: auto;
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .diag-card {
+    text-align: left;
+    padding: 9px 11px;
+    border-radius: 8px;
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .diag-card:hover { border-color: var(--amber); background: var(--bg-hover); }
+
+  .diag-top {
+    display: flex;
+    justify-content: space-between;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+  }
+
+  .tag-warn { color: var(--amber); font-weight: 700; }
+  .tag-pass { color: var(--lime); font-weight: 700; }
+  .diag-msg { font-size: 12px; color: var(--text-secondary); }
+
+  /* Block-based PTY */
+  .pty-scroll {
+    flex: 1;
+    overflow-y: auto;
+    padding: 10px 12px 72px;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .pty-block {
+    background: var(--bg-base);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 9px 11px;
+  }
+
+  .pty-cmd { color: var(--emerald); font-weight: 700; margin-bottom: 4px; }
+  .pty-out { color: var(--text-primary); white-space: pre-wrap; line-height: 1.5; }
+  .pty-dim { color: var(--text-secondary); }
+
+  /* Floating Overlay File Tree Drawer */
+  .overlay-drawer {
+    position: fixed;
+    top: 54px;
+    left: 14px;
+    width: 280px;
+    background: var(--bg-panel);
+    border: 1px solid var(--border-strong);
+    border-radius: 12px;
+    box-shadow: 0 20px 44px rgba(0, 0, 0, 0.55);
+    padding: 10px;
+    z-index: 20;
+    display: none;
+  }
+
+  .overlay-drawer.open { display: block; }
+
+  .drawer-item {
+    width: 100%;
+    text-align: left;
+    padding: 7px 10px;
+    border-radius: 7px;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  .drawer-item:hover { background: var(--bg-hover); color: var(--text-primary); }
+
+  /* Floating Bottom Center Action Dock */
+  .action-dock {
+    position: fixed;
+    left: 50%;
+    bottom: 14px;
+    transform: translateX(-50%);
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 5px;
+    background: rgba(17, 24, 22, 0.94);
+    border: 1px solid var(--border-strong);
+    border-radius: 999px;
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
+    z-index: 15;
+  }
+
+  .dock-btn {
+    padding: 6px 12px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-secondary);
+  }
+
+  .dock-btn:hover { color: var(--text-primary); background: var(--bg-card); }
+
+  .dock-btn[aria-pressed="true"] {
+    background: var(--emerald);
+    color: #052e16;
+  }
+
+  @media (max-width: 900px) {
+    html, body { overflow: auto; }
+    .workbench { height: auto; min-height: 100vh; }
+    .towers { grid-template-columns: 1fr !important; }
+    .terminal-tower { grid-template-rows: auto auto; border-top: 1px solid var(--border); }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { transition: none !important; animation: none !important; }
+  }
+</style>
+</head>
+<body>
+<div class="workbench">
+  <header class="file-strip" aria-label="Horizontal file workspace bar">
+    <div class="strip-left">
+      <span class="brand">fastIde</span>
+      <button class="drawer-trigger" type="button" id="drawerBtn" aria-expanded="false">☰ Crates</button>
+      <button class="file-pill" type="button" aria-selected="true">crates/git/src/lib.rs</button>
+      <button class="file-pill" type="button" aria-selected="false">crates/terminal/src/lib.rs</button>
+      <button class="file-pill" type="button" aria-selected="false">crates/app/src/main.rs</button>
+    </div>
+    <div class="strip-meta">
+      <span>branch: main</span>
+      <span class="pill-ok">cargo test: 42/42</span>
+    </div>
+  </header>
+
+  <nav class="overlay-drawer" id="overlayDrawer" aria-label="On-demand crate file tree">
+    <div style="font-size:11px;font-weight:700;color:var(--text-muted);padding:4px 10px 6px;text-transform:uppercase">Quick Jump · No Persistent Sidebar</div>
+    <button class="drawer-item" type="button">crates/git/src/lib.rs</button>
+    <button class="drawer-item" type="button">crates/workspace/src/watcher.rs</button>
+    <button class="drawer-item" type="button">crates/lsp-client/src/lib.rs</button>
+    <button class="drawer-item" type="button">crates/terminal/src/lib.rs</button>
+    <button class="drawer-item" type="button">crates/app/src/main.rs</button>
+  </nav>
+
+  <main class="towers" id="towers">
+    <section class="editor-tower" aria-label="Primary code editor">
+      <div class="editor-subbar">
+        <span>crates/git/src/lib.rs · Rust 2021</span>
+        <span>Click warning on right to jump to line 11</span>
+      </div>
+      <div class="code-view" tabindex="0">
+        <div class="line"><span class="ln">1</span><span></span><span class="code"><span class="kw">use</span> std::path::<span class="ty">Path</span>;</span></div>
+        <div class="line"><span class="ln">2</span><span></span><span class="code"><span class="kw">use</span> std::process::<span class="ty">Command</span>;</span></div>
+        <div class="line"><span class="ln">3</span><span></span><span class="code"></span></div>
+        <div class="line"><span class="ln">4</span><span class="g-add"></span><span class="code"><span class="kw">pub fn</span> <span class="fn">git_command</span>() -&gt; <span class="ty">Command</span> {</span></div>
+        <div class="line"><span class="ln">5</span><span class="g-add"></span><span class="code">    <span class="kw">let mut</span> cmd = <span class="ty">Command</span>::<span class="fn">new</span>(<span class="str">"git"</span>);</span></div>
+        <div class="line"><span class="ln">6</span><span class="g-add"></span><span class="code">    <span class="kw">#[cfg(windows)]</span></span></div>
+        <div class="line"><span class="ln">7</span><span class="g-add"></span><span class="code">    {</span></div>
+        <div class="line"><span class="ln">8</span><span class="g-add"></span><span class="code">        <span class="kw">use</span> std::os::windows::process::<span class="ty">CommandExt</span>;</span></div>
+        <div class="line"><span class="ln">9</span><span class="g-add"></span><span class="code">        cmd.<span class="fn">creation_flags</span>(<span class="str">0x0800_0000</span>);</span></div>
+        <div class="line"><span class="ln">10</span><span class="g-add"></span><span class="code">    }</span></div>
+        <div class="line" id="line11"><span class="ln">11</span><span></span><span class="code">    cmd <span class="cm">// warning: consider setting current_dir via helper</span></span></div>
+        <div class="line"><span class="ln">12</span><span></span><span class="code">}</span></div>
+        <div class="line"><span class="ln">13</span><span></span><span class="code"></span></div>
+        <div class="line"><span class="ln">14</span><span></span><span class="code"><span class="kw">pub fn</span> <span class="fn">show_head_file</span>(repo: &amp;<span class="ty">Path</span>, rel: &amp;<span class="ty">str</span>) -&gt; anyhow::<span class="ty">Result</span>&lt;<span class="ty">String</span>&gt; {</span></div>
+        <div class="line"><span class="ln">15</span><span></span><span class="code">    <span class="kw">let</span> normalized = rel.<span class="fn">replace</span>(<span class="str">'\\'</span>, <span class="str">"/"</span>);</span></div>
+        <div class="line"><span class="ln">16</span><span></span><span class="code">    <span class="kw">let</span> out = <span class="fn">git_command</span>()</span></div>
+        <div class="line"><span class="ln">17</span><span></span><span class="code">        .<span class="fn">current_dir</span>(repo)</span></div>
+        <div class="line"><span class="ln">18</span><span></span><span class="code">        .<span class="fn">args</span>([<span class="str">"show"</span>, &amp;<span class="fn">format!</span>(<span class="str">"HEAD:{normalized}"</span>)])</span></div>
+        <div class="line"><span class="ln">19</span><span></span><span class="code">        .<span class="fn">output</span>()?;</span></div>
+        <div class="line"><span class="ln">20</span><span></span><span class="code">    <span class="ty">Ok</span>(<span class="ty">String</span>::<span class="fn">from_utf8_lossy</span>(&amp;out.stdout).<span class="fn">into_owned</span>())</span></div>
+        <div class="line"><span class="ln">21</span><span></span><span class="code">}</span></div>
+      </div>
+    </section>
+
+    <aside class="terminal-tower" aria-label="Full-height diagnostics and terminal tower">
+      <section class="tower-section" aria-label="Structured diagnostics feed">
+        <div class="section-head">
+          <span>Cargo &amp; Diagnostics Feed</span>
+          <span>1 warning · 42 passed</span>
+        </div>
+        <div class="feed-list">
+          <button class="diag-card" type="button" id="jumpWarn">
+            <div class="diag-top"><span class="tag-warn">WARN · clippy::must_use_candidate</span><span>git/lib.rs:11</span></div>
+            <div class="diag-msg">Click to highlight line 11 in left editor tower.</div>
+          </button>
+          <div class="diag-card">
+            <div class="diag-top"><span class="tag-pass">PASS · fastide-git</span><span>18 tests · 0.31s</span></div>
+            <div class="diag-msg">All Windows CREATE_NO_WINDOW &amp; HEAD path tests green.</div>
+          </div>
+          <div class="diag-card">
+            <div class="diag-top"><span class="tag-pass">PASS · fastide-workspace</span><span>24 tests · 0.44s</span></div>
+            <div class="diag-msg">Watcher filter ignores .git, target, node_modules.</div>
+          </div>
+        </div>
+      </section>
+
+      <section class="tower-section" aria-label="Full-height PTY terminal">
+        <div class="section-head">
+          <span>Integrated PTY · zsh</span>
+          <span>8ms adaptive poll</span>
+        </div>
+        <div class="pty-scroll">
+          <div class="pty-block">
+            <div class="pty-cmd">$ cargo test --workspace</div>
+            <div class="pty-out">   Compiling fastide-git v0.4.2
+    Finished `test` profile in 1.12s
+     Running unittests src/lib.rs
+<span class="pty-dim">test result: ok. 42 passed; 0 failed; 0 ignored</span></div>
+          </div>
+          <div class="pty-block">
+            <div class="pty-cmd">$ git status -sb</div>
+            <div class="pty-out">## main...origin/main
+ M crates/git/src/lib.rs
+ M crates/workspace/src/watcher.rs</div>
+          </div>
+        </div>
+      </section>
+    </aside>
+  </main>
+
+  <nav class="action-dock" aria-label="Twin-tower split layout presets">
+    <button class="dock-btn" type="button" data-split="60,40" aria-pressed="true">60/40 Twin</button>
+    <button class="dock-btn" type="button" data-split="50,50" aria-pressed="false">50/50 Even</button>
+    <button class="dock-btn" type="button" data-split="78,22" aria-pressed="false">Code 78%</button>
+    <button class="dock-btn" type="button" data-split="32,68" aria-pressed="false">Terminal 68%</button>
+  </nav>
+</div>
+
+<script>
+  const root = document.documentElement;
+  document.querySelectorAll("[data-split]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const [l, r] = btn.dataset.split.split(",");
+      root.style.setProperty("--split-left", `${l}%`);
+      root.style.setProperty("--split-right", `${r}%`);
+      document.querySelectorAll("[data-split]").forEach(b => b.setAttribute("aria-pressed", String(b === btn)));
+    });
+  });
+
+  const drawer = document.getElementById("overlayDrawer");
+  const drawerBtn = document.getElementById("drawerBtn");
+  drawerBtn.addEventListener("click", () => {
+    const open = drawer.classList.toggle("open");
+    drawerBtn.setAttribute("aria-expanded", String(open));
+  });
+
+  document.getElementById("jumpWarn").addEventListener("click", () => {
+    const ln = document.getElementById("line11");
+    ln.classList.toggle("jump-hl");
+    ln.scrollIntoView({ block: "center" });
+  });
+</script>
+</body>
+</html>

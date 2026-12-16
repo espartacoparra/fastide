@@ -190,13 +190,19 @@ impl Workbench {
             Some(style) => {
                 self.ui_style_before_preview = None;
                 self.theme_before_preview = None;
+                self.layout_before_preview = None;
                 self.close_palette(window, cx);
                 self.persist_ui_style(style);
-                // Persist the style's matching built-in theme as `workbench.colorTheme`.
+                // Apply the style's paired structural layout and built-in color theme.
+                self.apply_layout_preset(style.recommended_layout(), cx);
                 if let Some(theme) = Theme::find_by_name(style.default_theme_name()) {
                     self.commit_theme(theme, cx);
                 }
-                self.notice = Some(format!("UI style: {}", style.name()));
+                self.notice = Some(format!(
+                    "UI style: {} ({})",
+                    style.name(),
+                    style.recommended_layout().short_label()
+                ));
                 cx.notify();
             }
             None => self.close_palette(window, cx),
@@ -268,7 +274,12 @@ impl Workbench {
                 .unwrap_or(0)
         } else if mode == PaletteMode::UiStylePicker {
             self.theme_before_preview = Some(self.theme.clone());
-            self.layout_before_preview = None;
+            self.layout_before_preview = Some((
+                self.layout,
+                self.left_open,
+                self.right_open,
+                self.terminal_open,
+            ));
             self.ui_style_before_preview = Some(self.ui_style);
             UiStyle::ALL
                 .iter()
@@ -315,7 +326,12 @@ impl Workbench {
         self.palette_query_is_dir = false;
         self.palette_folder_gen = self.palette_folder_gen.wrapping_add(1);
         self.theme_before_preview = Some(self.theme.clone());
-        self.layout_before_preview = None;
+        self.layout_before_preview = Some((
+            self.layout,
+            self.left_open,
+            self.right_open,
+            self.terminal_open,
+        ));
         self.ui_style_before_preview = Some(self.ui_style);
         self.palette_selected = UiStyle::ALL
             .iter()
@@ -445,9 +461,18 @@ impl Workbench {
         }
     }
 
-    /// Previews a UI style together with its matching built-in color theme.
+    /// Previews a UI style together with its paired structural layout and built-in color theme.
     fn preview_ui_style(&mut self, style: UiStyle, cx: &mut Context<Self>) {
         self.ui_style = style;
+        let recommended = style.recommended_layout();
+        self.layout = LayoutConfig::from_preset(recommended);
+        if matches!(
+            self.layout.terminal,
+            super::layout::TerminalSlot::Top | super::layout::TerminalSlot::Right
+        ) {
+            self.terminal_open = true;
+        }
+        self.sync_layout_visibility();
         if let Some(theme) = Theme::find_by_name(style.default_theme_name()) {
             self.apply_theme(theme, cx);
         }

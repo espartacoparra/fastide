@@ -35,6 +35,7 @@ impl PanelSlot {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TerminalSlot {
+    Top,
     Bottom,
     Right,
     Hidden,
@@ -43,6 +44,7 @@ pub(super) enum TerminalSlot {
 impl TerminalSlot {
     pub(super) fn as_str(self) -> &'static str {
         match self {
+            TerminalSlot::Top => "top",
             TerminalSlot::Bottom => "bottom",
             TerminalSlot::Right => "right",
             TerminalSlot::Hidden => "hidden",
@@ -51,6 +53,7 @@ impl TerminalSlot {
 
     pub(super) fn parse(s: &str) -> Option<Self> {
         match s.trim() {
+            "top" => Some(TerminalSlot::Top),
             "bottom" => Some(TerminalSlot::Bottom),
             "right" => Some(TerminalSlot::Right),
             "hidden" => Some(TerminalSlot::Hidden),
@@ -60,22 +63,32 @@ impl TerminalSlot {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum LayoutPreset {
+pub(crate) enum LayoutPreset {
     Classic,
     VsCode,
     Focus,
     RightHand,
     Minimal,
+    CommandFirst,
+    TwinTower,
+    FocusCenter,
+    RightCockpit,
+    BottomDeck,
     Custom,
 }
 
 impl LayoutPreset {
-    pub(super) const SELECTABLE: [LayoutPreset; 5] = [
+    pub(super) const SELECTABLE: [LayoutPreset; 10] = [
         LayoutPreset::Classic,
         LayoutPreset::VsCode,
         LayoutPreset::Focus,
         LayoutPreset::RightHand,
         LayoutPreset::Minimal,
+        LayoutPreset::CommandFirst,
+        LayoutPreset::TwinTower,
+        LayoutPreset::FocusCenter,
+        LayoutPreset::RightCockpit,
+        LayoutPreset::BottomDeck,
     ];
 
     pub(super) fn label(self) -> &'static str {
@@ -85,6 +98,21 @@ impl LayoutPreset {
             LayoutPreset::Focus => "Focus (Explorer Left · Minimal Chrome)",
             LayoutPreset::RightHand => "Right-Handed (Git Left · Explorer Right · Terminal Bottom)",
             LayoutPreset::Minimal => "Minimal (Editor Only)",
+            LayoutPreset::CommandFirst => {
+                "Command-First Inverted (Top Terminal Ribbon · Explorer Right · Floating Pill)"
+            }
+            LayoutPreset::TwinTower => {
+                "Twin-Tower (Full-Height Right Terminal · Floating Split Dock)"
+            }
+            LayoutPreset::FocusCenter => {
+                "Focus Center (Centered Editor Column · Floating Status Pill)"
+            }
+            LayoutPreset::RightCockpit => {
+                "Right Cockpit (Left-Flush Editor · Explorer Right · Terminal Bottom)"
+            }
+            LayoutPreset::BottomDeck => {
+                "Bottom Command Deck (Full-Width Editor · Explorer Left · Terminal Bottom)"
+            }
             LayoutPreset::Custom => "Custom",
         }
     }
@@ -96,6 +124,11 @@ impl LayoutPreset {
             LayoutPreset::Focus => "Focus",
             LayoutPreset::RightHand => "Right-Handed",
             LayoutPreset::Minimal => "Minimal",
+            LayoutPreset::CommandFirst => "Command-First",
+            LayoutPreset::TwinTower => "Twin-Tower",
+            LayoutPreset::FocusCenter => "Focus Center",
+            LayoutPreset::RightCockpit => "Right Cockpit",
+            LayoutPreset::BottomDeck => "Bottom Deck",
             LayoutPreset::Custom => "Custom",
         }
     }
@@ -109,6 +142,9 @@ pub(super) struct LayoutConfig {
     pub(super) terminal: TerminalSlot,
     pub(super) activity_bar: bool,
     pub(super) status_bar: bool,
+    pub(super) centered_editor: bool,
+    pub(super) floating_status_pill: bool,
+    pub(super) floating_split_dock: bool,
 }
 
 impl Default for LayoutConfig {
@@ -127,6 +163,9 @@ impl LayoutConfig {
                 terminal: TerminalSlot::Bottom,
                 activity_bar: true,
                 status_bar: true,
+                centered_editor: false,
+                floating_status_pill: false,
+                floating_split_dock: false,
             },
             LayoutPreset::VsCode => Self {
                 preset,
@@ -135,6 +174,9 @@ impl LayoutConfig {
                 terminal: TerminalSlot::Bottom,
                 activity_bar: true,
                 status_bar: true,
+                centered_editor: false,
+                floating_status_pill: false,
+                floating_split_dock: false,
             },
             LayoutPreset::Focus => Self {
                 preset,
@@ -143,6 +185,9 @@ impl LayoutConfig {
                 terminal: TerminalSlot::Hidden,
                 activity_bar: false,
                 status_bar: true,
+                centered_editor: false,
+                floating_status_pill: false,
+                floating_split_dock: false,
             },
             LayoutPreset::RightHand => Self {
                 preset,
@@ -151,6 +196,9 @@ impl LayoutConfig {
                 terminal: TerminalSlot::Bottom,
                 activity_bar: true,
                 status_bar: true,
+                centered_editor: false,
+                floating_status_pill: false,
+                floating_split_dock: false,
             },
             LayoutPreset::Minimal => Self {
                 preset,
@@ -159,6 +207,64 @@ impl LayoutConfig {
                 terminal: TerminalSlot::Hidden,
                 activity_bar: false,
                 status_bar: false,
+                centered_editor: false,
+                floating_status_pill: true,
+                floating_split_dock: false,
+            },
+            LayoutPreset::CommandFirst => Self {
+                preset,
+                explorer: PanelSlot::Right,
+                git: PanelSlot::Hidden,
+                terminal: TerminalSlot::Top,
+                activity_bar: false,
+                status_bar: false,
+                centered_editor: false,
+                floating_status_pill: true,
+                floating_split_dock: false,
+            },
+            LayoutPreset::TwinTower => Self {
+                preset,
+                explorer: PanelSlot::Hidden,
+                git: PanelSlot::Hidden,
+                terminal: TerminalSlot::Right,
+                activity_bar: false,
+                status_bar: false,
+                centered_editor: false,
+                floating_status_pill: true,
+                floating_split_dock: true,
+            },
+            LayoutPreset::FocusCenter => Self {
+                preset,
+                explorer: PanelSlot::Hidden,
+                git: PanelSlot::Hidden,
+                terminal: TerminalSlot::Hidden,
+                activity_bar: false,
+                status_bar: false,
+                centered_editor: true,
+                floating_status_pill: true,
+                floating_split_dock: false,
+            },
+            LayoutPreset::RightCockpit => Self {
+                preset,
+                explorer: PanelSlot::Right,
+                git: PanelSlot::Hidden,
+                terminal: TerminalSlot::Bottom,
+                activity_bar: false,
+                status_bar: true,
+                centered_editor: false,
+                floating_status_pill: false,
+                floating_split_dock: false,
+            },
+            LayoutPreset::BottomDeck => Self {
+                preset,
+                explorer: PanelSlot::Left,
+                git: PanelSlot::Hidden,
+                terminal: TerminalSlot::Bottom,
+                activity_bar: false,
+                status_bar: true,
+                centered_editor: false,
+                floating_status_pill: false,
+                floating_split_dock: false,
             },
             LayoutPreset::Custom => Self::from_preset(LayoutPreset::Classic),
         }
@@ -168,6 +274,12 @@ impl LayoutConfig {
 impl Workbench {
     pub(super) fn apply_layout_preset(&mut self, preset: LayoutPreset, cx: &mut Context<Self>) {
         self.layout = LayoutConfig::from_preset(preset);
+        if matches!(
+            self.layout.terminal,
+            TerminalSlot::Top | TerminalSlot::Right
+        ) {
+            self.terminal_open = true;
+        }
         self.sync_layout_visibility();
         self.save_session(cx);
         self.notice = Some(format!("Layout: {}", preset.short_label()));
@@ -279,6 +391,7 @@ impl Workbench {
 
         let mut term_btns = div().flex().items_center().gap(px(6.0));
         for (idx, (slot, lbl)) in [
+            (TerminalSlot::Top, "Top"),
             (TerminalSlot::Bottom, "Bottom"),
             (TerminalSlot::Right, "Right"),
             (TerminalSlot::Hidden, "Hidden"),
@@ -472,6 +585,24 @@ impl Workbench {
                                 "layout-sb",
                                 cfg.status_bar,
                                 |wb, v| wb.layout.status_bar = v,
+                            ))
+                            .child(toggle_row(
+                                "Centered Editor",
+                                "layout-center",
+                                cfg.centered_editor,
+                                |wb, v| wb.layout.centered_editor = v,
+                            ))
+                            .child(toggle_row(
+                                "Floating Status Pill",
+                                "layout-pill",
+                                cfg.floating_status_pill,
+                                |wb, v| wb.layout.floating_status_pill = v,
+                            ))
+                            .child(toggle_row(
+                                "Floating Split Dock",
+                                "layout-dock",
+                                cfg.floating_split_dock,
+                                |wb, v| wb.layout.floating_split_dock = v,
                             )),
                     )
                     .child(
@@ -521,6 +652,19 @@ mod tests {
         assert_eq!(minimal.git, PanelSlot::Hidden);
         assert!(!minimal.activity_bar);
         assert!(!minimal.status_bar);
+        let cf = LayoutConfig::from_preset(LayoutPreset::CommandFirst);
+        assert_eq!(cf.explorer, PanelSlot::Right);
+        assert_eq!(cf.terminal, TerminalSlot::Top);
+        assert!(cf.floating_status_pill);
+        assert!(!cf.status_bar);
+
+        let tt = LayoutConfig::from_preset(LayoutPreset::TwinTower);
+        assert_eq!(tt.terminal, TerminalSlot::Right);
+        assert!(tt.floating_split_dock);
+
+        let fc = LayoutConfig::from_preset(LayoutPreset::FocusCenter);
+        assert!(fc.centered_editor);
+        assert!(fc.floating_status_pill);
     }
 
     #[test]
@@ -529,6 +673,7 @@ mod tests {
             assert_eq!(PanelSlot::parse(s.as_str()), Some(s));
         }
         for s in [
+            TerminalSlot::Top,
             TerminalSlot::Bottom,
             TerminalSlot::Right,
             TerminalSlot::Hidden,

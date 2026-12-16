@@ -106,7 +106,7 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.find_matches.is_empty() {
+        if self.read_only || self.find_matches.is_empty() {
             return;
         }
         let range = self.find_matches[self.find_index % self.find_matches.len()].clone();
@@ -128,7 +128,7 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.find_matches.is_empty() {
+        if self.read_only || self.find_matches.is_empty() {
             return;
         }
         self.buffer.begin_group();

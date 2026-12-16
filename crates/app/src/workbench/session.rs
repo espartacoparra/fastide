@@ -74,6 +74,18 @@ impl SessionState {
             self.layout.activity_bar
         ));
         out.push_str(&format!("layout_status_bar={}\n", self.layout.status_bar));
+        out.push_str(&format!(
+            "layout_centered_editor={}\n",
+            self.layout.centered_editor
+        ));
+        out.push_str(&format!(
+            "layout_floating_status_pill={}\n",
+            self.layout.floating_status_pill
+        ));
+        out.push_str(&format!(
+            "layout_floating_split_dock={}\n",
+            self.layout.floating_split_dock
+        ));
         out.push_str(&format!("active_tab={}\n", self.active_tab));
         out.push_str(&format!("left_open={}\n", self.left_open));
         out.push_str(&format!("right_open={}\n", self.right_open));
@@ -140,6 +152,21 @@ impl SessionState {
                 "layout_status_bar" => {
                     if let Ok(b) = v.parse() {
                         state.layout.status_bar = b;
+                    }
+                }
+                "layout_centered_editor" => {
+                    if let Ok(b) = v.parse() {
+                        state.layout.centered_editor = b;
+                    }
+                }
+                "layout_floating_status_pill" => {
+                    if let Ok(b) = v.parse() {
+                        state.layout.floating_status_pill = b;
+                    }
+                }
+                "layout_floating_split_dock" => {
+                    if let Ok(b) = v.parse() {
+                        state.layout.floating_split_dock = b;
                     }
                 }
                 "active_tab" => {
@@ -225,9 +252,12 @@ mod tests {
                 preset: LayoutPreset::Custom,
                 explorer: PanelSlot::Right,
                 git: PanelSlot::Left,
-                terminal: TerminalSlot::Bottom,
+                terminal: TerminalSlot::Top,
                 activity_bar: true,
-                status_bar: true,
+                status_bar: false,
+                centered_editor: true,
+                floating_status_pill: true,
+                floating_split_dock: true,
             },
             tabs: vec![
                 PathBuf::from("/home/dev/project/src/main.rs"),

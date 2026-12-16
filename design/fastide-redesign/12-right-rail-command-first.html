@@ -1,0 +1,809 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>fastIde — 12 Command-First Inverted (Right Explorer + Top Terminal Ribbon)</title>
+<style>
+  :root {
+    --bg-base: #111318;
+    --bg-surface: #171a21;
+    --bg-elevated: #1e222c;
+    --bg-hover: #252b38;
+    --border: #262b36;
+    --border-strong: #343b4a;
+    --text-primary: #e8eaf0;
+    --text-secondary: #9aa3b2;
+    --text-muted: #6f7888;
+    --accent: #38bdf8;
+    --accent-soft: rgba(56, 189, 248, 0.14);
+    --amber: #f59e0b;
+    --emerald: #34d399;
+    --rose: #fb7185;
+    --violet: #a78bfa;
+    --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    --font-mono: "JetBrains Mono", "Cascadia Code", "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace;
+    --ribbon-h: 156px;
+    --dock-w: 304px;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  html, body {
+    height: 100%;
+    background: var(--bg-base);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    font-size: 13px;
+    line-height: 1.5;
+    overflow: hidden;
+  }
+
+  button, input {
+    font: inherit;
+    color: inherit;
+    background: none;
+    border: none;
+  }
+
+  button { cursor: pointer; }
+
+  :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  .app {
+    display: grid;
+    grid-template-rows: 38px auto 1fr;
+    height: 100vh;
+    width: 100vw;
+  }
+
+  /* Title & Command Strip */
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 14px;
+    background: var(--bg-surface);
+    border-bottom: 1px solid var(--border);
+    gap: 12px;
+  }
+
+  .brand-group {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .brand-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 3px;
+    background: var(--accent);
+    box-shadow: 0 0 12px rgba(56, 189, 248, 0.45);
+  }
+
+  .brand-name {
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    font-size: 13px;
+  }
+
+  .workspace-badge {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-secondary);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border);
+    padding: 2px 8px;
+    border-radius: 999px;
+  }
+
+  .quick-chips {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 6px;
+    font-size: 12px;
+    color: var(--text-secondary);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border);
+    transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+  }
+
+  .chip:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+    border-color: var(--border-strong);
+  }
+
+  .chip[aria-pressed="true"] {
+    background: var(--accent-soft);
+    color: var(--accent);
+    border-color: rgba(56, 189, 248, 0.45);
+  }
+
+  .chip-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--emerald);
+  }
+
+  .ribbon-controls {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    background: var(--bg-base);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 2px;
+  }
+
+  .seg-btn {
+    padding: 3px 9px;
+    border-radius: 5px;
+    font-size: 11.5px;
+    color: var(--text-secondary);
+  }
+
+  .seg-btn:hover { color: var(--text-primary); }
+
+  .seg-btn[aria-pressed="true"] {
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+    border: 1px solid var(--border-strong);
+  }
+
+  /* Top-Docked Collapsible Terminal Ribbon */
+  .top-ribbon {
+    background: #0d1016;
+    border-bottom: 1px solid var(--border);
+    height: var(--ribbon-h);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    transition: height 150ms ease;
+  }
+
+  .top-ribbon.compact { height: 34px; }
+  .top-ribbon.expanded { height: 272px; }
+  .app.zen .top-ribbon { height: 0; border-bottom: none; }
+
+  .ribbon-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 14px;
+    background: rgba(23, 26, 33, 0.85);
+    border-bottom: 1px solid var(--border);
+    min-height: 34px;
+    gap: 10px;
+  }
+
+  .ribbon-title {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--text-secondary);
+  }
+
+  .status-pass {
+    color: var(--emerald);
+    font-weight: 600;
+  }
+
+  .ribbon-body {
+    flex: 1;
+    overflow-y: auto;
+    padding: 10px 14px;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+    font-family: var(--font-mono);
+    font-size: 12px;
+  }
+
+  .cmd-block {
+    background: var(--bg-surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 11px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .cmd-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 11.5px;
+    color: var(--text-secondary);
+  }
+
+  .cmd-line { color: var(--accent); font-weight: 600; }
+  .cmd-meta { color: var(--emerald); font-size: 11px; }
+  .cmd-out { color: var(--text-primary); white-space: pre-wrap; line-height: 1.45; }
+  .cmd-dim { color: var(--text-secondary); }
+
+  /* Main Area: Left Flush Editor + Right Dock */
+  .workspace-body {
+    display: grid;
+    grid-template-columns: 1fr var(--dock-w);
+    min-height: 0;
+    position: relative;
+  }
+
+  .app.zen .workspace-body {
+    grid-template-columns: 1fr 0px;
+  }
+
+  /* Left-Flush Editor */
+  .editor-pane {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    background: var(--bg-base);
+    position: relative;
+  }
+
+  .editor-tabs {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    padding: 6px 12px 0;
+    background: var(--bg-surface);
+    border-bottom: 1px solid var(--border);
+  }
+
+  .tab-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 7px 12px;
+    font-size: 12.5px;
+    color: var(--text-secondary);
+    border-radius: 7px 7px 0 0;
+    border: 1px solid transparent;
+    border-bottom: none;
+    position: relative;
+    top: 1px;
+  }
+
+  .tab-btn:hover { color: var(--text-primary); background: rgba(255,255,255,0.03); }
+
+  .tab-btn[aria-selected="true"] {
+    background: var(--bg-base);
+    color: var(--text-primary);
+    border-color: var(--border);
+    font-weight: 500;
+  }
+
+  .tab-mod {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--amber);
+  }
+
+  .breadcrumb {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 16px;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    border-bottom: 1px solid rgba(38, 43, 54, 0.65);
+  }
+
+  .anchor-note {
+    font-family: var(--font-sans);
+    font-size: 11px;
+    color: var(--accent);
+    background: var(--accent-soft);
+    padding: 2px 8px;
+    border-radius: 999px;
+  }
+
+  .code-scroll {
+    flex: 1;
+    overflow: auto;
+    padding: 14px 0 56px;
+    font-family: var(--font-mono);
+    font-size: 13px;
+    line-height: 1.65;
+  }
+
+  .code-row {
+    display: grid;
+    grid-template-columns: 54px 12px 1fr;
+    padding: 0 20px 0 0;
+  }
+
+  .code-row.active-line {
+    background: rgba(56, 189, 248, 0.08);
+  }
+
+  .ln {
+    text-align: right;
+    padding-right: 12px;
+    color: var(--text-muted);
+    user-select: none;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .gutter {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .gutter-add { width: 3px; height: 100%; background: var(--emerald); border-radius: 2px; }
+  .gutter-mod { width: 3px; height: 100%; background: var(--amber); border-radius: 2px; }
+
+  .code-text { white-space: pre; color: var(--text-primary); }
+  .kw { color: #c084fc; }
+  .fn { color: #60a5fa; }
+  .ty { color: #38bdf8; }
+  .str { color: #86efac; }
+  .cm { color: #7e889b; font-style: italic; }
+  .num { color: #fbbf24; }
+  .mac { color: #f472b6; }
+
+  /* Floating Status Pill (replaces full-width status bar) */
+  .floating-status {
+    position: absolute;
+    right: 16px;
+    bottom: 14px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 6px 12px;
+    background: rgba(23, 26, 33, 0.94);
+    border: 1px solid var(--border-strong);
+    border-radius: 999px;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    z-index: 5;
+  }
+
+  .floating-status strong { color: var(--text-primary); font-weight: 600; }
+  .pill-sep { color: var(--border-strong); }
+
+  .zen-pill-btn {
+    font-family: var(--font-sans);
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--accent);
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--accent-soft);
+  }
+
+  /* Right-Side Navigation & Context Dock */
+  .right-dock {
+    background: var(--bg-surface);
+    border-left: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  .app.zen .right-dock { border-left: none; }
+
+  .dock-tabs {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    padding: 6px;
+    gap: 4px;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .dock-tab {
+    padding: 6px 8px;
+    border-radius: 6px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-secondary);
+    text-align: center;
+  }
+
+  .dock-tab:hover { background: var(--bg-elevated); color: var(--text-primary); }
+
+  .dock-tab[aria-selected="true"] {
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+    border: 1px solid var(--border-strong);
+  }
+
+  .dock-content {
+    flex: 1;
+    overflow-y: auto;
+    padding: 10px 10px 18px;
+  }
+
+  .dock-section-label {
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-muted);
+    padding: 6px 8px 4px;
+  }
+
+  .tree-item {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 8px;
+    border-radius: 6px;
+    font-size: 12.5px;
+    color: var(--text-secondary);
+    text-align: left;
+  }
+
+  .tree-item:hover { background: var(--bg-elevated); color: var(--text-primary); }
+  .tree-item.active { background: var(--accent-soft); color: var(--text-primary); font-weight: 500; }
+
+  .tree-left { display: flex; align-items: center; gap: 7px; min-width: 0; }
+  .tree-path { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .badge-m { font-family: var(--font-mono); font-size: 11px; color: var(--amber); font-weight: 700; }
+  .badge-a { font-family: var(--font-mono); font-size: 11px; color: var(--emerald); font-weight: 700; }
+
+  .git-card {
+    background: var(--bg-elevated);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px;
+    margin-bottom: 8px;
+  }
+
+  .git-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+  }
+
+  .stat-add { color: var(--emerald); }
+  .stat-del { color: var(--rose); }
+
+  .stage-btn {
+    margin-top: 8px;
+    font-size: 11.5px;
+    padding: 4px 9px;
+    border-radius: 5px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    border: 1px solid rgba(56, 189, 248, 0.35);
+  }
+
+  .outline-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 8px;
+    border-radius: 6px;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: var(--text-primary);
+  }
+
+  .outline-row:hover { background: var(--bg-elevated); }
+  .sym-kind { font-size: 10.5px; color: var(--accent); margin-right: 6px; }
+  .sym-ln { color: var(--text-muted); font-size: 11px; }
+
+  @media (max-width: 900px) {
+    html, body { overflow: auto; }
+    .app { height: auto; min-height: 100vh; }
+    .workspace-body { grid-template-columns: 1fr; }
+    .right-dock { border-left: none; border-top: 1px solid var(--border); max-height: 320px; }
+    .ribbon-body { grid-template-columns: 1fr; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { transition: none !important; animation: none !important; }
+  }
+</style>
+</head>
+<body>
+<div class="app" id="app">
+  <header class="topbar" aria-label="Workspace command header">
+    <div class="brand-group">
+      <span class="brand-dot" aria-hidden="true"></span>
+      <span class="brand-name">fastIde</span>
+      <span class="workspace-badge">fastide · feat/win-watcher</span>
+    </div>
+
+    <div class="quick-chips" role="group" aria-label="Quick cargo actions">
+      <button class="chip" type="button" data-cmd="check"><span class="chip-dot" aria-hidden="true"></span>cargo check</button>
+      <button class="chip" type="button" data-cmd="test">cargo test -p fastide-git</button>
+      <button class="chip" type="button" data-cmd="run">Run fastide</button>
+    </div>
+
+    <div class="ribbon-controls" role="group" aria-label="Top terminal ribbon height">
+      <button class="seg-btn" type="button" data-ribbon="compact" aria-pressed="false">Compact</button>
+      <button class="seg-btn" type="button" data-ribbon="standard" aria-pressed="true">Top Drawer</button>
+      <button class="seg-btn" type="button" data-ribbon="expanded" aria-pressed="false">Expanded</button>
+    </div>
+  </header>
+
+  <section class="top-ribbon" id="topRibbon" aria-label="Top docked terminal and build ribbon">
+    <div class="ribbon-header">
+      <div class="ribbon-title">
+        <strong>TOP TERMINAL RIBBON</strong>
+        <span>pwsh · /home/dev/fastIde</span>
+        <span class="status-pass" id="ribbonSummary">● 18 tests passed in 0.42s</span>
+      </div>
+      <span style="font-size:11px;color:var(--text-muted)">Zero left sidebar — code stays anchored left</span>
+    </div>
+    <div class="ribbon-body" id="ribbonBody">
+      <article class="cmd-block">
+        <div class="cmd-head">
+          <span class="cmd-line">$ cargo check --workspace</span>
+          <span class="cmd-meta">exit 0 · 0.61s</span>
+        </div>
+        <div class="cmd-out">    Checking fastide-workspace v0.4.2
+    Checking fastide-git v0.4.2
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.61s</div>
+      </article>
+      <article class="cmd-block">
+        <div class="cmd-head">
+          <span class="cmd-line">$ cargo test -p fastide-git -- --nocapture</span>
+          <span class="cmd-meta">18 passed · 0 failed</span>
+        </div>
+        <div class="cmd-out">test subprocess::create_no_window_flag ... ok
+test uri::strips_verbatim_windows_prefix ... ok
+<span class="cmd-dim">test result: ok. 18 passed; 0 failed; 0 ignored</span></div>
+      </article>
+    </div>
+  </section>
+
+  <div class="workspace-body">
+    <main class="editor-pane" aria-label="Primary code editor">
+      <div class="editor-tabs" role="tablist" aria-label="Open files">
+        <button class="tab-btn" role="tab" aria-selected="true" data-file="watcher">
+          <span>watcher.rs</span><span class="tab-mod" title="Modified"></span>
+        </button>
+        <button class="tab-btn" role="tab" aria-selected="false" data-file="git">
+          <span>git/lib.rs</span><span class="tab-mod" title="Modified"></span>
+        </button>
+        <button class="tab-btn" role="tab" aria-selected="false" data-file="main">
+          <span>app/main.rs</span>
+        </button>
+      </div>
+
+      <div class="breadcrumb">
+        <span id="breadcrumbText">crates / workspace / src / watcher.rs › watch_workspace_root</span>
+        <span class="anchor-note">Left-edge anchored editor</span>
+      </div>
+
+      <div class="code-scroll" id="codeContainer" tabindex="0" aria-label="Code editor buffer"></div>
+
+      <div class="floating-status" role="status" aria-live="polite">
+        <span><strong>feat/win-watcher</strong></span>
+        <span class="pill-sep">|</span>
+        <span>rust-analyzer: ready</span>
+        <span class="pill-sep">|</span>
+        <span>UTF-8 · LF</span>
+        <span class="pill-sep">|</span>
+        <span id="cursorPos">Ln 14, Col 22</span>
+        <button class="zen-pill-btn" type="button" id="zenToggle" aria-pressed="false">Zen Code</button>
+      </div>
+    </main>
+
+    <aside class="right-dock" aria-label="Right navigation and context dock">
+      <div class="dock-tabs" role="tablist" aria-label="Right dock views">
+        <button class="dock-tab" role="tab" aria-selected="true" data-dock="files">Files</button>
+        <button class="dock-tab" role="tab" aria-selected="false" data-dock="git">Git (3)</button>
+        <button class="dock-tab" role="tab" aria-selected="false" data-dock="outline">Outline</button>
+      </div>
+      <div class="dock-content" id="dockContent"></div>
+    </aside>
+  </div>
+</div>
+
+<script>
+  const FILES = {
+    watcher: {
+      breadcrumb: "crates / workspace / src / watcher.rs › watch_workspace_root",
+      cursor: "Ln 14, Col 22",
+      lines: [
+        { n: 1, g: "", html: `<span class="kw">use</span> notify::{<span class="ty">RecommendedWatcher</span>, <span class="ty">RecursiveMode</span>, <span class="ty">Watcher</span>};` },
+        { n: 2, g: "", html: `<span class="kw">use</span> std::path::<span class="ty">Path</span>;` },
+        { n: 3, g: "", html: `` },
+        { n: 4, g: "", html: `<span class="cm">/// Single recursive watch on Windows; selective NonRecursive on Unix.</span>` },
+        { n: 5, g: "", html: `<span class="kw">pub fn</span> <span class="fn">watch_workspace_root</span>(watcher: &amp;<span class="kw">mut</span> <span class="ty">RecommendedWatcher</span>, root: &amp;<span class="ty">Path</span>) -&gt; anyhow::<span class="ty">Result</span>&lt;()&gt; {` },
+        { n: 6, g: "add", html: `    <span class="mac">#[cfg(windows)]</span>` },
+        { n: 7, g: "add", html: `    {` },
+        { n: 8, g: "add", html: `        <span class="cm">// Avoid allocating thousands of ReadDirectoryChangesW handles.</span>` },
+        { n: 9, g: "add", html: `        watcher.<span class="fn">watch</span>(root, <span class="ty">RecursiveMode</span>::Recursive)?;` },
+        { n: 10, g: "add", html: `        <span class="kw">return</span> <span class="ty">Ok</span>(());` },
+        { n: 11, g: "add", html: `    }` },
+        { n: 12, g: "", html: `` },
+        { n: 13, g: "mod", html: `    <span class="mac">#[cfg(not(windows))]</span>` },
+        { n: 14, g: "mod", active: true, html: `    <span class="fn">watch_selective_unix_dirs</span>(watcher, root)` },
+        { n: 15, g: "", html: `}` },
+        { n: 16, g: "", html: `` },
+        { n: 17, g: "", html: `<span class="kw">pub fn</span> <span class="fn">is_ignored_dir</span>(name: &amp;<span class="ty">str</span>) -&gt; <span class="ty">bool</span> {` },
+        { n: 18, g: "", html: `    <span class="mac">matches!</span>(name, <span class="str">".git"</span> | <span class="str">"target"</span> | <span class="str">"node_modules"</span> | <span class="str">".turbo"</span>)` },
+        { n: 19, g: "", html: `}` }
+      ]
+    },
+    git: {
+      breadcrumb: "crates / git / src / lib.rs › git_command",
+      cursor: "Ln 8, Col 14",
+      lines: [
+        { n: 1, g: "", html: `<span class="kw">use</span> std::process::<span class="ty">Command</span>;` },
+        { n: 2, g: "", html: `` },
+        { n: 3, g: "", html: `<span class="cm">/// Always suppress console windows on Windows GUI builds.</span>` },
+        { n: 4, g: "", html: `<span class="kw">pub fn</span> <span class="fn">git_command</span>() -&gt; <span class="ty">Command</span> {` },
+        { n: 5, g: "", html: `    <span class="kw">let mut</span> cmd = <span class="ty">Command</span>::<span class="fn">new</span>(<span class="str">"git"</span>);` },
+        { n: 6, g: "mod", html: `    <span class="mac">#[cfg(windows)]</span>` },
+        { n: 7, g: "mod", html: `    {` },
+        { n: 8, g: "mod", active: true, html: `        <span class="kw">use</span> std::os::windows::process::<span class="ty">CommandExt</span>;` },
+        { n: 9, g: "mod", html: `        <span class="kw">const</span> CREATE_NO_WINDOW: <span class="ty">u32</span> = <span class="num">0x0800_0000</span>;` },
+        { n: 10, g: "mod", html: `        cmd.<span class="fn">creation_flags</span>(CREATE_NO_WINDOW);` },
+        { n: 11, g: "mod", html: `    }` },
+        { n: 12, g: "", html: `    cmd` },
+        { n: 13, g: "", html: `}` }
+      ]
+    },
+    main: {
+      breadcrumb: "crates / app / src / main.rs › main",
+      cursor: "Ln 6, Col 5",
+      lines: [
+        { n: 1, g: "", html: `<span class="mac">#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]</span>` },
+        { n: 2, g: "", html: `` },
+        { n: 3, g: "", html: `<span class="kw">fn</span> <span class="fn">main</span>() {` },
+        { n: 4, g: "", html: `    <span class="mac">#[cfg(unix)]</span>` },
+        { n: 5, g: "", html: `    <span class="fn">spawn_detached_if_tty</span>();` },
+        { n: 6, g: "", active: true, html: `    gpui::<span class="ty">App</span>::<span class="fn">new</span>().<span class="fn">run</span>(|cx| workbench::<span class="fn">open_window</span>(cx));` },
+        { n: 7, g: "", html: `}` }
+      ]
+    }
+  };
+
+  let activeFile = "watcher";
+  let activeDock = "files";
+
+  function renderCode() {
+    const f = FILES[activeFile];
+    document.getElementById("breadcrumbText").textContent = f.breadcrumb;
+    document.getElementById("cursorPos").textContent = f.cursor;
+    document.getElementById("codeContainer").innerHTML = f.lines.map(l => `
+      <div class="code-row ${l.active ? "active-line" : ""}">
+        <span class="ln">${l.n}</span>
+        <span class="gutter">${l.g ? `<span class="gutter-${l.g}"></span>` : ""}</span>
+        <span class="code-text">${l.html || " "}</span>
+      </div>
+    `).join("");
+  }
+
+  function renderDock() {
+    const el = document.getElementById("dockContent");
+    if (activeDock === "files") {
+      el.innerHTML = `
+        <div class="dock-section-label">Workspace Crates</div>
+        <button class="tree-item ${activeFile === "watcher" ? "active" : ""}" data-open="watcher">
+          <span class="tree-left"><span>crates/workspace/src/watcher.rs</span></span><span class="badge-m">M</span>
+        </button>
+        <button class="tree-item ${activeFile === "git" ? "active" : ""}" data-open="git">
+          <span class="tree-left"><span>crates/git/src/lib.rs</span></span><span class="badge-m">M</span>
+        </button>
+        <button class="tree-item ${activeFile === "main" ? "active" : ""}" data-open="main">
+          <span class="tree-left"><span>crates/app/src/main.rs</span></span>
+        </button>
+        <button class="tree-item" data-open="watcher">
+          <span class="tree-left"><span>crates/lsp-client/src/lib.rs</span></span><span class="badge-a">A</span>
+        </button>
+        <button class="tree-item" data-open="git">
+          <span class="tree-left"><span>crates/terminal/src/lib.rs</span></span>
+        </button>
+        <div class="dock-section-label">Root</div>
+        <button class="tree-item" data-open="main">
+          <span class="tree-left"><span>Cargo.toml</span></span>
+        </button>
+      `;
+      el.querySelectorAll("[data-open]").forEach(b => {
+        b.addEventListener("click", () => selectFile(b.dataset.open));
+      });
+    } else if (activeDock === "git") {
+      el.innerHTML = `
+        <div class="dock-section-label">Working Tree (3)</div>
+        <div class="git-card">
+          <div class="git-row"><span>watcher.rs</span><span><span class="stat-add">+14</span> <span class="stat-del">-3</span></span></div>
+          <button class="stage-btn" type="button">Stage hunk</button>
+        </div>
+        <div class="git-card">
+          <div class="git-row"><span>git/lib.rs</span><span><span class="stat-add">+6</span> <span class="stat-del">-1</span></span></div>
+          <button class="stage-btn" type="button">Stage hunk</button>
+        </div>
+        <div class="git-card">
+          <div class="git-row"><span>lsp-client/lib.rs</span><span><span class="stat-add">+28</span> <span class="stat-del">-0</span></span></div>
+          <button class="stage-btn" type="button">Stage file</button>
+        </div>
+      `;
+    } else {
+      el.innerHTML = `
+        <div class="dock-section-label">Symbols in buffer</div>
+        <div class="outline-row"><span><span class="sym-kind">fn</span>watch_workspace_root</span><span class="sym-ln">:5</span></div>
+        <div class="outline-row"><span><span class="sym-kind">fn</span>watch_selective_unix_dirs</span><span class="sym-ln">:14</span></div>
+        <div class="outline-row"><span><span class="sym-kind">fn</span>is_ignored_dir</span><span class="sym-ln">:17</span></div>
+      `;
+    }
+  }
+
+  function selectFile(id) {
+    activeFile = id;
+    document.querySelectorAll(".tab-btn").forEach(t => {
+      t.setAttribute("aria-selected", String(t.dataset.file === id));
+    });
+    renderCode();
+    renderDock();
+  }
+
+  document.querySelectorAll(".tab-btn").forEach(t => {
+    t.addEventListener("click", () => selectFile(t.dataset.file));
+  });
+
+  document.querySelectorAll(".dock-tab").forEach(t => {
+    t.addEventListener("click", () => {
+      activeDock = t.dataset.dock;
+      document.querySelectorAll(".dock-tab").forEach(x => x.setAttribute("aria-selected", String(x === t)));
+      renderDock();
+    });
+  });
+
+  document.querySelectorAll("[data-ribbon]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const mode = btn.dataset.ribbon;
+      const ribbon = document.getElementById("topRibbon");
+      ribbon.classList.remove("compact", "expanded");
+      if (mode === "compact") ribbon.classList.add("compact");
+      if (mode === "expanded") ribbon.classList.add("expanded");
+      document.querySelectorAll("[data-ribbon]").forEach(b => b.setAttribute("aria-pressed", String(b === btn)));
+    });
+  });
+
+  document.getElementById("zenToggle").addEventListener("click", (e) => {
+    const app = document.getElementById("app");
+    const isZen = app.classList.toggle("zen");
+    e.currentTarget.setAttribute("aria-pressed", String(isZen));
+    e.currentTarget.textContent = isZen ? "Exit Zen" : "Zen Code";
+  });
+
+  document.querySelectorAll("[data-cmd]").forEach(chip => {
+    chip.addEventListener("click", () => {
+      const sum = document.getElementById("ribbonSummary");
+      if (chip.dataset.cmd === "check") sum.textContent = "● cargo check ok in 0.58s (0 warnings)";
+      if (chip.dataset.cmd === "test") sum.textContent = "● 18/18 fastide-git tests passed in 0.41s";
+      if (chip.dataset.cmd === "run") sum.textContent = "● fastide desktop launched (PID 48210)";
+    });
+  });
+
+  renderCode();
+  renderDock();
+</script>
+</body>
+</html>
