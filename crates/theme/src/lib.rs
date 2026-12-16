@@ -27,6 +27,71 @@ impl Rgb {
             _ => None,
         }
     }
+
+    fn channels(self) -> (f32, f32, f32) {
+        (
+            ((self.0 >> 16) & 0xff) as f32,
+            ((self.0 >> 8) & 0xff) as f32,
+            (self.0 & 0xff) as f32,
+        )
+    }
+
+    /// WCAG 2.x relative luminance in `0.0..=1.0`.
+    pub fn relative_luminance(self) -> f32 {
+        fn linear(c: f32) -> f32 {
+            let s = c / 255.0;
+            if s <= 0.03928 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        let (r, g, b) = self.channels();
+        0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+    }
+
+    /// WCAG 2.x contrast ratio between two colors, in `1.0..=21.0`.
+    pub fn contrast_ratio(self, other: Rgb) -> f32 {
+        let a = self.relative_luminance();
+        let b = other.relative_luminance();
+        let (hi, lo) = if a > b { (a, b) } else { (b, a) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    /// Linear per-channel mix: `t = 0.0` yields `self`, `t = 1.0` yields `other`.
+    /// `t` is clamped to `0.0..=1.0`.
+    pub fn blend(self, other: Rgb, t: f32) -> Rgb {
+        let t = t.clamp(0.0, 1.0);
+        let (ar, ag, ab) = self.channels();
+        let (br, bg, bb) = other.channels();
+        let mix = |a: f32, b: f32| (a + (b - a) * t).round() as u32;
+        Rgb((mix(ar, br) << 16) | (mix(ag, bg) << 8) | mix(ab, bb))
+    }
+}
+
+/// Relative luminance above which a background is treated as light; this is
+/// the crossover point where black and white text have equal contrast.
+const LIGHT_LUMINANCE_THRESHOLD: f32 = 0.179;
+
+/// Pushes `color` toward black (on light `bg`) or white (on dark `bg`) until it
+/// reaches `min` contrast against `bg`. Always terminates at the pole, which
+/// meets AA for any background.
+fn ensure_contrast(color: Rgb, bg: Rgb, min: f32) -> Rgb {
+    if color.contrast_ratio(bg) >= min {
+        return color;
+    }
+    let target = if bg.relative_luminance() > LIGHT_LUMINANCE_THRESHOLD {
+        Rgb(0x000000)
+    } else {
+        Rgb(0xffffff)
+    };
+    for step in 1..=20 {
+        let candidate = color.blend(target, step as f32 * 0.05);
+        if candidate.contrast_ratio(bg) >= min {
+            return candidate;
+        }
+    }
+    target
 }
 
 /// Resolved workbench + editor colors matching VSCode Dark+.
@@ -829,7 +894,7 @@ impl Theme {
     }
 
     pub fn tokyo_night_light() -> Self {
-        Self::from_palette(
+        let mut theme = Self::from_palette(
             "Tokyo Night Light",
             0xe1e2e7,
             0x3760bf,
@@ -843,7 +908,12 @@ impl Theme {
             0x9854f1,
             0xd5d6db,
             0x2e7de9,
-        )
+        );
+        // Darker chrome text so sidebar/status/activity labels meet WCAG AA.
+        theme.sidebar_fg = Rgb(0x2a4a8f);
+        theme.activity_bar_fg = Rgb(0x2a4a8f);
+        theme.status_bar_fg = Rgb(0x2a4a8f);
+        theme
     }
 
     pub fn catppuccin_macchiato() -> Self {
@@ -919,7 +989,7 @@ impl Theme {
     }
 
     pub fn solarized_light() -> Self {
-        Self::from_palette(
+        let mut theme = Self::from_palette(
             "Solarized Light",
             0xfdf6e3,
             0x586e75,
@@ -933,7 +1003,12 @@ impl Theme {
             0x2aa198,
             0xeee8d5,
             0x586e75,
-        )
+        );
+        // Darker chrome text so sidebar/status/activity labels meet WCAG AA.
+        theme.sidebar_fg = Rgb(0x445a61);
+        theme.activity_bar_fg = Rgb(0x445a61);
+        theme.status_bar_fg = Rgb(0x445a61);
+        theme
     }
 
     pub fn github_light() -> Self {
@@ -990,6 +1065,210 @@ impl Theme {
         )
     }
 
+    /// Layered Atelier: refined Zed/Linear dark slate with a crisp blue accent.
+    pub fn layered_atelier() -> Self {
+        Self::from_palette(
+            "Layered Atelier",
+            0x13161b,
+            0xe6ebf2,
+            0x161920,
+            0x161920,
+            0x1b1f27,
+            0x263247,
+            0x262b36,
+            0x8b93a3,
+            0x3b82f6,
+            0x1d4ed8,
+            0x161920,
+            0xe6ebf2,
+        )
+    }
+
+    /// Floating Panes: recessed obsidian canvas with an indigo accent.
+    pub fn floating_panes() -> Self {
+        Self::from_palette(
+            "Floating Panes",
+            0x11141a,
+            0xdde3ee,
+            0x14171f,
+            0x14171f,
+            0x1a1e27,
+            0x2c3160,
+            0x232836,
+            0x7d8699,
+            0x6366f1,
+            0x4f46e5,
+            0x14171f,
+            0xdde3ee,
+        )
+    }
+
+    /// Quiet Focus: calm charcoal, borderless dark with a sky accent.
+    pub fn quiet_focus() -> Self {
+        Self::from_palette(
+            "Quiet Focus",
+            0x121417,
+            0xd7dbe0,
+            0x16181c,
+            0x16181c,
+            0x1a1d21,
+            0x23303d,
+            0x1c1f23,
+            0x80868f,
+            0x38bdf8,
+            0x0284c7,
+            0x121417,
+            0xd7dbe0,
+        )
+    }
+
+    /// Frost Studio: macOS/Raycast/Warp style cool studio slate with a cyan accent.
+    pub fn frost_studio() -> Self {
+        Self::from_palette(
+            "Frost Studio",
+            0x12141a,
+            0xe2e8f0,
+            0x181b24,
+            0x181b24,
+            0x1b1f2a,
+            0x1e3a52,
+            0x252a36,
+            0x8891a4,
+            0x0ea5e9,
+            0x0369a1,
+            0x15171d,
+            0xe2e8f0,
+        )
+    }
+
+    /// Agentic Deck: Cursor/Fleet style deep obsidian with an emerald accent.
+    pub fn agentic_deck() -> Self {
+        Self::from_palette(
+            "Agentic Deck",
+            0x101218,
+            0xdfe5ec,
+            0x13161d,
+            0x13161d,
+            0x171a22,
+            0x163b33,
+            0x1e222b,
+            0x7e8798,
+            0x10b981,
+            0x059669,
+            0x13161d,
+            0xdfe5ec,
+        )
+    }
+
+    /// Cyberpunk Netrunner: Night City violet-black with hot pink and cyan neon.
+    pub fn cyberpunk_netrunner() -> Self {
+        let mut theme = Self::from_palette(
+            "Cyberpunk Netrunner",
+            0x0b0a12,
+            0xf0eaff,
+            0x100e18,
+            0x100e18,
+            0x17132a,
+            0x3a1d4d,
+            0x2a2140,
+            0x7d6f9c,
+            0xff2a6d,
+            0xff2a6d,
+            0x100e18,
+            0xfcee0a,
+        );
+        theme.tab_active_top_border = Rgb(0xff2a6d);
+        theme.activity_bar_active_border = Rgb(0x05d9e8);
+        theme
+    }
+
+    /// Orbital Future: deep space navy with a sky accent.
+    pub fn orbital_future() -> Self {
+        Self::from_palette(
+            "Orbital Future",
+            0x0a101d,
+            0xdbeaf7,
+            0x0d1526,
+            0x0d1526,
+            0x131d33,
+            0x1e3a5f,
+            0x1a2740,
+            0x6f87a8,
+            0x38bdf8,
+            0x1d4ed8,
+            0x0d1526,
+            0xe6f4ff,
+        )
+    }
+
+    /// Section 9 (Ghost in the Shell): abyssal teal-black with phosphor green.
+    pub fn section_9() -> Self {
+        Self::from_palette(
+            "Section 9 (Ghost in the Shell)",
+            0x060e12,
+            0xc8f5e0,
+            0x081217,
+            0x081217,
+            0x0c1a20,
+            0x0f3a3a,
+            0x12262c,
+            0x5c8a80,
+            0x2ee59d,
+            0xffb000,
+            0x081217,
+            0x2ee59d,
+        )
+    }
+
+    /// Marathon: stark Swiss brutalist charcoal with acid chartreuse.
+    pub fn marathon() -> Self {
+        Self::from_palette(
+            "Marathon", 0x0d0f12, 0xe8ebef, 0x111316, 0x111316, 0x171a1f, 0x2b3315, 0x2a2e35,
+            0x8c929c, 0xccff00, 0xff3b30, 0x111316, 0xf5f7fa,
+        )
+    }
+
+    /// Fallout Pip-Boy: RobCo CRT monochrome green phosphor.
+    pub fn fallout_pip_boy() -> Self {
+        Self::from_palette(
+            "Fallout Pip-Boy",
+            0x050d06,
+            0x1cff64,
+            0x08150a,
+            0x08150a,
+            0x0b1d0e,
+            0x0f3d1c,
+            0x0f3118,
+            0x13a04a,
+            0x1cff64,
+            0x0f7a35,
+            0x08150a,
+            0x1cff64,
+        )
+    }
+
+    /// Evangelion NERV: MAGI dark void with orange and red warning accents.
+    pub fn evangelion_nerv() -> Self {
+        let mut theme = Self::from_palette(
+            "Evangelion NERV",
+            0x09090c,
+            0xe6e0d6,
+            0x0e0d11,
+            0x0e0d11,
+            0x16141b,
+            0x3a1a10,
+            0x221f28,
+            0x8f8a99,
+            0xff2229,
+            0x00c853,
+            0x0e0d11,
+            0xff7300,
+        );
+        theme.tab_active_top_border = Rgb(0xff2229);
+        theme.activity_bar_active_border = Rgb(0xff7300);
+        theme
+    }
+
     pub fn all_builtin() -> Vec<Self> {
         vec![
             Self::dark_plus(),
@@ -1028,6 +1307,17 @@ impl Theme {
             Self::cyberpunk_neon(),
             Self::emerald_forest(),
             Self::crimson_ember(),
+            Self::layered_atelier(),
+            Self::floating_panes(),
+            Self::quiet_focus(),
+            Self::frost_studio(),
+            Self::agentic_deck(),
+            Self::cyberpunk_netrunner(),
+            Self::orbital_future(),
+            Self::section_9(),
+            Self::marathon(),
+            Self::fallout_pip_boy(),
+            Self::evangelion_nerv(),
         ]
     }
 
@@ -1069,6 +1359,24 @@ impl Theme {
             "cyberpunk neon" | "cyberpunk" => Some(Self::cyberpunk_neon()),
             "emerald forest" | "emerald" => Some(Self::emerald_forest()),
             "crimson ember" | "crimson" => Some(Self::crimson_ember()),
+            "layered atelier" | "layered-atelier" => Some(Self::layered_atelier()),
+            "floating panes" | "floating-panes" => Some(Self::floating_panes()),
+            "quiet focus" | "quiet-focus" => Some(Self::quiet_focus()),
+            "frost studio" | "frost-studio" => Some(Self::frost_studio()),
+            "agentic deck" | "agentic-deck" => Some(Self::agentic_deck()),
+            "cyberpunk netrunner" | "cyberpunk-netrunner" => Some(Self::cyberpunk_netrunner()),
+            "orbital future" | "orbital-future" => Some(Self::orbital_future()),
+            "section 9 (ghost in the shell)"
+            | "ghost-in-the-shell"
+            | "section 9"
+            | "ghost in the shell" => Some(Self::section_9()),
+            "marathon" | "marathon-runner" => Some(Self::marathon()),
+            "fallout pip-boy" | "fallout-pipboy" | "pip-boy" | "fallout" => {
+                Some(Self::fallout_pip_boy())
+            }
+            "evangelion nerv" | "evangelion-nerv" | "nerv" | "evangelion" => {
+                Some(Self::evangelion_nerv())
+            }
             _ => None,
         }
     }
@@ -1117,6 +1425,99 @@ impl Theme {
             palette_selected_bg: Rgb(0x04395e),
             muted_fg: Rgb(0x858585),
         }
+    }
+
+    /// True when the editor background is light (Light+ style themes).
+    pub fn is_light(&self) -> bool {
+        self.editor_bg.relative_luminance() > LIGHT_LUMINANCE_THRESHOLD
+    }
+
+    /// Accent for focus and active indicators. Uses the tab top border, then the
+    /// activity bar indicator, and finally adjusts the tab border until it reaches
+    /// the WCAG non-text contrast minimum (3:1) against `editor_bg`.
+    pub fn accent(&self) -> Rgb {
+        let bg = self.editor_bg;
+        [self.tab_active_top_border, self.activity_bar_active_border]
+            .into_iter()
+            .find(|c| c.contrast_ratio(bg) >= 3.0)
+            .unwrap_or_else(|| ensure_contrast(self.tab_active_top_border, bg, 3.0))
+    }
+
+    /// Text/icon color drawn on top of `accent()`: whichever of white or black
+    /// has the higher contrast.
+    pub fn accent_fg(&self) -> Rgb {
+        let accent = self.accent();
+        let white = Rgb(0xffffff);
+        let black = Rgb(0x000000);
+        if accent.contrast_ratio(white) >= accent.contrast_ratio(black) {
+            white
+        } else {
+            black
+        }
+    }
+
+    /// Recessed outer canvas behind floating panes: darker than the sidebar on
+    /// dark themes, cooler and darker neutral on light themes.
+    pub fn canvas_bg(&self) -> Rgb {
+        if self.is_light() {
+            self.sidebar_bg.blend(Rgb(0xdfe4ea), 0.5)
+        } else {
+            self.sidebar_bg.blend(Rgb(0x000000), 0.22)
+        }
+    }
+
+    /// Elevated surface for modals, palette and cards: lighter than the sidebar
+    /// on dark themes, pure white on light themes.
+    pub fn surface_elevated(&self) -> Rgb {
+        if self.is_light() {
+            Rgb(0xffffff)
+        } else {
+            self.sidebar_bg.blend(Rgb(0xffffff), 0.06)
+        }
+    }
+
+    /// Subtle hover fill, blended from the sidebar toward the foreground text.
+    pub fn hover_bg(&self) -> Rgb {
+        self.sidebar_bg.blend(self.editor_fg, 0.08)
+    }
+
+    /// Stronger pressed/active fill, blended from the sidebar toward the foreground.
+    pub fn active_bg(&self) -> Rgb {
+        self.sidebar_bg.blend(self.editor_fg, 0.16)
+    }
+
+    /// Soft hairline seam: halfway between the panel border and the editor background.
+    pub fn border_subtle(&self) -> Rgb {
+        self.panel_border.blend(self.editor_bg, 0.5)
+    }
+
+    /// Semantic success color, with AA (4.5:1) contrast against `editor_bg`.
+    pub fn success(&self) -> Rgb {
+        self.semantic(0x89d185, 0x1a7f37)
+    }
+
+    /// Semantic warning color, with AA (4.5:1) contrast against `editor_bg`.
+    pub fn warning(&self) -> Rgb {
+        self.semantic(0xe5b95c, 0x8a5a00)
+    }
+
+    /// Semantic danger color, with AA (4.5:1) contrast against `editor_bg`.
+    pub fn danger(&self) -> Rgb {
+        self.semantic(0xf48771, 0xc72e2e)
+    }
+
+    /// Semantic info color, with AA (4.5:1) contrast against `editor_bg`.
+    pub fn info(&self) -> Rgb {
+        self.semantic(0x75beff, 0x0b6bcb)
+    }
+
+    fn semantic(&self, dark_base: u32, light_base: u32) -> Rgb {
+        let base = if self.is_light() {
+            Rgb(light_base)
+        } else {
+            Rgb(dark_base)
+        };
+        ensure_contrast(base, self.editor_bg, 4.5)
     }
 
     /// Loads a VSCode color theme JSON, falling back to Dark+ for unspecified
@@ -1211,6 +1612,128 @@ mod tests {
             assert!(names.insert(t.name.clone()), "duplicate theme {}", t.name);
             assert_eq!(Theme::find_by_name(&t.name), Some(t));
         }
+    }
+
+    #[test]
+    fn is_light_distinguishes_dark_plus_from_light_plus() {
+        assert!(!Theme::dark_plus().is_light());
+        assert!(Theme::light_plus().is_light());
+    }
+
+    #[test]
+    fn blend_interpolates_and_clamps() {
+        let black = Rgb(0x000000);
+        let white = Rgb(0xffffff);
+        assert_eq!(black.blend(white, 0.0), black);
+        assert_eq!(black.blend(white, 1.0), white);
+        assert_eq!(black.blend(white, 0.5), Rgb(0x808080));
+        assert_eq!(black.blend(white, 2.0), white);
+        assert_eq!(black.blend(white, -1.0), black);
+    }
+
+    #[test]
+    fn all_builtin_themes_produce_valid_semantic_tokens() {
+        const AA: f32 = 4.5;
+        for theme in Theme::all_builtin() {
+            let accent = theme.accent();
+            let accent_fg = theme.accent_fg();
+            assert!(
+                accent_fg.contrast_ratio(accent) >= AA,
+                "{}: accent_fg {:06x} on accent {:06x} below AA",
+                theme.name,
+                accent_fg.0,
+                accent.0
+            );
+            assert!(
+                accent.contrast_ratio(theme.editor_bg) >= 3.0,
+                "{}: accent too low-contrast against editor_bg",
+                theme.name
+            );
+
+            let _ = (
+                theme.canvas_bg(),
+                theme.surface_elevated(),
+                theme.hover_bg(),
+                theme.active_bg(),
+                theme.border_subtle(),
+            );
+            for (label, color) in [
+                ("success", theme.success()),
+                ("warning", theme.warning()),
+                ("danger", theme.danger()),
+                ("info", theme.info()),
+            ] {
+                assert!(
+                    color.contrast_ratio(theme.editor_bg) >= AA,
+                    "{}: {label} {:06x} below AA against editor_bg",
+                    theme.name,
+                    color.0
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ui_style_builtin_themes_are_found_by_name_and_id() {
+        let cases = [
+            ("Layered Atelier", "layered-atelier"),
+            ("Floating Panes", "floating-panes"),
+            ("Quiet Focus", "quiet-focus"),
+            ("Frost Studio", "frost-studio"),
+            ("Agentic Deck", "agentic-deck"),
+            ("Cyberpunk Netrunner", "cyberpunk-netrunner"),
+            ("Orbital Future", "orbital-future"),
+            ("Section 9 (Ghost in the Shell)", "ghost-in-the-shell"),
+            ("Marathon", "marathon-runner"),
+            ("Fallout Pip-Boy", "fallout-pipboy"),
+            ("Evangelion NERV", "evangelion-nerv"),
+        ];
+        for (name, id) in cases {
+            let by_name =
+                Theme::find_by_name(name).unwrap_or_else(|| panic!("{name} not found by name"));
+            assert_eq!(by_name.name, name);
+            let by_id = Theme::find_by_name(id).unwrap_or_else(|| panic!("{id} not found by id"));
+            assert_eq!(by_id.name, name);
+            assert_eq!(Theme::find_by_name(&name.to_uppercase()), Some(by_name));
+        }
+        assert_eq!(
+            Theme::find_by_name("Section 9").map(|t| t.name),
+            Some("Section 9 (Ghost in the Shell)".to_string())
+        );
+        assert_eq!(
+            Theme::find_by_name("nerv").map(|t| t.name),
+            Some("Evangelion NERV".to_string())
+        );
+    }
+
+    #[test]
+    fn all_builtin_themes_meet_wcag_aa_for_primary_pairs() {
+        const AA: f32 = 4.5;
+        let mut failures = Vec::new();
+        for theme in Theme::all_builtin() {
+            let pairs = [
+                ("editor", theme.editor_fg, theme.editor_bg),
+                ("sidebar", theme.sidebar_fg, theme.sidebar_bg),
+                ("status bar", theme.status_bar_fg, theme.status_bar_bg),
+                ("active tab", theme.tab_active_fg, theme.tab_active_bg),
+                ("activity bar", theme.activity_bar_fg, theme.activity_bar_bg),
+                ("accent", theme.accent_fg(), theme.accent()),
+            ];
+            for (label, fg, bg) in pairs {
+                let ratio = fg.contrast_ratio(bg);
+                if ratio < AA {
+                    failures.push(format!(
+                        "{}: {label} fg {:06x} on bg {:06x} is {ratio:.2}:1",
+                        theme.name, fg.0, bg.0
+                    ));
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "pairs below AA 4.5:1:\n{}",
+            failures.join("\n")
+        );
     }
 
     #[test]

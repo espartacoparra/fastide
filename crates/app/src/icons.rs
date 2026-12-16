@@ -4,6 +4,9 @@
 //! icon font), registered with GPUI at startup. Keeping the code points in one
 //! place avoids scattering magic strings across the UI code.
 
+// The codicon set is a complete glyph catalog; not every glyph is used yet.
+#![allow(dead_code)]
+
 use gpui::{div, px, Div, ParentElement, Styled};
 
 pub const FILES: &str = "\u{eaf0}";
@@ -13,6 +16,16 @@ pub const AGENTS: &str = "\u{ec20}";
 pub const SETTINGS_GEAR: &str = "\u{eb51}";
 pub const CHEVRON_RIGHT: &str = "\u{eab6}";
 pub const CHEVRON_DOWN: &str = "\u{eab4}";
+pub const CHEVRON_LEFT: &str = "\u{eab5}";
+pub const CHEVRON_UP: &str = "\u{eab7}";
+pub const SCREEN_FULL: &str = "\u{eb4c}";
+pub const SCREEN_NORMAL: &str = "\u{eb4d}";
+pub const GIT_BRANCH: &str = "\u{ea68}";
+pub const CHECK: &str = "\u{eab2}";
+pub const ERROR: &str = "\u{ea87}";
+pub const SPARKLE: &str = "\u{ec10}";
+pub const SYMBOL_COLOR: &str = "\u{eb5c}";
+pub const LAYOUT: &str = "\u{ebeb}";
 pub const CLOSE: &str = "\u{ea76}";
 pub const ADD: &str = "\u{ea60}";
 pub const REMOVE: &str = "\u{eb3b}";

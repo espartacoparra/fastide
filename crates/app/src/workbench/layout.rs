@@ -1,11 +1,9 @@
 //! Workbench layout presets and interactive custom layout builder.
 
 use gpui::{
-    div, px, rgb, rgba, Context, CursorStyle, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Styled,
+    div, px, Context, CursorStyle, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    Styled,
 };
-
-use crate::theme::hsla;
 
 use super::Workbench;
 
@@ -188,7 +186,8 @@ impl Workbench {
     }
 
     pub(super) fn render_layout_customizer_modal(&self, cx: &Context<Self>) -> impl IntoElement {
-        let t = &self.theme;
+        let tokens = self.ui_tokens();
+        let metrics = self.ui_metrics();
         let cfg = self.layout;
 
         let pill = |id: (&'static str, usize), label: &'static str, active: bool| {
@@ -196,23 +195,25 @@ impl Workbench {
                 .id(id)
                 .px(px(10.0))
                 .py(px(4.0))
+                .rounded(px(metrics.control_radius))
                 .cursor(CursorStyle::PointingHand)
                 .border_1()
                 .border_color(if active {
-                    hsla(t.tab_active_top_border)
+                    tokens.accent
                 } else {
-                    hsla(t.panel_border)
+                    tokens.border_subtle
                 })
                 .bg(if active {
-                    hsla(t.palette_selected_bg)
+                    tokens.selected_bg
                 } else {
-                    hsla(t.palette_input_bg)
+                    tokens.input_bg
                 })
+                .hover(move |s| if active { s } else { s.bg(tokens.hover_bg) })
                 .text_size(px(12.0))
                 .text_color(if active {
-                    hsla(t.tab_active_fg)
+                    tokens.selected_fg
                 } else {
-                    hsla(t.sidebar_fg)
+                    tokens.fg_secondary
                 })
                 .child(label)
         };
@@ -248,7 +249,7 @@ impl Workbench {
                 .child(
                     div()
                         .text_size(px(13.0))
-                        .text_color(hsla(t.editor_fg))
+                        .text_color(tokens.fg_primary)
                         .child(title),
                 );
             let mut btns = div().flex().items_center().gap(px(6.0));
@@ -320,7 +321,7 @@ impl Workbench {
                 .child(
                     div()
                         .text_size(px(13.0))
-                        .text_color(hsla(t.editor_fg))
+                        .text_color(tokens.fg_primary)
                         .child(title),
                 )
                 .child(
@@ -357,7 +358,7 @@ impl Workbench {
             .top(px(0.0))
             .left(px(0.0))
             .size_full()
-            .bg(rgba(0x00000088))
+            .bg(tokens.backdrop)
             .flex()
             .items_center()
             .justify_center()
@@ -375,9 +376,12 @@ impl Workbench {
                     .id("layout-modal")
                     .w(px(500.0))
                     .p(px(20.0))
-                    .bg(hsla(t.palette_bg))
+                    .bg(tokens.surface_elevated)
+                    .rounded(px(metrics.overlay_radius))
                     .border_1()
-                    .border_color(hsla(t.palette_border))
+                    .border_color(tokens.border_strong)
+                    .shadow(crate::theme::overlay_shadow(tokens.is_light))
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
                     .gap(px(12.0))
@@ -395,13 +399,13 @@ impl Workbench {
                             .child(
                                 div()
                                     .text_size(px(15.0))
-                                    .text_color(hsla(t.tab_active_fg))
+                                    .text_color(tokens.fg_primary)
                                     .child("Customize Workspace Layout"),
                             )
                             .child(
                                 div()
                                     .text_size(px(11.0))
-                                    .text_color(hsla(t.muted_fg))
+                                    .text_color(tokens.fg_muted)
                                     .child(cfg.preset.short_label()),
                             ),
                     )
@@ -413,12 +417,12 @@ impl Workbench {
                             .child(
                                 div()
                                     .text_size(px(11.0))
-                                    .text_color(hsla(t.muted_fg))
+                                    .text_color(tokens.fg_muted)
                                     .child("PRESETS"),
                             )
                             .child(presets_row),
                     )
-                    .child(div().h(px(1.0)).w_full().bg(hsla(t.panel_border)))
+                    .child(div().h(px(1.0)).w_full().bg(tokens.border_subtle))
                     .child(
                         div()
                             .flex()
@@ -427,7 +431,7 @@ impl Workbench {
                             .child(
                                 div()
                                     .text_size(px(11.0))
-                                    .text_color(hsla(t.muted_fg))
+                                    .text_color(tokens.fg_muted)
                                     .child("ARRANGE MODULES"),
                             )
                             .child(panel_row(
@@ -452,7 +456,7 @@ impl Workbench {
                                     .child(
                                         div()
                                             .text_size(px(13.0))
-                                            .text_color(hsla(t.editor_fg))
+                                            .text_color(tokens.fg_primary)
                                             .child("Terminal"),
                                     )
                                     .child(term_btns),
@@ -476,10 +480,11 @@ impl Workbench {
                                 .id("layout-modal-done")
                                 .px(px(16.0))
                                 .py(px(6.0))
+                                .rounded(px(metrics.control_radius))
                                 .cursor(CursorStyle::PointingHand)
-                                .bg(rgb(0x0e639c))
+                                .bg(tokens.accent)
                                 .text_size(px(12.0))
-                                .text_color(rgb(0xffffff))
+                                .text_color(tokens.accent_fg)
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _e, w, cx| {

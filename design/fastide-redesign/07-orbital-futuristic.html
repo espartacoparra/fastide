@@ -1,0 +1,347 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>fastIde — 07 Orbital Future (Sci-Fi Precision HUD)</title>
+  <style>
+    :root {
+      --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", "Inter", system-ui, sans-serif;
+      --font-mono: ui-monospace, "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+      --r-sm: 8px;
+      --r-md: 12px;
+      --r-pill: 999px;
+      --t: 150ms cubic-bezier(0.2, 0, 0, 1);
+    }
+
+    [data-theme="dark"] {
+      --bg-void: #070b14;
+      --bg-panel: rgba(13, 21, 38, 0.85);
+      --bg-editor: #0a101d;
+      --bg-card: rgba(20, 32, 56, 0.72);
+      --bg-hover: rgba(56, 189, 248, 0.09);
+      --bg-selected: rgba(56, 189, 248, 0.18);
+
+      --border-glow: rgba(56, 189, 248, 0.24);
+      --border-bright: rgba(125, 211, 252, 0.55);
+
+      --fg-primary: #e6f4ff;
+      --fg-secondary: #8fb2d1;
+      --fg-muted: #587594;
+
+      --accent: #38bdf8;
+      --accent-2: #818cf8;
+      --success: #2dd4bf;
+      --warning: #fbbf24;
+
+      --syn-kw: #818cf8;
+      --syn-fn: #38bdf8;
+      --syn-type: #2dd4bf;
+      --syn-str: #7dd3fc;
+      --syn-num: #fbbf24;
+      --syn-cm: #587594;
+      --line-hl: rgba(56, 189, 248, 0.07);
+      --shadow-holo: 0 24px 64px rgba(2, 6, 23, 0.72), 0 0 24px rgba(56, 189, 248, 0.16);
+      --backdrop: rgba(4, 8, 18, 0.62);
+    }
+
+    [data-theme="light"] {
+      --bg-void: #e8f0f8;
+      --bg-panel: rgba(246, 250, 255, 0.92);
+      --bg-editor: #ffffff;
+      --bg-card: #edf4fc;
+      --bg-hover: rgba(2, 132, 199, 0.07);
+      --bg-selected: rgba(2, 132, 199, 0.14);
+
+      --border-glow: rgba(2, 132, 199, 0.22);
+      --border-bright: rgba(2, 132, 199, 0.55);
+
+      --fg-primary: #0b192c;
+      --fg-secondary: #3b5573;
+      --fg-muted: #647d99;
+
+      --accent: #0284c7;
+      --accent-2: #4f46e5;
+      --success: #0d9488;
+      --warning: #b45309;
+
+      --syn-kw: #4f46e5;
+      --syn-fn: #0284c7;
+      --syn-type: #0d9488;
+      --syn-str: #0369a1;
+      --syn-num: #b45309;
+      --syn-cm: #647d99;
+      --line-hl: rgba(2, 132, 199, 0.05);
+      --shadow-holo: 0 20px 48px rgba(15, 23, 42, 0.14), 0 0 0 1px rgba(2, 132, 199, 0.2);
+      --backdrop: rgba(15, 23, 42, 0.24);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      height: 100%; width: 100%; overflow: hidden;
+      font-family: var(--font-ui); font-size: 13px; color: var(--fg-primary);
+      background: radial-gradient(circle at 20% 0%, rgba(56, 189, 248, 0.12), transparent 45%), var(--bg-void);
+      -webkit-font-smoothing: antialiased;
+    }
+    button, input { font: inherit; color: inherit; background: transparent; border: none; }
+    button { cursor: pointer; transition: background var(--t), color var(--t), border-color var(--t); }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+    @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; } }
+
+    .orbital {
+      display: grid; grid-template-rows: 46px 1fr; gap: 10px;
+      height: 100vh; padding: 10px;
+    }
+
+    /* Top Telemetry Console Bar */
+    .console-bar {
+      display: grid; grid-template-columns: 1fr auto 1fr; align-items: center;
+      padding: 0 14px;
+      background: var(--bg-panel); border: 1px solid var(--border-glow);
+      border-radius: var(--r-md);
+      backdrop-filter: blur(14px);
+    }
+
+    .brand { display: flex; align-items: center; gap: 10px; }
+    .orb-ring {
+      width: 22px; height: 22px; border-radius: 50%;
+      border: 2px solid var(--accent);
+      box-shadow: 0 0 12px rgba(56, 189, 248, 0.45);
+      display: grid; place-items: center; font-size: 10px; font-weight: 700; color: var(--accent);
+    }
+    .brand-txt { font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; font-size: 11.5px; }
+
+    .holo-cmd {
+      display: flex; align-items: center; justify-content: space-between; gap: 28px;
+      min-width: 380px; height: 30px; padding: 0 14px;
+      border-radius: var(--r-pill);
+      background: var(--bg-card); border: 1px solid var(--border-glow);
+      font-size: 12px; color: var(--fg-secondary);
+    }
+    .holo-cmd:hover { border-color: var(--border-bright); color: var(--fg-primary); }
+
+    .right-ctrl { display: flex; justify-content: flex-end; gap: 8px; }
+    .orb-pill {
+      height: 28px; padding: 0 12px; border-radius: var(--r-pill);
+      border: 1px solid var(--border-glow); background: var(--bg-card);
+      font-size: 11.5px; font-weight: 500; color: var(--fg-secondary);
+    }
+    .orb-pill:hover { border-color: var(--border-bright); color: var(--fg-primary); }
+    .orb-pill.active { color: var(--accent); border-color: var(--accent); }
+
+    /* Main Grid */
+    .grid {
+      display: grid; grid-template-columns: 248px 1fr 264px; gap: 10px;
+      min-height: 0;
+    }
+
+    .module {
+      position: relative;
+      display: flex; flex-direction: column;
+      background: var(--bg-panel); border: 1px solid var(--border-glow);
+      border-radius: var(--r-md); overflow: hidden; min-height: 0;
+    }
+    /* Precision sci-fi corner accent */
+    .module::before {
+      content: ""; position: absolute; top: 0; left: 16px; right: 16px; height: 1px;
+      background: linear-gradient(90deg, transparent, var(--accent), transparent); opacity: 0.6;
+    }
+
+    .mod-head {
+      display: flex; align-items: center; justify-content: space-between;
+      height: 36px; padding: 0 14px;
+      border-bottom: 1px solid var(--border-glow);
+      font-family: var(--font-mono); font-size: 10.5px; letter-spacing: 0.12em;
+      text-transform: uppercase; color: var(--accent);
+    }
+
+    .nav-list { flex: 1; padding: 8px; display: flex; flex-direction: column; gap: 3px; overflow-y: auto; }
+    .nav-row {
+      display: flex; align-items: center; justify-content: space-between;
+      height: 29px; padding: 0 10px; border-radius: var(--r-sm);
+      font-size: 12.5px; color: var(--fg-secondary); text-align: left; width: 100%;
+    }
+    .nav-row:hover { background: var(--bg-hover); color: var(--fg-primary); }
+    .nav-row.selected { background: var(--bg-selected); color: var(--fg-primary); font-weight: 600; border: 1px solid var(--border-glow); }
+
+    /* Editor Module */
+    .editor-mod { background: var(--bg-editor); }
+    .tabs {
+      display: flex; align-items: center; gap: 6px; padding: 8px 12px;
+      border-bottom: 1px solid var(--border-glow);
+    }
+    .tab {
+      height: 26px; padding: 0 12px; border-radius: var(--r-pill);
+      font-size: 12px; color: var(--fg-secondary); border: 1px solid transparent;
+    }
+    .tab:hover { background: var(--bg-hover); color: var(--fg-primary); }
+    .tab.active {
+      background: var(--bg-selected); color: var(--fg-primary);
+      border-color: var(--border-bright); font-weight: 600;
+    }
+
+    .code-body {
+      flex: 1; overflow: auto; padding: 14px 0;
+      font-family: var(--font-mono); font-size: 13px; line-height: 23px;
+    }
+    .line { display: grid; grid-template-columns: 50px 1fr; padding-right: 18px; }
+    .line.current { background: var(--line-hl); }
+    .ln { text-align: right; padding-right: 16px; color: var(--fg-muted); user-select: none; }
+    .code { white-space: pre; }
+    .kw { color: var(--syn-kw); }
+    .fn { color: var(--syn-fn); }
+    .ty { color: var(--syn-type); }
+    .st { color: var(--syn-str); }
+    .nu { color: var(--syn-num); }
+    .cm { color: var(--syn-cm); font-style: italic; }
+
+    .foot-strip {
+      display: flex; align-items: center; justify-content: space-between;
+      height: 28px; padding: 0 14px; border-top: 1px solid var(--border-glow);
+      font-family: var(--font-mono); font-size: 11px; color: var(--fg-muted);
+    }
+
+    /* Telemetry Right Module */
+    .telemetry { padding: 12px; display: flex; flex-direction: column; gap: 12px; overflow-y: auto; }
+    .stat-card {
+      padding: 11px 12px; border-radius: var(--r-sm);
+      background: var(--bg-card); border: 1px solid var(--border-glow);
+      display: flex; flex-direction: column; gap: 8px;
+    }
+    .stat-row { display: flex; justify-content: space-between; font-size: 11.5px; }
+    .progress { height: 4px; border-radius: 99px; background: rgba(125,211,252,0.14); overflow: hidden; }
+    .progress > span { display: block; height: 100%; background: linear-gradient(90deg, var(--accent), var(--accent-2)); }
+
+    .overlay {
+      position: fixed; inset: 0; background: var(--backdrop); backdrop-filter: blur(8px);
+      display: none; align-items: flex-start; justify-content: center; padding-top: 82px; z-index: 50;
+    }
+    .overlay.open { display: flex; }
+    .palette {
+      width: 540px; border-radius: var(--r-md);
+      background: var(--bg-panel); border: 1px solid var(--border-bright);
+      box-shadow: var(--shadow-holo); overflow: hidden;
+    }
+    .palette input { width: 100%; padding: 14px 16px; border-bottom: 1px solid var(--border-glow); font-size: 14px; outline: none; }
+    .p-list { padding: 8px; display: flex; flex-direction: column; gap: 4px; }
+  </style>
+</head>
+<body>
+  <div class="orbital">
+    <header class="console-bar" role="banner">
+      <div class="brand">
+        <span class="orb-ring">f</span>
+        <span class="brand-txt">fastIde · Orbital</span>
+      </div>
+      <button class="holo-cmd" id="cmdBtn" type="button">
+        <span>Command Interface · Search workspace or UI Style…</span>
+        <span style="font-family:var(--font-mono);font-size:11px;color:var(--accent)">⌘K</span>
+      </button>
+      <div class="right-ctrl">
+        <button class="orb-pill" id="themeBtn" type="button">Dark</button>
+        <button class="orb-pill active" type="button">● LSP Online</button>
+      </div>
+    </header>
+
+    <div class="grid">
+      <aside class="module" aria-label="Workspace Modules">
+        <div class="mod-head"><span>Modules</span><span>04</span></div>
+        <div class="nav-list">
+          <button class="nav-row selected" data-file="orbital.rs" type="button"><span>orbital.rs</span><span style="color:var(--accent);font-family:var(--font-mono);font-size:11px;">●</span></button>
+          <button class="nav-row" data-file="theme.rs" type="button"><span>theme.rs</span><span style="color:var(--warning);font-family:var(--font-mono);font-size:11px;">M</span></button>
+          <button class="nav-row" data-file="workbench.rs" type="button"><span>workbench.rs</span><span style="color:var(--warning);font-family:var(--font-mono);font-size:11px;">M</span></button>
+          <button class="nav-row" data-file="settings.rs" type="button"><span>settings.rs</span></button>
+        </div>
+      </aside>
+
+      <main class="module editor-mod">
+        <div class="tabs" role="tablist">
+          <button class="tab active" data-tab="orbital.rs" type="button">orbital.rs</button>
+          <button class="tab" data-tab="theme.rs" type="button">theme.rs</button>
+          <button class="tab" data-tab="workbench.rs" type="button">workbench.rs</button>
+        </div>
+        <section class="code-body" id="codeBody" aria-label="Code editor"></section>
+        <footer class="foot-strip">
+          <span>ORBITAL_HUD · crates/app/src</span>
+          <span>Ln 09 · Col 16 · UTF-8 · Rust</span>
+        </footer>
+      </main>
+
+      <aside class="module" aria-label="System Telemetry">
+        <div class="mod-head"><span>Telemetry</span><span>MAIN</span></div>
+        <div class="telemetry">
+          <div class="stat-card">
+            <div class="stat-row"><span>Build Pipeline</span><span style="color:var(--success)">100%</span></div>
+            <div class="progress"><span style="width:100%"></span></div>
+            <div style="font-size:11px;color:var(--fg-muted)">cargo test — 36 passed · 0.41s</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-row"><span>Workspace Diff</span><span style="color:var(--accent)">3 files</span></div>
+            <div class="progress"><span style="width:68%"></span></div>
+            <div style="font-size:11px;color:var(--fg-muted)">orbital.rs, theme.rs, workbench.rs</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-row"><span>Active Agents</span><span style="color:var(--success)">1 ready</span></div>
+            <div style="font-size:11px;color:var(--fg-muted)">pi-agent standing by on main</div>
+          </div>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <div class="overlay" id="overlay" role="dialog" aria-modal="true">
+    <div class="palette">
+      <input id="pIn" type="text" placeholder="Search commands, files, or UI Style…" />
+      <div class="p-list">
+        <button class="nav-row selected" type="button"><span>UI Style: Orbital Future</span><span style="color:var(--accent)">Active</span></button>
+        <button class="nav-row" type="button"><span>UI Style: Cyberpunk Netrunner</span><span>Switch</span></button>
+        <button class="nav-row" type="button"><span>UI Style: Ghost in the Shell</span><span>Switch</span></button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const CODE = {
+      "orbital.rs": [
+        '<span class="cm">/// Orbital Future: luminous precision borders &amp; live telemetry modules.</span>',
+        '<span class="kw">pub struct</span> <span class="ty">OrbitalSpec</span> {',
+        '    <span class="kw">pub</span> panel_gap: <span class="ty">f32</span>,',
+        '    <span class="kw">pub</span> panel_radius: <span class="ty">f32</span>,',
+        '    <span class="kw">pub</span> luminous_border: <span class="ty">bool</span>,',
+        '}',
+        '',
+        '<span class="kw">pub const</span> ORBITAL: <span class="ty">OrbitalSpec</span> = <span class="ty">OrbitalSpec</span> {',
+        '    panel_gap: <span class="nu">10.0</span>, panel_radius: <span class="nu">12.0</span>, luminous_border: <span class="kw">true</span>,',
+        '};'
+      ],
+      "theme.rs": ['<span class="cm">/// Luminous border tint derived from active theme accent.</span>', '<span class="kw">pub fn</span> <span class="fn">glow_border</span>(accent: <span class="ty">Hsla</span>) -&gt; <span class="ty">Hsla</span> { accent.<span class="fn">opacity</span>(<span class="nu">0.28</span>) }'],
+      "workbench.rs": ['<span class="cm">/// Renders telemetry strip and precision rounded panels in Orbital mode.</span>', '<span class="kw">pub fn</span> <span class="fn">is_orbital</span>(&amp;<span class="kw">self</span>) -&gt; <span class="ty">bool</span> { <span class="kw">self</span>.ui_style == <span class="ty">UiStyle</span>::OrbitalFuture }']
+    };
+    const codeBody = document.getElementById('codeBody');
+    function openF(f) {
+      const lines = CODE[f] || CODE['orbital.rs'];
+      codeBody.innerHTML = lines.map((l, i) => `<div class="line ${i === 8 ? 'current' : ''}"><span class="ln">${String(i+1).padStart(2,'0')}</span><span class="code">${l || ' '}</span></div>`).join('');
+      document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === f));
+      document.querySelectorAll('.nav-row[data-file]').forEach(r => r.classList.toggle('selected', r.dataset.file === f));
+    }
+    openF('orbital.rs');
+    document.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => openF(t.dataset.tab)));
+    document.querySelectorAll('.nav-row[data-file]').forEach(r => r.addEventListener('click', () => openF(r.dataset.file)));
+
+    const themeBtn = document.getElementById('themeBtn');
+    themeBtn.addEventListener('click', () => {
+      const next = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+      document.documentElement.setAttribute('data-theme', next);
+      themeBtn.textContent = next === 'dark' ? 'Dark' : 'Light';
+    });
+    const overlay = document.getElementById('overlay');
+    const pIn = document.getElementById('pIn');
+    document.getElementById('cmdBtn').addEventListener('click', () => { overlay.classList.add('open'); pIn.focus(); });
+    overlay.addEventListener('click', e => { if (e.target === overlay) overlay.classList.remove('open'); });
+    document.addEventListener('keydown', e => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); overlay.classList.toggle('open'); pIn.focus(); }
+      if (e.key === 'Escape') overlay.classList.remove('open');
+    });
+  </script>
+</body>
+</html>

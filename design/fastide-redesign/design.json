@@ -1,0 +1,83 @@
+{
+  "title": "fastIde Desktop UI Redesign",
+  "brief": "Explore eleven distinct structural and visual directions for fastIde (native Rust + GPUI desktop IDE) designed to be switchable live like Color Themes.",
+  "artboards": [
+    {
+      "file": "01-layered-atelier.html",
+      "title": "Layered Atelier (Zed / Linear)",
+      "tradeoff": "Familiar multi-pane IDE ergonomics elevated with layered surfaces, hairline borders, and real overlay shadows; keeps traditional chrome density.",
+      "width": 1440,
+      "height": 900
+    },
+    {
+      "file": "02-zen-floating-panes.html",
+      "title": "Floating Panes (Spatial Bento)",
+      "tradeoff": "Clear spatial separation with rounded floating cards and no vertical activity bar (more horizontal code width); spends ~16px on inter-pane gaps.",
+      "width": 1440,
+      "height": 900
+    },
+    {
+      "file": "03-quiet-focus.html",
+      "title": "Quiet Focus (Borderless Minimal)",
+      "tradeoff": "Maximum code focus (~78% editor width) and minimal visual noise; consolidates Git and Agents into one left drawer instead of side-by-side panels.",
+      "width": 1440,
+      "height": 900
+    },
+    {
+      "file": "04-frost-studio.html",
+      "title": "Frost Studio (macOS / Raycast / Warp)",
+      "tradeoff": "Modern macOS/Warp polish with tinted translucent chrome, pill tabs, minimap, and command-block terminal; requires careful contrast tuning in GPUI.",
+      "width": 1440,
+      "height": 900
+    },
+    {
+      "file": "05-agentic-deck.html",
+      "title": "Agentic Deck (Cursor / Fleet / Superhuman)",
+      "tradeoff": "AI-first workflow with floating editor action dock and unified right Agent/Git/Outline deck; prioritizes right rail over a fixed bottom terminal.",
+      "width": 1440,
+      "height": 900
+    },
+    {
+      "file": "06-cyberpunk-netrunner.html",
+      "title": "Cyberpunk Netrunner (Night City HUD)",
+      "tradeoff": "High-energy angular HUD with neon yellow/pink/cyan telemetry accents; more visually intense than neutral coding layouts.",
+      "width": 1440,
+      "height": 900
+    },
+    {
+      "file": "07-orbital-futuristic.html",
+      "title": "Orbital Future (Sci-Fi Precision HUD)",
+      "tradeoff": "Clean sci-fi console aesthetic with luminous precision borders and build/diff telemetry cards; emphasizes HUD presence over minimal neutrality.",
+      "width": 1440,
+      "height": 900
+    },
+    {
+      "file": "08-ghost-in-the-shell.html",
+      "title": "Section 9 (Ghost in the Shell Tactical)",
+      "tradeoff": "Classic 90s tactical cyber-terminal with phosphor green/amber accents, indexed tabs, and Tachikoma dossier rail; strongly stylized identity.",
+      "width": 1440,
+      "height": 900
+    },
+    {
+      "file": "09-marathon-runner.html",
+      "title": "Marathon (Graphic Realism / Swiss Sci-Fi)",
+      "tradeoff": "Bold Swiss-industrial grids, stark contrast, and acid chartreuse signals; crisp geometric identity that trades softness for editorial precision.",
+      "width": 1440,
+      "height": 900
+    },
+    {
+      "file": "10-fallout-pipboy.html",
+      "title": "Fallout Pip-Boy (RobCo Retro-CRT)",
+      "tradeoff": "Nostalgic monochrome phosphor green/amber CRT with inverted selection blocks and V.A.T.S. meters; intentionally retro and monochrome.",
+      "width": 1440,
+      "height": 900
+    },
+    {
+      "file": "11-evangelion-nerv.html",
+      "title": "Evangelion NERV (MAGI Tactical System)",
+      "tradeoff": "Iconic MAGI orange/red/green tactical HUD (plus EVA Unit-01 toggle) with hazard header stripe and consensus rail; high dramatic intensity.",
+      "width": 1440,
+      "height": 900
+    }
+  ]
+}

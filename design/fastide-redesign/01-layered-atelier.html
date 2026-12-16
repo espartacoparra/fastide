@@ -1,0 +1,1117 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>fastIde — 01 Layered Atelier (Zed / Linear)</title>
+  <style>
+    :root {
+      --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", "Inter", system-ui, sans-serif;
+      --font-mono: ui-monospace, "JetBrains Mono", "Cascadia Code", "SF Mono", Consolas, monospace;
+
+      --radius-xs: 4px;
+      --radius-sm: 6px;
+      --radius-md: 8px;
+      --radius-lg: 12px;
+      --radius-pill: 999px;
+
+      --transition: 140ms cubic-bezier(0.2, 0, 0, 1);
+    }
+
+    [data-theme="dark"] {
+      --bg-base: #111317;
+      --bg-chrome: #161920;
+      --bg-editor: #13161b;
+      --bg-elevated: #1c2029;
+      --bg-input: #101216;
+      --bg-hover: rgba(255, 255, 255, 0.055);
+      --bg-active: rgba(255, 255, 255, 0.09);
+      --bg-selected: rgba(96, 165, 250, 0.14);
+      --bg-selected-strong: rgba(96, 165, 250, 0.22);
+
+      --border-subtle: rgba(255, 255, 255, 0.075);
+      --border-strong: rgba(255, 255, 255, 0.14);
+      --border-focus: #60a5fa;
+
+      --fg-primary: #e6ebf2;
+      --fg-secondary: #9aa5b5;
+      --fg-muted: #6c7687;
+
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+      --accent-fg: #ffffff;
+      --accent-soft: rgba(59, 130, 246, 0.16);
+
+      --success: #34d399;
+      --success-soft: rgba(52, 211, 153, 0.14);
+      --warning: #fbbf24;
+      --warning-soft: rgba(251, 191, 36, 0.14);
+      --danger: #f87171;
+      --danger-soft: rgba(248, 113, 113, 0.14);
+
+      --syn-kw: #c084fc;
+      --syn-fn: #60a5fa;
+      --syn-type: #38bdf8;
+      --syn-str: #4ade80;
+      --syn-num: #fbbf24;
+      --syn-comment: #64748b;
+      --syn-macro: #f472b6;
+      --line-hl: rgba(255, 255, 255, 0.035);
+
+      --shadow-overlay: 0 24px 60px rgba(0, 0, 0, 0.58), 0 4px 16px rgba(0, 0, 0, 0.4), 0 0 0 1px rgba(255, 255, 255, 0.09);
+      --backdrop: rgba(7, 9, 13, 0.56);
+    }
+
+    [data-theme="light"] {
+      --bg-base: #eef1f5;
+      --bg-chrome: #f6f8fa;
+      --bg-editor: #ffffff;
+      --bg-elevated: #ffffff;
+      --bg-input: #ffffff;
+      --bg-hover: rgba(15, 23, 42, 0.05);
+      --bg-active: rgba(15, 23, 42, 0.085);
+      --bg-selected: rgba(37, 99, 235, 0.1);
+      --bg-selected-strong: rgba(37, 99, 235, 0.16);
+
+      --border-subtle: rgba(15, 23, 42, 0.09);
+      --border-strong: rgba(15, 23, 42, 0.18);
+      --border-focus: #2563eb;
+
+      --fg-primary: #0f172a;
+      --fg-secondary: #475569;
+      --fg-muted: #64748b;
+
+      --accent: #2563eb;
+      --accent-hover: #1d4ed8;
+      --accent-fg: #ffffff;
+      --accent-soft: rgba(37, 99, 235, 0.1);
+
+      --success: #059669;
+      --success-soft: rgba(5, 150, 105, 0.12);
+      --warning: #b45309;
+      --warning-soft: rgba(180, 83, 9, 0.12);
+      --danger: #dc2626;
+      --danger-soft: rgba(220, 38, 38, 0.11);
+
+      --syn-kw: #7c3aed;
+      --syn-fn: #2563eb;
+      --syn-type: #0284c7;
+      --syn-str: #15803d;
+      --syn-num: #b45309;
+      --syn-comment: #64748b;
+      --syn-macro: #db2777;
+      --line-hl: rgba(15, 23, 42, 0.03);
+
+      --shadow-overlay: 0 20px 48px rgba(15, 23, 42, 0.16), 0 4px 12px rgba(15, 23, 42, 0.08), 0 0 0 1px rgba(15, 23, 42, 0.1);
+      --backdrop: rgba(15, 23, 42, 0.25);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    html, body {
+      height: 100%;
+      width: 100%;
+      overflow: hidden;
+      font-family: var(--font-ui);
+      font-size: 13px;
+      line-height: 1.4;
+      color: var(--fg-primary);
+      background: var(--bg-base);
+      -webkit-font-smoothing: antialiased;
+    }
+
+    button, input, textarea {
+      font: inherit;
+      color: inherit;
+      background: transparent;
+      border: none;
+    }
+
+    button {
+      cursor: pointer;
+      transition: background var(--transition), color var(--transition), border-color var(--transition), opacity var(--transition);
+    }
+
+    :focus-visible {
+      outline: 2px solid var(--border-focus);
+      outline-offset: -2px;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { transition: none !important; animation: none !important; }
+    }
+
+    .workbench {
+      display: grid;
+      grid-template-rows: 38px 1fr 26px;
+      height: 100vh;
+      width: 100vw;
+      background: var(--bg-base);
+    }
+
+    /* Titlebar */
+    .titlebar {
+      display: grid;
+      grid-template-columns: 1fr auto 1fr;
+      align-items: center;
+      padding: 0 10px 0 12px;
+      background: var(--bg-chrome);
+      border-bottom: 1px solid var(--border-subtle);
+      user-select: none;
+    }
+
+    .title-left {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .brand-mark {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 4px 8px 4px 4px;
+      margin-right: 4px;
+      font-weight: 600;
+      font-size: 12.5px;
+      letter-spacing: -0.01em;
+    }
+
+    .brand-dot {
+      width: 18px;
+      height: 18px;
+      border-radius: 5px;
+      background: linear-gradient(135deg, var(--accent), #818cf8);
+      display: grid;
+      place-items: center;
+      color: #fff;
+      font-size: 11px;
+      font-weight: 700;
+    }
+
+    .menu-btn {
+      padding: 4px 8px;
+      border-radius: var(--radius-xs);
+      font-size: 12px;
+      color: var(--fg-secondary);
+    }
+    .menu-btn:hover { background: var(--bg-hover); color: var(--fg-primary); }
+
+    .command-trigger {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 24px;
+      min-width: 340px;
+      height: 26px;
+      padding: 0 10px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-input);
+      border: 1px solid var(--border-subtle);
+      color: var(--fg-secondary);
+      font-size: 12px;
+    }
+    .command-trigger:hover {
+      border-color: var(--border-strong);
+      color: var(--fg-primary);
+    }
+    .command-trigger-left {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+    }
+    .kbd {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: var(--bg-hover);
+      border: 1px solid var(--border-subtle);
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--fg-muted);
+    }
+
+    .title-right {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 4px;
+    }
+
+    .icon-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 26px;
+      height: 26px;
+      border-radius: var(--radius-xs);
+      color: var(--fg-secondary);
+    }
+    .icon-btn:hover { background: var(--bg-hover); color: var(--fg-primary); }
+    .icon-btn.active { background: var(--bg-selected); color: var(--accent); }
+
+    .theme-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 24px;
+      padding: 0 9px;
+      border-radius: var(--radius-pill);
+      background: var(--bg-hover);
+      border: 1px solid var(--border-subtle);
+      font-size: 11.5px;
+      font-weight: 500;
+      color: var(--fg-secondary);
+      margin-right: 6px;
+    }
+    .theme-pill:hover { background: var(--bg-active); color: var(--fg-primary); }
+
+    /* Main body */
+    .body {
+      display: grid;
+      grid-template-columns: 44px 248px 1fr 272px;
+      min-height: 0;
+      overflow: hidden;
+    }
+
+    /* Activity Bar */
+    .activity-bar {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 0;
+      background: var(--bg-chrome);
+      border-right: 1px solid var(--border-subtle);
+    }
+
+    .activity-group {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .activity-btn {
+      position: relative;
+      width: 34px;
+      height: 34px;
+      border-radius: var(--radius-sm);
+      display: grid;
+      place-items: center;
+      color: var(--fg-muted);
+    }
+    .activity-btn:hover { background: var(--bg-hover); color: var(--fg-primary); }
+    .activity-btn.active {
+      background: var(--bg-selected);
+      color: var(--accent);
+    }
+    .activity-btn.active::before {
+      content: "";
+      position: absolute;
+      left: -5px;
+      top: 7px;
+      bottom: 7px;
+      width: 3px;
+      border-radius: var(--radius-pill);
+      background: var(--accent);
+    }
+
+    .badge-dot {
+      position: absolute;
+      top: 5px;
+      right: 5px;
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--accent);
+      box-shadow: 0 0 0 2px var(--bg-chrome);
+    }
+
+    /* Sidebars */
+    .sidebar {
+      display: flex;
+      flex-direction: column;
+      background: var(--bg-chrome);
+      border-right: 1px solid var(--border-subtle);
+      min-height: 0;
+      overflow: hidden;
+    }
+
+    .sidebar-right {
+      border-right: none;
+      border-left: 1px solid var(--border-subtle);
+    }
+
+    .panel-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      height: 36px;
+      padding: 0 10px 0 14px;
+      border-bottom: 1px solid var(--border-subtle);
+      flex-shrink: 0;
+    }
+
+    .panel-title {
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--fg-secondary);
+    }
+
+    .panel-actions {
+      display: flex;
+      align-items: center;
+      gap: 2px;
+    }
+
+    .tree {
+      flex: 1;
+      overflow-y: auto;
+      padding: 8px 6px;
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+    }
+
+    .tree-root-label {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 8px 6px;
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--fg-primary);
+    }
+
+    .tree-row {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      height: 26px;
+      padding: 0 8px;
+      border-radius: var(--radius-sm);
+      font-size: 12.5px;
+      color: var(--fg-secondary);
+      text-align: left;
+      width: 100%;
+    }
+    .tree-row:hover { background: var(--bg-hover); color: var(--fg-primary); }
+    .tree-row.selected {
+      background: var(--bg-selected);
+      color: var(--fg-primary);
+      font-weight: 500;
+    }
+    .tree-row .git-flag {
+      margin-left: auto;
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      font-weight: 600;
+    }
+    .flag-m { color: var(--warning); }
+    .flag-a { color: var(--success); }
+
+    .indent-1 { padding-left: 18px; }
+    .indent-2 { padding-left: 32px; }
+    .indent-3 { padding-left: 46px; }
+
+    /* Center Column */
+    .center {
+      display: grid;
+      grid-template-rows: 36px 28px 1fr 210px;
+      min-height: 0;
+      min-width: 0;
+      background: var(--bg-editor);
+    }
+    .center.terminal-hidden {
+      grid-template-rows: 36px 28px 1fr;
+    }
+
+    /* Tabs */
+    .tabs-bar {
+      display: flex;
+      align-items: center;
+      gap: 2px;
+      padding: 4px 8px 0;
+      background: var(--bg-chrome);
+      border-bottom: 1px solid var(--border-subtle);
+      overflow-x: auto;
+    }
+
+    .tab {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      height: 31px;
+      padding: 0 10px 0 12px;
+      border-radius: 6px 6px 0 0;
+      font-size: 12.5px;
+      color: var(--fg-secondary);
+      border: 1px solid transparent;
+      border-bottom: none;
+    }
+    .tab:hover { background: var(--bg-hover); color: var(--fg-primary); }
+    .tab.active {
+      background: var(--bg-editor);
+      color: var(--fg-primary);
+      font-weight: 500;
+      border-color: var(--border-subtle);
+    }
+    .tab.active::after {
+      content: "";
+      position: absolute;
+      left: 8px;
+      right: 8px;
+      top: 0;
+      height: 2px;
+      border-radius: var(--radius-pill);
+      background: var(--accent);
+    }
+    .tab-dirty {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--accent);
+    }
+    .tab-close {
+      display: grid;
+      place-items: center;
+      width: 18px;
+      height: 18px;
+      border-radius: 4px;
+      color: var(--fg-muted);
+      opacity: 0.5;
+    }
+    .tab:hover .tab-close, .tab.active .tab-close { opacity: 1; }
+    .tab-close:hover { background: var(--bg-active); color: var(--fg-primary); }
+
+    /* Breadcrumbs */
+    .breadcrumbs {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 14px;
+      background: var(--bg-editor);
+      border-bottom: 1px solid var(--border-subtle);
+      font-size: 11.5px;
+      color: var(--fg-muted);
+    }
+    .crumb-path {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .crumb-current { color: var(--fg-primary); font-weight: 500; }
+
+    .diag-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 8px;
+      border-radius: var(--radius-pill);
+      background: var(--success-soft);
+      color: var(--success);
+      font-size: 11px;
+      font-weight: 500;
+    }
+
+    /* Code Editor */
+    .editor-area {
+      overflow: auto;
+      padding: 10px 0;
+      font-family: var(--font-mono);
+      font-size: 13px;
+      line-height: 22px;
+      background: var(--bg-editor);
+    }
+
+    .code-line {
+      display: grid;
+      grid-template-columns: 52px 1fr;
+      padding-right: 20px;
+    }
+    .code-line.current { background: var(--line-hl); }
+    .ln {
+      text-align: right;
+      padding-right: 16px;
+      color: var(--fg-muted);
+      user-select: none;
+      font-variant-numeric: tabular-nums;
+    }
+    .code-line.current .ln { color: var(--fg-primary); }
+    .code { white-space: pre; }
+    .kw { color: var(--syn-kw); }
+    .fn { color: var(--syn-fn); }
+    .ty { color: var(--syn-type); }
+    .st { color: var(--syn-str); }
+    .nu { color: var(--syn-num); }
+    .cm { color: var(--syn-comment); font-style: italic; }
+    .mc { color: var(--syn-macro); }
+
+    /* Terminal Panel */
+    .terminal {
+      display: flex;
+      flex-direction: column;
+      background: var(--bg-chrome);
+      border-top: 1px solid var(--border-subtle);
+      min-height: 0;
+    }
+    .terminal.hidden { display: none; }
+
+    .terminal-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      height: 34px;
+      padding: 0 10px 0 12px;
+      border-bottom: 1px solid var(--border-subtle);
+    }
+
+    .term-tabs {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .term-tab {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 24px;
+      padding: 0 9px;
+      border-radius: var(--radius-xs);
+      font-size: 11.5px;
+      color: var(--fg-secondary);
+    }
+    .term-tab:hover { background: var(--bg-hover); color: var(--fg-primary); }
+    .term-tab.active {
+      background: var(--bg-active);
+      color: var(--fg-primary);
+      font-weight: 500;
+    }
+    .status-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--success);
+    }
+
+    .terminal-body {
+      flex: 1;
+      overflow: auto;
+      padding: 10px 14px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 1.6;
+      color: var(--fg-secondary);
+      background: var(--bg-base);
+    }
+    .term-prompt { color: var(--accent); font-weight: 600; }
+    .term-ok { color: var(--success); font-weight: 600; }
+
+    /* Right Panel (Source Control) */
+    .git-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .commit-box {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .commit-input {
+      width: 100%;
+      min-height: 64px;
+      padding: 8px 10px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-input);
+      border: 1px solid var(--border-subtle);
+      font-size: 12.5px;
+      resize: none;
+    }
+    .commit-input:focus {
+      outline: none;
+      border-color: var(--border-focus);
+      box-shadow: 0 0 0 2px var(--accent-soft);
+    }
+
+    .btn-primary {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      height: 30px;
+      padding: 0 12px;
+      border-radius: var(--radius-sm);
+      background: var(--accent);
+      color: var(--accent-fg);
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .btn-primary:hover { background: var(--accent-hover); }
+
+    .git-section-title {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--fg-muted);
+      margin-bottom: 4px;
+    }
+
+    .count-pill {
+      padding: 1px 6px;
+      border-radius: var(--radius-pill);
+      background: var(--bg-hover);
+      color: var(--fg-secondary);
+      font-size: 10.5px;
+      font-weight: 600;
+    }
+
+    .git-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      height: 28px;
+      padding: 0 8px;
+      border-radius: var(--radius-sm);
+      font-size: 12px;
+      color: var(--fg-primary);
+    }
+    .git-item:hover { background: var(--bg-hover); }
+    .git-path {
+      color: var(--fg-muted);
+      font-size: 11px;
+      margin-left: 4px;
+    }
+
+    /* Status Bar */
+    .statusbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 10px;
+      background: var(--bg-chrome);
+      border-top: 1px solid var(--border-subtle);
+      font-size: 11.5px;
+      color: var(--fg-secondary);
+      user-select: none;
+    }
+
+    .status-group {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .status-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 20px;
+      padding: 0 7px;
+      border-radius: var(--radius-xs);
+      color: var(--fg-secondary);
+    }
+    .status-item:hover { background: var(--bg-hover); color: var(--fg-primary); }
+    .status-branch { color: var(--fg-primary); font-weight: 500; }
+
+    /* Command Palette Overlay */
+    .overlay {
+      position: fixed;
+      inset: 0;
+      background: var(--backdrop);
+      display: none;
+      align-items: flex-start;
+      justify-content: center;
+      padding-top: 72px;
+      z-index: 40;
+    }
+    .overlay.open { display: flex; }
+
+    .palette {
+      width: 560px;
+      max-width: calc(100vw - 32px);
+      border-radius: var(--radius-lg);
+      background: var(--bg-elevated);
+      box-shadow: var(--shadow-overlay);
+      overflow: hidden;
+    }
+
+    .palette-input-wrap {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 12px 14px;
+      border-bottom: 1px solid var(--border-subtle);
+    }
+
+    .palette-input {
+      flex: 1;
+      font-size: 14px;
+      outline: none;
+    }
+
+    .palette-list {
+      padding: 6px;
+      max-height: 310px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .palette-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 10px;
+      border-radius: var(--radius-sm);
+      font-size: 13px;
+      text-align: left;
+      width: 100%;
+    }
+    .palette-row:hover { background: var(--bg-hover); }
+    .palette-row.selected { background: var(--bg-selected-strong); }
+    .palette-row-sub { color: var(--fg-muted); font-size: 11.5px; margin-left: 8px; }
+
+    svg { flex-shrink: 0; }
+  </style>
+</head>
+<body>
+  <div class="workbench">
+    <!-- Titlebar -->
+    <header class="titlebar" role="banner">
+      <div class="title-left">
+        <div class="brand-mark">
+          <span class="brand-dot" aria-hidden="true">f</span>
+          <span>fastIde</span>
+        </div>
+        <button class="menu-btn" type="button">File</button>
+        <button class="menu-btn" type="button">Edit</button>
+        <button class="menu-btn" type="button">View</button>
+        <button class="menu-btn" type="button">Terminal</button>
+      </div>
+
+      <button class="command-trigger" id="openPaletteBtn" type="button" aria-label="Open Command Palette">
+        <span class="command-trigger-left">
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14"/></svg>
+          <span>fastIde — Search files &amp; commands…</span>
+        </span>
+        <span class="kbd">Ctrl+P</span>
+      </button>
+
+      <div class="title-right">
+        <button class="theme-pill" id="themeToggle" type="button" aria-label="Toggle dark or light theme">
+          <span id="themeLabel">Dark</span>
+        </button>
+        <button class="icon-btn active" id="toggleTermBtn" type="button" title="Toggle Terminal" aria-label="Toggle Terminal">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="2.5" width="12" height="11" rx="2"/><path d="M2 9.5h12"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Workbench Body -->
+    <div class="body">
+      <!-- Activity Bar -->
+      <nav class="activity-bar" aria-label="Primary Views">
+        <div class="activity-group">
+          <button class="activity-btn active" data-side="explorer" type="button" title="Explorer" aria-label="Explorer">
+            <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 4.5h4.5l1.5 2H16a1.5 1.5 0 0 1 1.5 1.5v7A1.5 1.5 0 0 1 16 16.5H4A1.5 1.5 0 0 1 2.5 15V6A1.5 1.5 0 0 1 4 4.5Z"/></svg>
+          </button>
+          <button class="activity-btn" data-side="search" type="button" title="Search" aria-label="Search">
+            <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="9" cy="9" r="5.5"/><path d="M13.5 13.5L17 17"/></svg>
+          </button>
+          <button class="activity-btn" data-side="agents" type="button" title="Agents" aria-label="Agents">
+            <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3.5" y="5" width="13" height="10" rx="3"/><circle cx="7.5" cy="10" r="1.2" fill="currentColor"/><circle cx="12.5" cy="10" r="1.2" fill="currentColor"/><path d="M10 2.5V5"/></svg>
+            <span class="badge-dot" aria-hidden="true"></span>
+          </button>
+        </div>
+        <div class="activity-group">
+          <button class="activity-btn" type="button" title="Settings" aria-label="Settings">
+            <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="10" cy="10" r="2.7"/><path d="M10 3v2m0 10v2m7-7h-2M5 10H3m12-5-1.4 1.4M6.4 13.6 5 15m10 0-1.4-1.4M6.4 6.4 5 5"/></svg>
+          </button>
+        </div>
+      </nav>
+
+      <!-- Left Sidebar -->
+      <aside class="sidebar" aria-label="Explorer Sidebar">
+        <div class="panel-header">
+          <span class="panel-title" id="leftPanelTitle">Explorer</span>
+          <div class="panel-actions">
+            <button class="icon-btn" type="button" title="New File" aria-label="New File">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M8 3.5v9M3.5 8h9"/></svg>
+            </button>
+          </div>
+        </div>
+        <div class="tree" id="explorerView">
+          <div class="tree-root-label">
+            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 6l4 4 4-4"/></svg>
+            <span>FASTIDE</span>
+          </div>
+          <button class="tree-row indent-1" type="button">crates</button>
+          <button class="tree-row indent-2" type="button">app/src</button>
+          <button class="tree-row indent-3 selected" data-file="theme.rs" type="button">
+            <span>theme.rs</span><span class="git-flag flag-m">M</span>
+          </button>
+          <button class="tree-row indent-3" data-file="workbench.rs" type="button">
+            <span>workbench.rs</span><span class="git-flag flag-m">M</span>
+          </button>
+          <button class="tree-row indent-3" data-file="palette.rs" type="button">
+            <span>palette.rs</span><span class="git-flag flag-a">A</span>
+          </button>
+          <button class="tree-row indent-2" type="button">theme/src</button>
+          <button class="tree-row indent-3" data-file="lib.rs" type="button">
+            <span>lib.rs</span><span class="git-flag flag-m">M</span>
+          </button>
+          <button class="tree-row indent-1" data-file="Cargo.toml" type="button">
+            <span>Cargo.toml</span>
+          </button>
+        </div>
+      </aside>
+
+      <!-- Center Editor + Terminal -->
+      <main class="center" id="centerColumn">
+        <div class="tabs-bar" role="tablist" aria-label="Open editors">
+          <button class="tab active" role="tab" aria-selected="true" data-tab="theme.rs" type="button">
+            <span>theme.rs</span>
+            <span class="tab-dirty" aria-label="Unsaved changes"></span>
+            <span class="tab-close" aria-hidden="true">×</span>
+          </button>
+          <button class="tab" role="tab" aria-selected="false" data-tab="workbench.rs" type="button">
+            <span>workbench.rs</span>
+            <span class="tab-close" aria-hidden="true">×</span>
+          </button>
+          <button class="tab" role="tab" aria-selected="false" data-tab="palette.rs" type="button">
+            <span>palette.rs</span>
+            <span class="tab-close" aria-hidden="true">×</span>
+          </button>
+        </div>
+
+        <div class="breadcrumbs" aria-label="File path">
+          <div class="crumb-path">
+            <span>crates</span><span>›</span><span>app</span><span>›</span><span>src</span><span>›</span><span class="crumb-current" id="crumbFile">theme.rs</span>
+          </div>
+          <span class="diag-pill">✓ 0 errors · rust-analyzer</span>
+        </div>
+
+        <section class="editor-area" aria-label="Code editor" id="codeContainer"></section>
+
+        <section class="terminal" id="terminalPanel" aria-label="Integrated Terminal">
+          <div class="terminal-header">
+            <div class="term-tabs">
+              <button class="term-tab active" type="button"><span class="status-dot"></span> zsh · cargo</button>
+              <button class="term-tab" type="button">pi-agent</button>
+            </div>
+            <div class="panel-actions">
+              <button class="icon-btn" id="closeTermBtn" type="button" title="Hide Terminal" aria-label="Hide Terminal">
+                <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+              </button>
+            </div>
+          </div>
+          <div class="terminal-body">
+            <div><span class="term-prompt">~/fastIde</span> <span style="color:var(--fg-muted)">main</span> $ cargo test -p theme</div>
+            <div>   Compiling theme v0.1.0 (/home/dev/Desktop/personal/fastIde/crates/theme)</div>
+            <div>   <span class="term-ok">Finished</span> `test` profile [unoptimized + debuginfo] target(s) in 0.42s</div>
+            <div>   Running unittests src/lib.rs — <span class="term-ok">36 passed; 0 failed</span></div>
+          </div>
+        </section>
+      </main>
+
+      <!-- Right Sidebar: Source Control -->
+      <aside class="sidebar sidebar-right" aria-label="Source Control">
+        <div class="panel-header">
+          <span class="panel-title">Source Control</span>
+          <span class="count-pill">3</span>
+        </div>
+        <div class="git-body">
+          <div class="commit-box">
+            <textarea class="commit-input" aria-label="Commit message" placeholder="Message (Ctrl+Enter to commit on main)…">feat(ui): layered surfaces &amp; semantic tokens</textarea>
+            <button class="btn-primary" type="button">Commit to main</button>
+          </div>
+          <div>
+            <div class="git-section-title">
+              <span>Changes</span>
+              <span class="count-pill">3</span>
+            </div>
+            <div class="git-item"><span>theme.rs <span class="git-path">crates/app/src</span></span><span class="git-flag flag-m">M</span></div>
+            <div class="git-item"><span>workbench.rs <span class="git-path">crates/app/src</span></span><span class="git-flag flag-m">M</span></div>
+            <div class="git-item"><span>palette.rs <span class="git-path">crates/app/src/workbench</span></span><span class="git-flag flag-a">A</span></div>
+          </div>
+        </div>
+      </aside>
+    </div>
+
+    <!-- Status Bar -->
+    <footer class="statusbar" role="contentinfo">
+      <div class="status-group">
+        <button class="status-item status-branch" type="button">⎇ main</button>
+        <button class="status-item" type="button">✓ 0 ⚠ 0</button>
+        <button class="status-item" type="button">Agents: 1 idle</button>
+      </div>
+      <div class="status-group">
+        <button class="status-item" type="button">Ln 14, Col 28</button>
+        <button class="status-item" type="button">UTF-8</button>
+        <button class="status-item" type="button">Rust</button>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Elevated Command Palette -->
+  <div class="overlay" id="paletteOverlay" role="dialog" aria-modal="true" aria-label="Command Palette">
+    <div class="palette">
+      <div class="palette-input-wrap">
+        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14"/></svg>
+        <input class="palette-input" id="paletteInput" type="text" placeholder="Type a command or file name…" />
+        <span class="kbd">Esc</span>
+      </div>
+      <div class="palette-list" id="paletteList">
+        <button class="palette-row selected" type="button">
+          <span>Preferences: Color Theme <span class="palette-row-sub">36 built-in themes</span></span>
+          <span class="kbd">Ctrl+K T</span>
+        </button>
+        <button class="palette-row" type="button">
+          <span>View: Toggle Integrated Terminal <span class="palette-row-sub">Panel</span></span>
+          <span class="kbd">Ctrl+`</span>
+        </button>
+        <button class="palette-row" type="button">
+          <span>File: Open crates/app/src/theme.rs <span class="palette-row-sub">Recent</span></span>
+          <span class="kbd">↵</span>
+        </button>
+        <button class="palette-row" type="button">
+          <span>Layout: Customize Workbench Presets <span class="palette-row-sub">Workbench</span></span>
+          <span class="kbd">Ctrl+K L</span>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const FILES = {
+      "theme.rs": [
+        '<span class="kw">use</span> gpui::{Hsla, BoxShadow, px, hsla};',
+        '<span class="kw">use</span> theme::{Theme, Rgb};',
+        '',
+        '<span class="cm">/// Semantic UI tokens derived from any of the 36 built-in themes.</span>',
+        '<span class="kw">pub struct</span> <span class="ty">UiTokens</span> {',
+        '    <span class="kw">pub</span> surface_elevated: <span class="ty">Hsla</span>,',
+        '    <span class="kw">pub</span> hover_bg: <span class="ty">Hsla</span>,',
+        '    <span class="kw">pub</span> border_subtle: <span class="ty">Hsla</span>,',
+        '    <span class="kw">pub</span> accent: <span class="ty">Hsla</span>,',
+        '}',
+        '',
+        '<span class="kw">pub fn</span> <span class="fn">overlay_shadow</span>(is_light: <span class="ty">bool</span>) -&gt; <span class="ty">Vec</span>&lt;<span class="ty">BoxShadow</span>&gt; {',
+        '    <span class="kw">let</span> alpha = <span class="kw">if</span> is_light { <span class="nu">0.14</span> } <span class="kw">else</span> { <span class="nu">0.52</span> };',
+        '    <span class="mc">vec!</span>[<span class="ty">BoxShadow</span> { blur_radius: <span class="fn">px</span>(<span class="nu">28.0</span>), color: <span class="fn">hsla</span>(<span class="nu">0.0</span>, <span class="nu">0.0</span>, <span class="nu">0.0</span>, alpha), .. }]',
+        '}'
+      ],
+      "workbench.rs": [
+        '<span class="cm">/// Layered workbench chrome with unified density &amp; focus rings.</span>',
+        '<span class="kw">const</span> TITLEBAR_HEIGHT: <span class="ty">f32</span> = <span class="nu">38.0</span>;',
+        '<span class="kw">const</span> ACTIVITY_BAR_WIDTH: <span class="ty">f32</span> = <span class="nu">44.0</span>;',
+        '<span class="kw">const</span> TAB_BAR_HEIGHT: <span class="ty">f32</span> = <span class="nu">36.0</span>;',
+        '',
+        '<span class="kw">impl</span> <span class="ty">Workbench</span> {',
+        '    <span class="kw">pub fn</span> <span class="fn">render_tab</span>(&amp;<span class="kw">self</span>, title: &amp;<span class="ty">str</span>, active: <span class="ty">bool</span>) -&gt; <span class="kw">impl</span> <span class="ty">IntoElement</span> {',
+        '        div().<span class="fn">rounded_t</span>(<span class="fn">px</span>(<span class="nu">6.0</span>)).<span class="fn">px</span>(<span class="fn">px</span>(<span class="nu">12.0</span>)).<span class="fn">child</span>(title)',
+        '    }',
+        '}'
+      ],
+      "palette.rs": [
+        '<span class="cm">/// Elevated command palette with backdrop dim and keyboard navigation.</span>',
+        '<span class="kw">pub fn</span> <span class="fn">render_palette</span>(&amp;<span class="kw">self</span>, tokens: &amp;<span class="ty">UiTokens</span>) -&gt; <span class="kw">impl</span> <span class="ty">IntoElement</span> {',
+        '    div()',
+        '        .<span class="fn">w</span>(<span class="fn">px</span>(<span class="nu">560.0</span>))',
+        '        .<span class="fn">rounded</span>(<span class="fn">px</span>(<span class="nu">12.0</span>))',
+        '        .<span class="fn">bg</span>(tokens.surface_elevated)',
+        '        .<span class="fn">shadow</span>(<span class="fn">overlay_shadow</span>(tokens.is_light))',
+        '}'
+      ]
+    };
+
+    const codeContainer = document.getElementById('codeContainer');
+    const crumbFile = document.getElementById('crumbFile');
+    function renderFile(name) {
+      const lines = FILES[name] || FILES['theme.rs'];
+      crumbFile.textContent = name;
+      codeContainer.innerHTML = lines.map((line, i) =>
+        `<div class="code-line ${i === 12 ? 'current' : ''}"><span class="ln">${i + 1}</span><span class="code">${line || ' '}</span></div>`
+      ).join('');
+      document.querySelectorAll('.tab').forEach(t => {
+        const match = t.dataset.tab === name;
+        t.classList.toggle('active', match);
+        t.setAttribute('aria-selected', match ? 'true' : 'false');
+      });
+      document.querySelectorAll('.tree-row[data-file]').forEach(r => {
+        r.classList.toggle('selected', r.dataset.file === name);
+      });
+    }
+    renderFile('theme.rs');
+
+    document.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => renderFile(t.dataset.tab)));
+    document.querySelectorAll('.tree-row[data-file]').forEach(r => r.addEventListener('click', () => renderFile(r.dataset.file)));
+
+    // Theme toggle
+    const themeToggle = document.getElementById('themeToggle');
+    const themeLabel = document.getElementById('themeLabel');
+    themeToggle.addEventListener('click', () => {
+      const root = document.documentElement;
+      const next = root.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+      root.setAttribute('data-theme', next);
+      themeLabel.textContent = next === 'dark' ? 'Dark' : 'Light';
+    });
+
+    // Terminal toggle
+    const centerColumn = document.getElementById('centerColumn');
+    const terminalPanel = document.getElementById('terminalPanel');
+    const toggleTermBtn = document.getElementById('toggleTermBtn');
+    const closeTermBtn = document.getElementById('closeTermBtn');
+    function toggleTerm() {
+      const hidden = terminalPanel.classList.toggle('hidden');
+      centerColumn.classList.toggle('terminal-hidden', hidden);
+      toggleTermBtn.classList.toggle('active', !hidden);
+    }
+    toggleTermBtn.addEventListener('click', toggleTerm);
+    closeTermBtn.addEventListener('click', toggleTerm);
+
+    // Activity bar switching
+    const leftPanelTitle = document.getElementById('leftPanelTitle');
+    document.querySelectorAll('.activity-btn[data-side]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.activity-btn[data-side]').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        leftPanelTitle.textContent = btn.dataset.side.toUpperCase();
+      });
+    });
+
+    // Command palette
+    const overlay = document.getElementById('paletteOverlay');
+    const paletteInput = document.getElementById('paletteInput');
+    function openPalette() { overlay.classList.add('open'); paletteInput.focus(); }
+    function closePalette() { overlay.classList.remove('open'); }
+    document.getElementById('openPaletteBtn').addEventListener('click', openPalette);
+    overlay.addEventListener('click', e => { if (e.target === overlay) closePalette(); });
+    document.addEventListener('keydown', e => {
+      if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'p' || e.key.toLowerCase() === 'k')) {
+        e.preventDefault();
+        overlay.classList.contains('open') ? closePalette() : openPalette();
+      } else if (e.key === 'Escape') {
+        closePalette();
+      }
+    });
+  </script>
+</body>
+</html>

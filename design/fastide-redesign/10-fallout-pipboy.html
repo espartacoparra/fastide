@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="green">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>fastIde — 10 Fallout Pip-Boy (RobCo Retro-CRT)</title>
+  <style>
+    :root {
+      --font-mono: ui-monospace, "Cascadia Mono", "JetBrains Mono", Consolas, "Courier New", monospace;
+      --t: 110ms linear;
+    }
+
+    [data-theme="green"] {
+      --bg-crt: #050d06;
+      --bg-panel: #08150a;
+      --bg-selected: #1cff64;
+      --fg-on-selected: #041006;
+      --bg-hover: rgba(28, 255, 100, 0.14);
+      --fg: #1cff64;
+      --fg-dim: #14a644;
+      --border: #1cff64;
+      --border-dim: rgba(28, 255, 100, 0.35);
+      --glow: 0 0 8px rgba(28, 255, 100, 0.45);
+      --backdrop: rgba(2, 8, 3, 0.78);
+    }
+
+    [data-theme="amber"] {
+      --bg-crt: #100a02;
+      --bg-panel: #191003;
+      --bg-selected: #ffb000;
+      --fg-on-selected: #140c01;
+      --bg-hover: rgba(255, 176, 0, 0.14);
+      --fg: #ffb000;
+      --fg-dim: #b87d00;
+      --border: #ffb000;
+      --border-dim: rgba(255, 176, 0, 0.36);
+      --glow: 0 0 8px rgba(255, 176, 0, 0.45);
+      --backdrop: rgba(10, 6, 1, 0.78);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      height: 100%; width: 100%; overflow: hidden;
+      font-family: var(--font-mono); font-size: 13px; color: var(--fg);
+      background: var(--bg-crt);
+      text-shadow: 0 0 3px rgba(28, 255, 100, 0.25);
+    }
+    button, input { font: inherit; color: inherit; background: transparent; border: none; }
+    button { cursor: pointer; transition: background var(--t), color var(--t); }
+    :focus-visible { outline: 2px solid var(--border); outline-offset: -2px; }
+
+    .pipboy {
+      display: grid; grid-template-rows: 48px 1fr 30px;
+      height: 100vh; padding: 10px; gap: 8px;
+      background-image: repeating-linear-gradient(0deg, rgba(0,0,0,0.22) 0px, rgba(0,0,0,0.22) 1px, transparent 1px, transparent 3px);
+    }
+
+    /* Classic Pip-Boy Section Nav */
+    .pip-header {
+      display: flex; align-items: flex-end; justify-content: space-between;
+      border-bottom: 2px solid var(--border); padding: 0 8px 6px;
+    }
+    .pip-tabs { display: flex; gap: 18px; }
+    .pip-tab {
+      padding: 4px 10px; font-weight: 700; letter-spacing: 0.12em;
+      text-transform: uppercase; color: var(--fg-dim);
+      border: 2px solid transparent; border-bottom: none;
+    }
+    .pip-tab:hover { color: var(--fg); }
+    .pip-tab.active {
+      color: var(--fg); border-color: var(--border); background: var(--bg-panel);
+      box-shadow: var(--glow);
+    }
+
+    .pip-actions { display: flex; gap: 8px; align-items: center; }
+    .pip-btn {
+      padding: 4px 10px; border: 1px solid var(--border);
+      font-size: 11.5px; font-weight: 700; text-transform: uppercase;
+    }
+    .pip-btn:hover { background: var(--bg-selected); color: var(--fg-on-selected); text-shadow: none; }
+
+    /* Main Split */
+    .body {
+      display: grid; grid-template-columns: 260px 1fr 270px; gap: 10px;
+      min-height: 0;
+    }
+
+    .crt-box {
+      border: 2px solid var(--border-dim); background: var(--bg-panel);
+      display: flex; flex-direction: column; min-height: 0;
+    }
+    .box-head {
+      padding: 6px 10px; border-bottom: 1px solid var(--border-dim);
+      font-weight: 700; letter-spacing: 0.1em; font-size: 11.5px;
+      display: flex; justify-content: space-between;
+    }
+
+    .list { flex: 1; padding: 8px; display: flex; flex-direction: column; gap: 4px; overflow-y: auto; }
+    .item {
+      display: flex; justify-content: space-between; align-items: center;
+      padding: 6px 10px; text-align: left; width: 100%; font-weight: 600;
+    }
+    .item:hover { background: var(--bg-hover); }
+    .item.selected { background: var(--bg-selected); color: var(--fg-on-selected); text-shadow: none; }
+
+    .editor-box { display: grid; grid-template-rows: 32px 1fr; }
+    .file-tabs { display: flex; border-bottom: 1px solid var(--border-dim); }
+    .f-tab {
+      padding: 0 14px; border-right: 1px solid var(--border-dim);
+      font-size: 12px; color: var(--fg-dim); font-weight: 700;
+    }
+    .f-tab.active { background: var(--bg-selected); color: var(--fg-on-selected); text-shadow: none; }
+
+    .code-area { overflow: auto; padding: 12px 0; line-height: 22px; }
+    .line { display: grid; grid-template-columns: 48px 1fr; padding-right: 16px; }
+    .line.current { background: var(--bg-hover); }
+    .ln { text-align: right; padding-right: 14px; color: var(--fg-dim); user-select: none; }
+    .code { white-space: pre; }
+
+    .stats { padding: 10px; display: flex; flex-direction: column; gap: 10px; font-size: 12px; }
+    .meter { display: flex; flex-direction: column; gap: 4px; }
+    .bar { height: 10px; border: 1px solid var(--border); padding: 1px; }
+    .bar > span { display: block; height: 100%; background: var(--fg); }
+
+    .pip-footer {
+      display: flex; align-items: center; justify-content: space-between;
+      border-top: 2px solid var(--border); padding: 4px 8px 0;
+      font-size: 11.5px; font-weight: 700; letter-spacing: 0.08em;
+    }
+
+    .overlay {
+      position: fixed; inset: 0; background: var(--backdrop);
+      display: none; align-items: flex-start; justify-content: center; padding-top: 80px; z-index: 50;
+    }
+    .overlay.open { display: flex; }
+    .palette { width: 520px; background: var(--bg-panel); border: 2px solid var(--border); box-shadow: var(--glow); }
+    .palette input { width: 100%; padding: 12px 14px; border-bottom: 2px solid var(--border-dim); outline: none; }
+    .p-list { padding: 8px; display: flex; flex-direction: column; gap: 4px; }
+  </style>
+</head>
+<body>
+  <div class="pipboy">
+    <header class="pip-header" role="banner">
+      <nav class="pip-tabs" aria-label="Pip-Boy Modes">
+        <button class="pip-tab active" type="button">CODE</button>
+        <button class="pip-tab" type="button">DATA</button>
+        <button class="pip-tab" type="button">GIT</button>
+        <button class="pip-tab" type="button">TERM</button>
+      </nav>
+      <div class="pip-actions">
+        <button class="pip-btn" id="cmdBtn" type="button">ROBCO CMD [CTRL+K]</button>
+        <button class="pip-btn" id="crtBtn" type="button">CRT: GREEN</button>
+      </div>
+    </header>
+
+    <div class="body">
+      <aside class="crt-box" aria-label="Vault Files">
+        <div class="box-head"><span>ROBCO // FILES</span><span>04</span></div>
+        <div class="list">
+          <button class="item selected" data-file="pipboy.rs" type="button"><span>&gt; pipboy.rs</span><span>[M]</span></button>
+          <button class="item" data-file="theme.rs" type="button"><span>&nbsp; theme.rs</span><span>[M]</span></button>
+          <button class="item" data-file="workbench.rs" type="button"><span>&nbsp; workbench.rs</span><span>[A]</span></button>
+          <button class="item" data-file="Cargo.toml" type="button"><span>&nbsp; Cargo.toml</span><span>---</span></button>
+        </div>
+      </aside>
+
+      <main class="crt-box editor-box">
+        <div class="file-tabs" role="tablist">
+          <button class="f-tab active" data-tab="pipboy.rs" type="button">PIPBOY.RS</button>
+          <button class="f-tab" data-tab="theme.rs" type="button">THEME.RS</button>
+          <button class="f-tab" data-tab="workbench.rs" type="button">WORKBENCH.RS</button>
+        </div>
+        <section class="code-area" id="codeArea" aria-label="Code editor"></section>
+      </main>
+
+      <aside class="crt-box" aria-label="System Diagnostics">
+        <div class="box-head"><span>V.A.T.S // STATUS</span><span>OK</span></div>
+        <div class="stats">
+          <div class="meter">
+            <div style="display:flex;justify-content:space-between;"><span>BUILD INTEGRITY</span><span>100%</span></div>
+            <div class="bar"><span style="width:100%"></span></div>
+          </div>
+          <div class="meter">
+            <div style="display:flex;justify-content:space-between;"><span>TESTS PASSED</span><span>36/36</span></div>
+            <div class="bar"><span style="width:100%"></span></div>
+          </div>
+          <div class="meter">
+            <div style="display:flex;justify-content:space-between;"><span>RADS / WARNINGS</span><span>0</span></div>
+            <div class="bar"><span style="width:4%"></span></div>
+          </div>
+        </div>
+      </aside>
+    </div>
+
+    <footer class="pip-footer" role="contentinfo">
+      <span>ROBCO INDUSTRIES UNIFIED OS // BRANCH: MAIN</span>
+      <span>HP 100/100 // AP 99/99 // RUST</span>
+    </footer>
+  </div>
+
+  <div class="overlay" id="overlay" role="dialog" aria-modal="true">
+    <div class="palette">
+      <input id="pIn" type="text" placeholder="&gt; ENTER ROBCO COMMAND OR UI STYLE…" />
+      <div class="p-list">
+        <button class="item selected" type="button"><span>UI_STYLE: FALLOUT PIP-BOY 3000</span><span>ACTIVE</span></button>
+        <button class="item" type="button"><span>UI_STYLE: MARATHON GRAPHIC</span><span>SELECT</span></button>
+        <button class="item" type="button"><span>UI_STYLE: EVANGELION NERV</span><span>SELECT</span></button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const CODE = {
+      "pipboy.rs": [
+        '// ROBCO INDUSTRIES (TM) TERMLINK PROTOCOL — FASTIDE EDITION',
+        'pub struct PipBoyStyle {',
+        '    pub phosphor_green: Rgb, // #1cff64',
+        '    pub phosphor_amber: Rgb, // #ffb000',
+        '    pub crt_scanlines: bool,',
+        '}',
+        '',
+        'pub fn boot_vault_workspace() -> bool { true }'
+      ],
+      "theme.rs": ['// Phosphor green & New Vegas amber CRT palettes.', 'pub const PIP_GREEN: u32 = 0x1cff64;'],
+      "workbench.rs": ['// Inverted solid selection bars + bordered CRT modules.', 'pub fn is_pipboy(&self) -> bool { true }']
+    };
+    const codeArea = document.getElementById('codeArea');
+    function openF(f) {
+      const lines = CODE[f] || CODE['pipboy.rs'];
+      codeArea.innerHTML = lines.map((l, i) => `<div class="line ${i === 4 ? 'current' : ''}"><span class="ln">${String(i+1).padStart(2,'0')}</span><span class="code">${l || ' '}</span></div>`).join('');
+      document.querySelectorAll('.f-tab').forEach(t => t.classList.toggle('active', t.dataset.tab === f));
+      document.querySelectorAll('.item[data-file]').forEach(r => r.classList.toggle('selected', r.dataset.file === f));
+    }
+    openF('pipboy.rs');
+    document.querySelectorAll('.f-tab').forEach(t => t.addEventListener('click', () => openF(t.dataset.tab)));
+    document.querySelectorAll('.item[data-file]').forEach(r => r.addEventListener('click', () => openF(r.dataset.file)));
+    const crtBtn = document.getElementById('crtBtn');
+    crtBtn.addEventListener('click', () => {
+      const next = document.documentElement.getAttribute('data-theme') === 'green' ? 'amber' : 'green';
+      document.documentElement.setAttribute('data-theme', next);
+      crtBtn.textContent = 'CRT: ' + next.toUpperCase();
+    });
+    const overlay = document.getElementById('overlay');
+    const pIn = document.getElementById('pIn');
+    document.getElementById('cmdBtn').addEventListener('click', () => { overlay.classList.add('open'); pIn.focus(); });
+    overlay.addEventListener('click', e => { if (e.target === overlay) overlay.classList.remove('open'); });
+    document.addEventListener('keydown', e => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); overlay.classList.toggle('open'); pIn.focus(); }
+      if (e.key === 'Escape') overlay.classList.remove('open');
+    });
+  </script>
+</body>
+</html>

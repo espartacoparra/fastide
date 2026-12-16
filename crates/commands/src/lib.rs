@@ -285,6 +285,8 @@ pub const BUILTIN_COMMANDS: &[CommandMeta] = &[
     ),
     CommandMeta::new("editor.action.goToReferences", "Go", "Go to References"),
     CommandMeta::new("workbench.action.selectTheme", "Preferences", "Color Theme"),
+    CommandMeta::new("workbench.action.selectUiStyle", "Preferences", "UI Style"),
+    CommandMeta::new("workbench.action.selectFont", "Preferences", "Font Family"),
     CommandMeta::new(
         "workbench.action.importVsixTheme",
         "Preferences",
@@ -561,6 +563,32 @@ mod tests {
 
         let save = reg.search("save");
         assert_eq!(save[0].id, "workbench.action.files.save");
+    }
+
+    #[test]
+    fn select_ui_style_is_registered_under_preferences() {
+        let reg = CommandRegistry::with_builtins();
+        let meta = reg
+            .get("workbench.action.selectUiStyle")
+            .expect("SelectUiStyle command registered");
+        assert_eq!(meta.display_label(), "Preferences: UI Style");
+        assert!(reg
+            .search("ui style")
+            .iter()
+            .any(|m| m.id == "workbench.action.selectUiStyle"));
+    }
+
+    #[test]
+    fn select_font_is_registered_under_preferences() {
+        let reg = CommandRegistry::with_builtins();
+        let meta = reg
+            .get("workbench.action.selectFont")
+            .expect("SelectFont command registered");
+        assert_eq!(meta.display_label(), "Preferences: Font Family");
+        assert!(reg
+            .search("font family")
+            .iter()
+            .any(|m| m.id == "workbench.action.selectFont"));
     }
 
     #[test]

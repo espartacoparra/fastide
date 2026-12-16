@@ -7,6 +7,8 @@ use serde_json::Value;
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
     pub font_size: f32,
+    /// `"editor.fontFamily"`; `None` keeps the platform default monospace font.
+    pub font_family: Option<String>,
     pub tab_size: usize,
     pub insert_spaces: bool,
     pub word_wrap: bool,
@@ -14,15 +16,20 @@ pub struct Settings {
     pub format_on_save: bool,
     pub color_theme: String,
     pub color_theme_configured: bool,
+    pub ui_style: String,
     pub error_lens_enabled: bool,
     pub agent_web_port: u16,
     pub agent_web_bind_lan: bool,
 }
 
+/// Default switchable UI style id (`"workbench.uiStyle"`).
+pub const DEFAULT_UI_STYLE: &str = "layered-atelier";
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
             font_size: 14.0,
+            font_family: None,
             tab_size: 4,
             insert_spaces: true,
             word_wrap: true,
@@ -30,6 +37,7 @@ impl Default for Settings {
             format_on_save: false,
             color_theme: "Dark+".to_string(),
             color_theme_configured: false,
+            ui_style: DEFAULT_UI_STYLE.to_string(),
             error_lens_enabled: true,
             agent_web_port: 7842,
             agent_web_bind_lan: true,
@@ -80,6 +88,10 @@ impl Settings {
         if let Some(v) = obj.get("editor.fontSize").and_then(Value::as_f64) {
             self.font_size = (v as f32).clamp(8.0, 32.0);
         }
+        if let Some(v) = obj.get("editor.fontFamily").and_then(Value::as_str) {
+            let trimmed = v.trim();
+            self.font_family = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        }
         if let Some(v) = obj.get("editor.tabSize").and_then(Value::as_u64) {
             self.tab_size = (v as usize).clamp(1, 16);
         }
@@ -105,6 +117,9 @@ impl Settings {
         if let Some(v) = obj.get("workbench.colorTheme").and_then(Value::as_str) {
             self.color_theme = v.to_string();
             self.color_theme_configured = true;
+        }
+        if let Some(v) = obj.get("workbench.uiStyle").and_then(Value::as_str) {
+            self.ui_style = v.to_string();
         }
         if let Some(v) = obj.get("errorLens.enabled").and_then(Value::as_bool) {
             self.error_lens_enabled = v;
@@ -157,11 +172,69 @@ impl Settings {
         let _ = std::fs::write(path, updated);
     }
 
+    /// Updates `"workbench.uiStyle"` in `settings.json`, mirroring
+    /// [`Settings::persist_color_theme`]. An existing key is replaced in place
+    /// (comments kept); when absent the file is re-serialized, as for the theme.
+    pub fn persist_ui_style(path: &Path, style_id: &str) -> std::io::Result<()> {
+        let raw = std::fs::read_to_string(path)?;
+        let escaped = serde_json::to_string(style_id).unwrap_or_else(|_| format!("\"{style_id}\""));
+        let updated = if let Some(replaced) =
+            replace_json_string_field(&raw, "workbench.uiStyle", &escaped)
+        {
+            replaced
+        } else {
+            let mut val = serde_json::from_str::<Value>(&strip_jsonc(&raw))
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+            let obj = val.as_object_mut().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "settings root is not an object",
+                )
+            })?;
+            obj.insert(
+                "workbench.uiStyle".to_string(),
+                Value::String(style_id.to_string()),
+            );
+            serde_json::to_string_pretty(&val)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?
+        };
+        std::fs::write(path, updated)
+    }
+
+    /// Updates `"editor.fontFamily"` in `settings.json`, mirroring
+    /// [`Settings::persist_ui_style`]: an existing key is replaced in place (comments
+    /// kept), otherwise the key is inserted; a missing file is an error.
+    pub fn persist_font_family(path: &Path, font_family: &str) -> std::io::Result<()> {
+        let raw = std::fs::read_to_string(path)?;
+        let escaped = serde_json::to_string(font_family).unwrap_or_else(|_| format!("\"{font_family}\""));
+        let updated = if let Some(replaced) =
+            replace_json_string_field(&raw, "editor.fontFamily", &escaped)
+        {
+            replaced
+        } else {
+            let mut val = serde_json::from_str::<Value>(&strip_jsonc(&raw))
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+            let obj = val.as_object_mut().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "settings root is not an object",
+                )
+            })?;
+            obj.insert(
+                "editor.fontFamily".to_string(),
+                Value::String(font_family.to_string()),
+            );
+            serde_json::to_string_pretty(&val)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?
+        };
+        std::fs::write(path, updated)
+    }
+
     /// Updates `"editor.formatOnSave"` in `settings.json`, creating the file from
     /// the default template if it does not yet exist.
     pub fn persist_format_on_save(path: &Path, enabled: bool) {
-        let raw = std::fs::read_to_string(path)
-            .unwrap_or_else(|_| Self::default_template().to_string());
+        let raw =
+            std::fs::read_to_string(path).unwrap_or_else(|_| Self::default_template().to_string());
         let Ok(mut val) = serde_json::from_str::<Value>(&strip_jsonc(&raw)) else {
             return;
         };
@@ -429,6 +502,103 @@ mod tests {
         assert!(reloaded.color_theme_configured);
         assert_eq!(reloaded.font_size, 15.0);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn persist_ui_style_replaces_or_inserts_value() {
+        let path = std::env::temp_dir().join(format!(
+            "fastide-settings-ui-style-test-{}.json",
+            std::process::id()
+        ));
+        // Insert path: key absent.
+        std::fs::write(&path, r#"{ "editor.fontSize": 15 }"#).unwrap();
+        Settings::persist_ui_style(&path, "cyberpunk-netrunner").unwrap();
+        let inserted = std::fs::read_to_string(&path).unwrap();
+        let mut reloaded = Settings::default();
+        reloaded.apply_jsonc(&inserted).unwrap();
+        assert_eq!(reloaded.ui_style, "cyberpunk-netrunner");
+        assert_eq!(reloaded.font_size, 15.0);
+
+        // Replace path: key present, value updated in place.
+        Settings::persist_ui_style(&path, "evangelion-nerv").unwrap();
+        let replaced = std::fs::read_to_string(&path).unwrap();
+        let mut reloaded = Settings::default();
+        reloaded.apply_jsonc(&replaced).unwrap();
+        assert_eq!(reloaded.ui_style, "evangelion-nerv");
+        assert_eq!(replaced.matches("workbench.uiStyle").count(), 1);
+
+        // Missing file is reported as an error, not silently created.
+        let _ = std::fs::remove_file(&path);
+        assert!(Settings::persist_ui_style(&path, "quiet-focus").is_err());
+    }
+
+    #[test]
+    fn ui_style_defaults_when_absent_and_round_trips_custom_value() {
+        let mut s = Settings::default();
+        assert_eq!(s.ui_style, "layered-atelier");
+
+        // Existing settings.json without the key keeps the default.
+        s.apply_jsonc(r#"{ "editor.fontSize": 15 }"#).unwrap();
+        assert_eq!(s.ui_style, "layered-atelier");
+
+        // A custom value is read back verbatim.
+        s.apply_jsonc(r#"{ "workbench.uiStyle": "classic-vscode", }"#)
+            .unwrap();
+        assert_eq!(s.ui_style, "classic-vscode");
+
+        // A later file without the key does not clobber the applied value.
+        s.apply_jsonc(r#"{ "editor.tabSize": 2 }"#).unwrap();
+        assert_eq!(s.ui_style, "classic-vscode");
+
+        // Wrong-typed values are ignored, keeping the previous value.
+        s.apply_jsonc(r#"{ "workbench.uiStyle": 3 }"#).unwrap();
+        assert_eq!(s.ui_style, "classic-vscode");
+    }
+
+    #[test]
+    fn persist_font_family_replaces_or_inserts_value() {
+        let path = std::env::temp_dir().join(format!(
+            "fastide-settings-font-family-test-{}.json",
+            std::process::id()
+        ));
+        // Insert path: key absent, other settings and defaults survive.
+        std::fs::write(&path, r#"{ "editor.fontSize": 15 }"#).unwrap();
+        Settings::persist_font_family(&path, "JetBrains Mono").unwrap();
+        let inserted = std::fs::read_to_string(&path).unwrap();
+        let mut reloaded = Settings::default();
+        reloaded.apply_jsonc(&inserted).unwrap();
+        assert_eq!(reloaded.font_family.as_deref(), Some("JetBrains Mono"));
+        assert_eq!(reloaded.font_size, 15.0);
+
+        // Replace path: key present, value updated in place, single occurrence.
+        Settings::persist_font_family(&path, "Fira Code").unwrap();
+        let replaced = std::fs::read_to_string(&path).unwrap();
+        let mut reloaded = Settings::default();
+        reloaded.apply_jsonc(&replaced).unwrap();
+        assert_eq!(reloaded.font_family.as_deref(), Some("Fira Code"));
+        assert_eq!(replaced.matches("editor.fontFamily").count(), 1);
+
+        // Missing file is reported as an error, not silently created.
+        let _ = std::fs::remove_file(&path);
+        assert!(Settings::persist_font_family(&path, "Hack").is_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn font_family_defaults_to_none_and_empty_means_system_default() {
+        let mut s = Settings::default();
+        assert_eq!(s.font_family, None);
+
+        s.apply_jsonc(r#"{ "editor.fontFamily": "Cascadia Code", }"#)
+            .unwrap();
+        assert_eq!(s.font_family.as_deref(), Some("Cascadia Code"));
+
+        // Empty or wrong-typed values fall back to the platform default (None) / keep previous.
+        s.apply_jsonc(r#"{ "editor.fontFamily": "   " }"#).unwrap();
+        assert_eq!(s.font_family, None);
+        s.apply_jsonc(r#"{ "editor.fontFamily": "Hack" }"#).unwrap();
+        s.apply_jsonc(r#"{ "editor.fontFamily": 7 }"#).unwrap();
+        assert_eq!(s.font_family.as_deref(), Some("Hack"));
     }
 
     #[test]

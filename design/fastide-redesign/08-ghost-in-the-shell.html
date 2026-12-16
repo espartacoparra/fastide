@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>fastIde — 08 Section 9 (Ghost in the Shell Tactical)</title>
+  <style>
+    :root {
+      --font-mono: ui-monospace, "JetBrains Mono", "Cascadia Code", "SF Mono", Consolas, monospace;
+      --font-ui: "Segoe UI", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+      --t: 130ms ease;
+    }
+
+    [data-theme="dark"] {
+      --bg-abyss: #050a0d;
+      --bg-panel: #081217;
+      --bg-editor: #060e12;
+      --bg-card: #0c1a21;
+      --bg-hover: rgba(46, 229, 157, 0.08);
+      --bg-selected: rgba(46, 229, 157, 0.16);
+
+      --border-grid: rgba(46, 229, 157, 0.22);
+      --border-strong: #2ee59d;
+
+      --fg-primary: #d8f8ec;
+      --fg-secondary: #7eb3a0;
+      --fg-muted: #467063;
+
+      --phosphor: #2ee59d;
+      --amber: #ffb020;
+      --alert: #ff5c6c;
+
+      --syn-kw: #ffb020;
+      --syn-fn: #2ee59d;
+      --syn-type: #5ce1e6;
+      --syn-str: #9ef0c8;
+      --syn-num: #ffd166;
+      --syn-cm: #467063;
+      --line-hl: rgba(46, 229, 157, 0.075);
+      --backdrop: rgba(3, 7, 10, 0.75);
+    }
+
+    [data-theme="light"] {
+      --bg-abyss: #e7efec;
+      --bg-panel: #f2f7f5;
+      --bg-editor: #fafdfb;
+      --bg-card: #e5f0ec;
+      --bg-hover: rgba(5, 122, 85, 0.08);
+      --bg-selected: rgba(5, 122, 85, 0.14);
+
+      --border-grid: rgba(5, 122, 85, 0.24);
+      --border-strong: #047857;
+
+      --fg-primary: #0b241d;
+      --fg-secondary: #2e594c;
+      --fg-muted: #567d71;
+
+      --phosphor: #047857;
+      --amber: #b45309;
+      --alert: #dc2626;
+
+      --syn-kw: #b45309;
+      --syn-fn: #047857;
+      --syn-type: #0e7490;
+      --syn-str: #15803d;
+      --syn-num: #c2410c;
+      --syn-cm: #567d71;
+      --line-hl: rgba(4, 120, 87, 0.06);
+      --backdrop: rgba(11, 36, 29, 0.28);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      height: 100%; width: 100%; overflow: hidden;
+      font-family: var(--font-mono); font-size: 12.5px; color: var(--fg-primary);
+      background: var(--bg-abyss); -webkit-font-smoothing: antialiased;
+    }
+    button, input { font: inherit; color: inherit; background: transparent; border: none; }
+    button { cursor: pointer; transition: background var(--t), color var(--t), border-color var(--t); }
+    :focus-visible { outline: 2px solid var(--phosphor); outline-offset: -2px; }
+    @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; } }
+
+    .sec9 {
+      display: grid; grid-template-rows: 40px 1fr 26px;
+      height: 100vh;
+    }
+
+    .topbar {
+      display: grid; grid-template-columns: 1fr auto 1fr; align-items: center;
+      padding: 0 12px; background: var(--bg-panel); border-bottom: 1px solid var(--border-grid);
+    }
+    .sec-tag {
+      display: inline-flex; align-items: center; gap: 8px;
+      font-weight: 700; letter-spacing: 0.1em; color: var(--phosphor); font-size: 11.5px;
+    }
+    .pulse { width: 8px; height: 8px; border-radius: 50%; background: var(--phosphor); box-shadow: 0 0 8px var(--phosphor); }
+
+    .dive-cmd {
+      display: flex; align-items: center; justify-content: space-between; gap: 24px;
+      min-width: 370px; height: 26px; padding: 0 10px;
+      background: var(--bg-abyss); border: 1px solid var(--border-grid);
+      color: var(--fg-secondary); font-size: 11.5px;
+    }
+    .dive-cmd:hover { border-color: var(--phosphor); color: var(--fg-primary); }
+
+    .top-right { display: flex; justify-content: flex-end; gap: 8px; }
+    .tac-btn {
+      height: 24px; padding: 0 9px; border: 1px solid var(--border-grid);
+      background: var(--bg-card); font-size: 11px; letter-spacing: 0.06em; color: var(--fg-secondary);
+    }
+    .tac-btn:hover { border-color: var(--phosphor); color: var(--phosphor); }
+    .tac-btn.amber { border-color: var(--amber); color: var(--amber); }
+
+    .body {
+      display: grid; grid-template-columns: 248px 1fr 290px;
+      min-height: 0;
+    }
+
+    .pane {
+      background: var(--bg-panel); border-right: 1px solid var(--border-grid);
+      display: flex; flex-direction: column; min-height: 0;
+    }
+    .pane-right { border-right: none; border-left: 1px solid var(--border-grid); }
+
+    .pane-head {
+      display: flex; align-items: center; justify-content: space-between;
+      height: 32px; padding: 0 10px; border-bottom: 1px solid var(--border-grid);
+      font-size: 10.5px; letter-spacing: 0.12em; text-transform: uppercase; color: var(--phosphor);
+      background: var(--bg-card);
+    }
+
+    .tree { flex: 1; padding: 8px; display: flex; flex-direction: column; gap: 2px; overflow-y: auto; }
+    .node {
+      display: flex; align-items: center; justify-content: space-between;
+      height: 27px; padding: 0 8px; color: var(--fg-secondary);
+      border-left: 2px solid transparent; text-align: left; width: 100%;
+    }
+    .node:hover { background: var(--bg-hover); color: var(--fg-primary); }
+    .node.selected { background: var(--bg-selected); color: var(--phosphor); border-left-color: var(--phosphor); font-weight: 700; }
+    .idx { color: var(--fg-muted); margin-right: 6px; font-size: 10.5px; }
+
+    /* Center Tactical Editor */
+    .center {
+      display: grid; grid-template-rows: 32px 1fr;
+      background: var(--bg-editor); min-height: 0; min-width: 0;
+    }
+    .tabs {
+      display: flex; align-items: stretch; border-bottom: 1px solid var(--border-grid);
+      background: var(--bg-abyss);
+    }
+    .tab {
+      display: inline-flex; align-items: center; gap: 8px;
+      padding: 0 14px; border-right: 1px solid var(--border-grid);
+      font-size: 11.5px; color: var(--fg-muted);
+    }
+    .tab:hover { color: var(--fg-primary); background: var(--bg-hover); }
+    .tab.active {
+      background: var(--bg-editor); color: var(--phosphor); font-weight: 700;
+      box-shadow: inset 0 -2px 0 var(--phosphor);
+    }
+
+    .editor {
+      overflow: auto; padding: 14px 0;
+      font-size: 13px; line-height: 23px;
+      background-image:
+        linear-gradient(to right, rgba(46,229,157,0.03) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(46,229,157,0.03) 1px, transparent 1px);
+      background-size: 28px 28px;
+    }
+    .line { display: grid; grid-template-columns: 54px 1fr; padding-right: 18px; }
+    .line.current { background: var(--line-hl); }
+    .ln { text-align: right; padding-right: 16px; color: var(--fg-muted); user-select: none; }
+    .line.current .ln { color: var(--phosphor); font-weight: 700; }
+    .code { white-space: pre; }
+    .kw { color: var(--syn-kw); font-weight: 600; }
+    .fn { color: var(--syn-fn); }
+    .ty { color: var(--syn-type); }
+    .st { color: var(--syn-str); }
+    .nu { color: var(--syn-num); }
+    .cm { color: var(--syn-cm); font-style: italic; }
+
+    /* Right Net-Dive Tactical Feed */
+    .feed { padding: 10px; display: flex; flex-direction: column; gap: 10px; overflow-y: auto; }
+    .dossier {
+      border: 1px solid var(--border-grid); background: var(--bg-card);
+      padding: 9px 10px; display: flex; flex-direction: column; gap: 6px;
+    }
+    .dossier-title { font-size: 10.5px; color: var(--amber); letter-spacing: 0.1em; text-transform: uppercase; font-weight: 700; }
+    .log-line { font-size: 11.5px; color: var(--fg-secondary); line-height: 1.5; }
+    .log-ok { color: var(--phosphor); }
+
+    .status {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 0 12px; background: var(--bg-panel); border-top: 1px solid var(--border-grid);
+      font-size: 11px; color: var(--fg-secondary);
+    }
+
+    .overlay {
+      position: fixed; inset: 0; background: var(--backdrop);
+      display: none; align-items: flex-start; justify-content: center; padding-top: 78px; z-index: 50;
+    }
+    .overlay.open { display: flex; }
+    .palette {
+      width: 540px; background: var(--bg-panel); border: 1px solid var(--phosphor);
+      box-shadow: 0 0 28px rgba(46, 229, 157, 0.2);
+    }
+    .palette input { width: 100%; padding: 13px 14px; border-bottom: 1px solid var(--border-grid); outline: none; }
+    .p-list { padding: 6px; display: flex; flex-direction: column; gap: 2px; }
+  </style>
+</head>
+<body>
+  <div class="sec9">
+    <header class="topbar" role="banner">
+      <div class="sec-tag"><span class="pulse"></span> SEC-9 // FASTIDE_NET</div>
+      <button class="dive-cmd" id="cmdBtn" type="button">
+        <span>NET_DIVE :: QUERY_NODE / UI_STYLE</span>
+        <span style="color:var(--phosphor)">[CTRL+K]</span>
+      </button>
+      <div class="top-right">
+        <button class="tac-btn" id="themeBtn" type="button">MODE::DARK</button>
+        <button class="tac-btn amber" type="button">SYNC 99.8%</button>
+      </div>
+    </header>
+
+    <div class="body">
+      <aside class="pane" aria-label="Node Tree">
+        <div class="pane-head"><span>NODE_TREE</span><span>04</span></div>
+        <div class="tree">
+          <button class="node selected" data-file="section9.rs" type="button"><span><span class="idx">01/</span>section9.rs</span><span style="color:var(--amber)">M</span></button>
+          <button class="node" data-file="theme.rs" type="button"><span><span class="idx">02/</span>theme.rs</span><span style="color:var(--amber)">M</span></button>
+          <button class="node" data-file="workbench.rs" type="button"><span><span class="idx">03/</span>workbench.rs</span><span style="color:var(--phosphor)">A</span></button>
+          <button class="node" data-file="Cargo.toml" type="button"><span><span class="idx">04/</span>Cargo.toml</span></button>
+        </div>
+      </aside>
+
+      <main class="center">
+        <div class="tabs" role="tablist">
+          <button class="tab active" data-tab="section9.rs" type="button">01::section9.rs</button>
+          <button class="tab" data-tab="theme.rs" type="button">02::theme.rs</button>
+          <button class="tab" data-tab="workbench.rs" type="button">03::workbench.rs</button>
+        </div>
+        <section class="editor" id="editor" aria-label="Code editor"></section>
+      </main>
+
+      <aside class="pane pane-right" aria-label="Tactical Feed">
+        <div class="pane-head"><span>TACHIKOMA // FEED</span><span>LIVE</span></div>
+        <div class="feed">
+          <div class="dossier">
+            <div class="dossier-title">GIT_STATUS :: MAIN</div>
+            <div class="log-line"><span class="log-ok">[M]</span> crates/app/src/theme.rs</div>
+            <div class="log-line"><span class="log-ok">[M]</span> crates/app/src/workbench.rs</div>
+            <div class="log-line"><span class="log-ok">[A]</span> crates/app/src/ui_style.rs</div>
+          </div>
+          <div class="dossier">
+            <div class="dossier-title">AGENT_LINK :: PI</div>
+            <div class="log-line"><span class="log-ok">OK</span> rust-analyzer indexed 68 modules</div>
+            <div class="log-line"><span class="log-ok">OK</span> 0 compiler warnings detected</div>
+          </div>
+        </div>
+      </aside>
+    </div>
+
+    <footer class="status" role="contentinfo">
+      <div><span style="color:var(--phosphor);font-weight:700">GHOST_IN_THE_SHELL</span> // BRANCH:MAIN // 0 ERR</div>
+      <div>COORD 07:18 // UTF-8 // RUST</div>
+    </footer>
+  </div>
+
+  <div class="overlay" id="overlay" role="dialog" aria-modal="true">
+    <div class="palette">
+      <input id="pIn" type="text" placeholder="DIVE:: Enter node path or UI Style…" />
+      <div class="p-list">
+        <button class="node selected" type="button"><span>UI_STYLE :: SECTION_9 (GHOST IN THE SHELL)</span><span style="color:var(--phosphor)">ACTIVE</span></button>
+        <button class="node" type="button"><span>UI_STYLE :: CYBERPUNK_NETRUNNER</span><span>LOAD</span></button>
+        <button class="node" type="button"><span>UI_STYLE :: ORBITAL_FUTURISTIC</span><span>LOAD</span></button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const CODE = {
+      "section9.rs": [
+        '<span class="cm">// SECTION 9 :: tactical phosphor grid &amp; intelligence dossier rail.</span>',
+        '<span class="kw">pub struct</span> <span class="ty">Section9Chrome</span> {',
+        '    <span class="kw">pub</span> phosphor: <span class="ty">Rgb</span>,   <span class="cm">// #2ee59d</span>',
+        '    <span class="kw">pub</span> amber: <span class="ty">Rgb</span>,      <span class="cm">// #ffb020</span>',
+        '    <span class="kw">pub</span> grid_lines: <span class="ty">bool</span>,',
+        '}',
+        '',
+        '<span class="kw">pub fn</span> <span class="fn">dive_workspace</span>(id: &amp;<span class="ty">str</span>) -&gt; <span class="ty">Result</span>&lt;(), <span class="ty">Error</span>&gt; {',
+        '    <span class="fn">sync_ghost_shell</span>(id)',
+        '}'
+      ],
+      "theme.rs": ['<span class="cm">// Maps phosphor/amber tactical accents across dark &amp; light palettes.</span>', '<span class="kw">pub fn</span> <span class="fn">tactical_accent</span>() -&gt; <span class="ty">Hsla</span> { <span class="fn">rgb</span>(<span class="nu">0x2ee59d</span>).<span class="fn">into</span>() }'],
+      "workbench.rs": ['<span class="cm">// Indexed tabs + dossier right rail when UiStyle::GhostInTheShell is active.</span>', '<span class="kw">pub fn</span> <span class="fn">is_section9</span>(&amp;<span class="kw">self</span>) -&gt; <span class="ty">bool</span> { <span class="kw">self</span>.ui_style == <span class="ty">UiStyle</span>::GhostInTheShell }']
+    };
+    const editor = document.getElementById('editor');
+    function openF(f) {
+      const lines = CODE[f] || CODE['section9.rs'];
+      editor.innerHTML = lines.map((l, i) => `<div class="line ${i === 7 ? 'current' : ''}"><span class="ln">${String(i+1).padStart(2,'0')}</span><span class="code">${l || ' '}</span></div>`).join('');
+      document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === f));
+      document.querySelectorAll('.node[data-file]').forEach(r => r.classList.toggle('selected', r.dataset.file === f));
+    }
+    openF('section9.rs');
+    document.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => openF(t.dataset.tab)));
+    document.querySelectorAll('.node[data-file]').forEach(r => r.addEventListener('click', () => openF(r.dataset.file)));
+
+    const themeBtn = document.getElementById('themeBtn');
+    themeBtn.addEventListener('click', () => {
+      const next = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+      document.documentElement.setAttribute('data-theme', next);
+      themeBtn.textContent = next === 'dark' ? 'MODE::DARK' : 'MODE::DAY';
+    });
+    const overlay = document.getElementById('overlay');
+    const pIn = document.getElementById('pIn');
+    document.getElementById('cmdBtn').addEventListener('click', () => { overlay.classList.add('open'); pIn.focus(); });
+    overlay.addEventListener('click', e => { if (e.target === overlay) overlay.classList.remove('open'); });
+    document.addEventListener('keydown', e => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); overlay.classList.toggle('open'); pIn.focus(); }
+      if (e.key === 'Escape') overlay.classList.remove('open');
+    });
+  </script>
+</body>
+</html>

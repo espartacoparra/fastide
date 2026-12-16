@@ -10,7 +10,7 @@ use agent_web::{
     screen_to_web, AgentWebServer, WebAgent, WebCommand, WebConfig, WebSnapshot, WebWorkspace,
 };
 use gpui::{
-    div, px, rgb, ClipboardItem, Context, CursorStyle, Div, Hsla, InteractiveElement, MouseButton,
+    div, px, ClipboardItem, Context, CursorStyle, Div, Hsla, InteractiveElement, MouseButton,
     ParentElement, Stateful, StatefulInteractiveElement, Styled, Window,
 };
 use terminal::TerminalSession;
@@ -24,7 +24,7 @@ use super::{
     ExplorerPrompt, LeftPanel, PaletteMode, PendingAgentLaunch, Workbench, TABS_BAR_HEIGHT,
 };
 use crate::icons;
-use crate::theme::hsla;
+use crate::theme::{hsla, UiTokens};
 
 /// Maximum characters shown for a working directory or workspace name in the sidebar.
 const AGENT_DETAIL_CHARS: usize = 38;
@@ -82,22 +82,39 @@ pub(super) fn agent_status_summary(counts: AgentStatusCounts) -> String {
     format!("Agents: {}", parts.join(" · "))
 }
 
-/// Dot color per status: green working and done, amber blocked, red failed, muted idle.
-pub(super) fn status_color(status: AgentStatus, idle: Hsla) -> Hsla {
+/// Dot color per status: accent while working, green when done, amber blocked, red failed,
+/// muted when idle.
+pub(super) fn status_color(status: AgentStatus, tokens: &UiTokens) -> Hsla {
     match status {
-        AgentStatus::Working | AgentStatus::Done => Hsla::from(rgb(0x89d185)),
-        AgentStatus::Blocked => Hsla::from(rgb(0xffb86c)),
-        AgentStatus::Failed => Hsla::from(rgb(0xf48771)),
-        AgentStatus::Idle => idle,
+        AgentStatus::Working => tokens.accent,
+        AgentStatus::Done => tokens.success,
+        AgentStatus::Blocked => tokens.warning,
+        AgentStatus::Failed => tokens.danger,
+        AgentStatus::Idle => tokens.fg_muted,
     }
 }
 
-/// Glyph beside an agent name: a dot for live states, a check for done, a cross for failed.
+/// Glyph beside an agent name: a dot for live states, a Codicon check for done, a Codicon
+/// error mark for failed.
 pub(super) fn status_glyph(status: AgentStatus) -> &'static str {
     match status {
-        AgentStatus::Done => "✓",
-        AgentStatus::Failed => "✕",
+        AgentStatus::Done => icons::CHECK,
+        AgentStatus::Failed => icons::ERROR,
         _ => "●",
+    }
+}
+
+/// Status mark of `size` px: a Codicon for done and failed, a text dot for live states.
+pub(super) fn status_mark(status: AgentStatus, size: f32, tokens: &UiTokens) -> Div {
+    let color = status_color(status, tokens);
+    match status {
+        AgentStatus::Done | AgentStatus::Failed => {
+            icons::icon(status_glyph(status), size).text_color(color)
+        }
+        _ => div()
+            .text_size(px(size))
+            .text_color(color)
+            .child(status_glyph(status)),
     }
 }
 
@@ -795,7 +812,7 @@ impl Workbench {
         }
         let t = &self.theme;
         let color = if counts.blocked > 0 {
-            status_color(AgentStatus::Blocked, hsla(t.status_bar_fg))
+            status_color(AgentStatus::Blocked, &self.ui_tokens())
         } else {
             hsla(t.status_bar_fg)
         };
@@ -821,7 +838,8 @@ impl Workbench {
 
     /// Top tab strip in Agents mode: one pill per agent of the active workspace.
     pub(super) fn render_agent_tabs_bar(&self, cx: &Context<Self>) -> Div {
-        let t = &self.theme;
+        let tokens = self.ui_tokens();
+        let metrics = self.ui_metrics();
         let active_ws = self.agent_manager.active_workspace();
         let ws_label = active_ws
             .map(|ws| truncate_middle(&ws.name, 24))
@@ -846,11 +864,11 @@ impl Workbench {
                     .px(px(10.0))
                     .flex()
                     .items_center()
-                    .bg(hsla(t.sidebar_bg))
+                    .bg(tokens.chrome_bg)
                     .border_r_1()
-                    .border_color(hsla(t.panel_border))
+                    .border_color(tokens.border_subtle)
                     .text_size(px(11.0))
-                    .text_color(hsla(t.tab_active_fg))
+                    .text_color(tokens.fg_primary)
                     .child(ws_label),
             );
 
@@ -859,7 +877,7 @@ impl Workbench {
                 div()
                     .px(px(12.0))
                     .text_size(px(12.0))
-                    .text_color(hsla(t.muted_fg))
+                    .text_color(tokens.fg_muted)
                     .child("No agents in this workspace. Launch one from the sidebar."),
             );
         }
@@ -880,41 +898,37 @@ impl Workbench {
                     .gap(px(6.0))
                     .cursor(CursorStyle::PointingHand)
                     .bg(if is_active {
-                        hsla(t.tab_active_bg)
+                        tokens.active_bg
                     } else {
-                        hsla(t.tab_inactive_bg)
+                        tokens.chrome_bg
                     })
                     .text_color(if is_active {
-                        hsla(t.tab_active_fg)
+                        tokens.fg_primary
                     } else {
-                        hsla(t.tab_inactive_fg)
+                        tokens.fg_muted
                     })
                     .border_t_2()
                     .border_color(if is_active {
-                        hsla(t.tab_active_top_border)
+                        tokens.accent
                     } else {
-                        hsla(t.tab_inactive_bg)
+                        tokens.chrome_bg
                     })
                     .border_r_1()
                     .text_size(px(12.0))
-                    .hover(|s| s.bg(hsla(t.current_line_bg)))
+                    .hover(|s| s.bg(tokens.hover_bg))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _e, w, cx| this.focus_agent(agent_id, w, cx)),
                     )
-                    .child(
-                        div()
-                            .text_size(px(10.0))
-                            .text_color(status_color(agent.status, hsla(t.muted_fg)))
-                            .child(status_glyph(agent.status)),
-                    )
+                    .child(status_mark(agent.status, 10.0, &tokens))
                     .child(agent.name.clone())
                     .child(
                         div()
                             .px(px(4.0))
-                            .bg(hsla(t.palette_input_bg))
-                            .text_size(px(9.0))
-                            .text_color(hsla(t.tab_active_fg))
+                            .rounded(px(metrics.control_radius))
+                            .bg(tokens.input_bg)
+                            .text_size(px(10.5))
+                            .text_color(tokens.fg_primary)
                             .child(agent.harness.short_badge()),
                     )
                     .child(
@@ -922,8 +936,8 @@ impl Workbench {
                             .id(("agent-tab-close", idx))
                             .px(px(3.0))
                             .text_size(px(11.0))
-                            .text_color(hsla(t.muted_fg))
-                            .hover(|s| s.text_color(hsla(t.tab_active_fg)))
+                            .text_color(tokens.fg_muted)
+                            .hover(|s| s.text_color(tokens.fg_primary))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _e, w, cx| {
@@ -945,8 +959,8 @@ impl Workbench {
                 .flex()
                 .items_center()
                 .cursor(CursorStyle::PointingHand)
-                .text_color(hsla(t.sidebar_fg))
-                .hover(|s| s.bg(hsla(t.current_line_bg)).text_color(hsla(t.tab_active_fg)))
+                .text_color(tokens.fg_secondary)
+                .hover(|s| s.bg(tokens.hover_bg).text_color(tokens.fg_primary))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _e, w, cx| {
@@ -962,9 +976,9 @@ impl Workbench {
             .flex_shrink_0()
             .flex()
             .items_center()
-            .bg(hsla(t.tabs_bg))
+            .bg(tokens.chrome_bg)
             .border_b_1()
-            .border_color(hsla(t.panel_border))
+            .border_color(tokens.border_subtle)
             .overflow_hidden()
             .child(strip)
     }
@@ -972,23 +986,28 @@ impl Workbench {
     /// Left sidebar for `LeftPanel::Agents`: header, workspaces, quick launch, blocked jump,
     /// status line, and the agent list of the active workspace.
     pub(super) fn render_agents_sidebar(&self, cx: &Context<Self>) -> Div {
-        let t = &self.theme;
+        let tokens = self.ui_tokens();
+        let metrics = self.ui_metrics();
         let counts = self.agent_manager.counts();
-        let max_icon = if self.left_maximized { "⤓" } else { "⤢" };
+        let max_icon = if self.left_maximized {
+            icons::SCREEN_NORMAL
+        } else {
+            icons::SCREEN_FULL
+        };
 
         let header = div()
-            .h(px(TABS_BAR_HEIGHT))
+            .h(px(metrics.header_height))
             .px(px(12.0))
             .flex()
             .items_center()
             .justify_between()
             .flex_shrink_0()
             .border_b_1()
-            .border_color(hsla(t.panel_border))
+            .border_color(tokens.border_subtle)
             .child(
                 div()
                     .text_size(px(11.0))
-                    .text_color(hsla(t.sidebar_header_fg))
+                    .text_color(tokens.fg_muted)
                     .child("AGENTS"),
             )
             .child(
@@ -1001,8 +1020,8 @@ impl Workbench {
                     .justify_center()
                     .cursor(CursorStyle::PointingHand)
                     .text_size(px(12.0))
-                    .text_color(hsla(t.sidebar_fg))
-                    .hover(|s| s.bg(hsla(t.palette_selected_bg)))
+                    .text_color(tokens.fg_secondary)
+                    .hover(|s| s.bg(tokens.hover_bg))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _e, _w, cx| {
@@ -1013,7 +1032,7 @@ impl Workbench {
                             cx.notify();
                         }),
                     )
-                    .child(max_icon),
+                    .child(icons::icon(max_icon, 12.0)),
             );
 
         let status_text = if counts.total == 0 {
@@ -1026,7 +1045,7 @@ impl Workbench {
             .py(px(6.0))
             .flex_shrink_0()
             .text_size(px(11.0))
-            .text_color(hsla(t.muted_fg))
+            .text_color(tokens.fg_muted)
             .child(status_text);
 
         let mut section = div()
@@ -1034,8 +1053,8 @@ impl Workbench {
             .h_full()
             .flex()
             .flex_col()
-            .bg(hsla(t.sidebar_bg))
-            .text_color(hsla(t.sidebar_fg))
+            .bg(tokens.chrome_bg)
+            .text_color(tokens.fg_secondary)
             .overflow_hidden()
             .child(header)
             .child(self.render_remote_web_card(cx))
@@ -1052,25 +1071,26 @@ impl Workbench {
 
     /// Toggleable Remote Web module card at the top of the Agents sidebar.
     fn render_remote_web_card(&self, cx: &Context<Self>) -> Div {
-        let t = &self.theme;
+        let tokens = self.ui_tokens();
+        let metrics = self.ui_metrics();
         let running = self.agent_web.is_some();
 
         let toggle_pill = div()
             .id("agent-web-toggle")
             .px(px(8.0))
             .py(px(2.0))
-            .rounded(px(4.0))
+            .rounded(px(metrics.control_radius))
             .cursor(CursorStyle::PointingHand)
             .text_size(px(10.0))
             .bg(if running {
-                Hsla::from(rgb(0x89d185))
+                tokens.success
             } else {
-                hsla(t.palette_input_bg)
+                tokens.input_bg
             })
             .text_color(if running {
-                Hsla::from(rgb(0x1e1e1e))
+                tokens.canvas_bg
             } else {
-                hsla(t.muted_fg)
+                tokens.fg_muted
             })
             .hover(|s| s.opacity(0.9))
             .on_mouse_down(
@@ -1091,18 +1111,18 @@ impl Workbench {
                     .gap(px(6.0))
                     .child(
                         div()
-                            .text_size(px(9.0))
+                            .text_size(px(10.5))
                             .text_color(if running {
-                                Hsla::from(rgb(0x89d185))
+                                tokens.success
                             } else {
-                                hsla(t.muted_fg)
+                                tokens.fg_muted
                             })
                             .child("●"),
                     )
                     .child(
                         div()
                             .text_size(px(11.0))
-                            .text_color(hsla(t.sidebar_header_fg))
+                            .text_color(tokens.fg_muted)
                             .child("REMOTE WEB"),
                     ),
             );
@@ -1117,7 +1137,7 @@ impl Workbench {
                     .child(
                         div()
                             .text_size(px(10.0))
-                            .text_color(hsla(t.muted_fg))
+                            .text_color(tokens.fg_muted)
                             .child(format!("{clients} online")),
                     )
                     .child(toggle_pill),
@@ -1134,7 +1154,7 @@ impl Workbench {
             .flex_col()
             .gap(px(5.0))
             .border_b_1()
-            .border_color(hsla(t.panel_border))
+            .border_color(tokens.border_subtle)
             .child(header_row);
 
         if let Some(server) = &self.agent_web {
@@ -1157,7 +1177,7 @@ impl Workbench {
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .text_size(px(11.0))
-                                .text_color(hsla(t.tab_active_fg))
+                                .text_color(tokens.fg_primary)
                                 .child(truncate_middle(&lan_url, 28)),
                         )
                         .child(
@@ -1165,12 +1185,12 @@ impl Workbench {
                                 .id("agent-web-copy-url")
                                 .px(px(6.0))
                                 .py(px(2.0))
-                                .rounded(px(3.0))
+                                .rounded(px(metrics.control_radius))
                                 .cursor(CursorStyle::PointingHand)
-                                .bg(hsla(t.palette_input_bg))
+                                .bg(tokens.input_bg)
                                 .text_size(px(10.0))
-                                .text_color(hsla(t.tab_active_fg))
-                                .hover(|s| s.bg(hsla(t.palette_selected_bg)))
+                                .text_color(tokens.fg_primary)
+                                .hover(|s| s.bg(tokens.hover_bg))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, _e, _w, cx| {
@@ -1194,7 +1214,7 @@ impl Workbench {
                         .child(
                             div()
                                 .text_size(px(11.0))
-                                .text_color(hsla(t.muted_fg))
+                                .text_color(tokens.fg_muted)
                                 .child(format!("PIN: {pin}")),
                         )
                         .child(
@@ -1202,12 +1222,12 @@ impl Workbench {
                                 .id("agent-web-copy-pin")
                                 .px(px(6.0))
                                 .py(px(2.0))
-                                .rounded(px(3.0))
+                                .rounded(px(metrics.control_radius))
                                 .cursor(CursorStyle::PointingHand)
-                                .bg(hsla(t.palette_input_bg))
+                                .bg(tokens.input_bg)
                                 .text_size(px(10.0))
-                                .text_color(hsla(t.tab_active_fg))
-                                .hover(|s| s.bg(hsla(t.palette_selected_bg)))
+                                .text_color(tokens.fg_primary)
+                                .hover(|s| s.bg(tokens.hover_bg))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, _e, _w, cx| {
@@ -1225,7 +1245,7 @@ impl Workbench {
             card = card.child(
                 div()
                     .text_size(px(10.0))
-                    .text_color(Hsla::from(rgb(0xf48771)))
+                    .text_color(tokens.danger)
                     .child(truncate_middle(err, 42)),
             );
         }
@@ -1386,6 +1406,8 @@ impl Workbench {
     /// and kill its agents).
     fn render_agent_workspaces(&self, cx: &Context<Self>) -> Div {
         let t = &self.theme;
+        let tokens = self.ui_tokens();
+        let metrics = self.ui_metrics();
         let active = self.agent_manager.active_workspace_id();
         let workspaces = self.agent_manager.workspaces();
 
@@ -1394,7 +1416,7 @@ impl Workbench {
             .flex()
             .flex_col()
             .border_b_1()
-            .border_color(hsla(t.panel_border))
+            .border_color(tokens.border_subtle)
             .child(
                 div()
                     .px(px(12.0))
@@ -1406,7 +1428,7 @@ impl Workbench {
                     .child(
                         div()
                             .text_size(px(10.0))
-                            .text_color(hsla(t.muted_fg))
+                            .text_color(tokens.fg_muted)
                             .child(format!("WORKSPACES ({})", workspaces.len())),
                     )
                     .child(
@@ -1418,8 +1440,8 @@ impl Workbench {
                             .gap(px(4.0))
                             .cursor(CursorStyle::PointingHand)
                             .text_size(px(11.0))
-                            .text_color(hsla(t.sidebar_fg))
-                            .hover(|s| s.bg(hsla(t.palette_selected_bg)))
+                            .text_color(tokens.fg_secondary)
+                            .hover(|s| s.bg(tokens.hover_bg))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _e, w, cx| {
@@ -1437,7 +1459,7 @@ impl Workbench {
                     .px(px(12.0))
                     .pb(px(6.0))
                     .text_size(px(11.0))
-                    .text_color(hsla(t.muted_fg))
+                    .text_color(tokens.fg_muted)
                     .child("Open a folder to create a workspace."),
             );
         }
@@ -1460,19 +1482,24 @@ impl Workbench {
             section = section.child(
                 div()
                     .id(("agent-ws-row", idx))
-                    .px(px(12.0))
+                    .mx(px(6.0))
+                    .mb(px(3.0))
+                    .px(px(8.0))
                     .py(px(5.0))
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap(px(6.0))
+                    .rounded(px(metrics.control_radius))
+                    .border_1()
+                    .border_color(tokens.border_subtle)
                     .cursor(CursorStyle::PointingHand)
                     .bg(if selected {
-                        hsla(t.palette_selected_bg)
+                        tokens.selected_bg
                     } else {
-                        hsla(t.sidebar_bg)
+                        tokens.surface_elevated
                     })
-                    .hover(|s| s.bg(hsla(t.current_line_bg)))
+                    .hover(|s| s.bg(tokens.hover_bg))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _e, _w, cx| this.select_agent_workspace(ws_id, cx)),
@@ -1482,10 +1509,10 @@ impl Workbench {
                             value.render_inline(
                                 true,
                                 "",
-                                hsla(t.tab_active_fg),
-                                hsla(t.muted_fg),
+                                tokens.fg_primary,
+                                tokens.fg_muted,
                                 hsla(t.selection_bg),
-                                hsla(t.tab_active_fg),
+                                tokens.fg_primary,
                             ),
                         ),
                         None => div()
@@ -1494,7 +1521,11 @@ impl Workbench {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_size(px(12.0))
-                            .text_color(hsla(t.tab_active_fg))
+                            .text_color(if selected {
+                                tokens.selected_fg
+                            } else {
+                                tokens.fg_primary
+                            })
                             .child(truncate_middle(&ws.name, AGENT_DETAIL_CHARS)),
                     })
                     .child(
@@ -1506,15 +1537,15 @@ impl Workbench {
                             .child(
                                 div()
                                     .text_size(px(10.0))
-                                    .text_color(hsla(t.muted_fg))
+                                    .text_color(tokens.fg_muted)
                                     .child(format!("{agent_count} agents")),
                             )
                             .child(
                                 div()
                                     .id(("agent-ws-rename", idx))
                                     .px(px(2.0))
-                                    .text_color(hsla(t.muted_fg))
-                                    .hover(|s| s.text_color(hsla(t.tab_active_fg)))
+                                    .text_color(tokens.fg_muted)
+                                    .hover(|s| s.text_color(tokens.fg_primary))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _e, w, cx| {
@@ -1528,8 +1559,8 @@ impl Workbench {
                                 div()
                                     .id(("agent-ws-close", idx))
                                     .px(px(2.0))
-                                    .text_color(hsla(t.muted_fg))
-                                    .hover(|s| s.text_color(hsla(t.tab_active_fg)))
+                                    .text_color(tokens.fg_muted)
+                                    .hover(|s| s.text_color(tokens.fg_primary))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _e, w, cx| {
@@ -1548,7 +1579,8 @@ impl Workbench {
     /// Quick Launch: a prominent `+ Terminal` chip first, then one chip per agent harness.
     /// Every chip opens inside the active workspace, which the caption names.
     fn render_quick_launch(&self, cx: &Context<Self>) -> Div {
-        let t = &self.theme;
+        let tokens = self.ui_tokens();
+        let metrics = self.ui_metrics();
         let caption = match self.agent_manager.active_workspace() {
             Some(ws) => format!("New in {}", truncate_middle(&ws.name, AGENT_DETAIL_CHARS)),
             None => "Add a workspace to open terminals and agents".to_owned(),
@@ -1569,31 +1601,44 @@ impl Workbench {
             chips = chips.child(
                 div()
                     .id(("agent-launch", idx))
-                    .px(px(6.0))
+                    .px(px(8.0))
                     .py(px(5.0))
                     .flex()
                     .items_center()
                     .justify_center()
+                    .gap(px(4.0))
+                    .rounded(px(metrics.control_radius))
                     .cursor(CursorStyle::PointingHand)
                     .bg(if primary {
-                        hsla(t.palette_selected_bg)
+                        tokens.accent
                     } else {
-                        hsla(t.palette_input_bg)
+                        tokens.input_bg
                     })
                     .border_1()
                     .border_color(if primary {
-                        hsla(t.tab_active_top_border)
+                        tokens.accent
                     } else {
-                        hsla(t.panel_border)
+                        tokens.border_subtle
                     })
                     .text_size(px(11.0))
-                    .text_color(hsla(t.tab_active_fg))
-                    .hover(|s| s.bg(hsla(t.palette_selected_bg)))
+                    .text_color(if primary {
+                        tokens.accent_fg
+                    } else {
+                        tokens.fg_primary
+                    })
+                    .hover(move |s| {
+                        if primary {
+                            s.border_color(tokens.accent_fg)
+                        } else {
+                            s.bg(tokens.hover_bg)
+                        }
+                    })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _e, w, cx| this.begin_agent_launch(harness, w, cx)),
                     )
-                    .child(format!("+ {}", harness.label())),
+                    .child(icons::icon(icons::ADD, 11.0))
+                    .child(harness.label()),
             );
         }
 
@@ -1605,11 +1650,11 @@ impl Workbench {
             .gap(px(6.0))
             .flex_shrink_0()
             .border_b_1()
-            .border_color(hsla(t.panel_border))
+            .border_color(tokens.border_subtle)
             .child(
                 div()
                     .text_size(px(10.0))
-                    .text_color(hsla(t.muted_fg))
+                    .text_color(tokens.fg_muted)
                     .child(caption),
             )
             .child(chips)
@@ -1617,8 +1662,8 @@ impl Workbench {
 
     /// Highlighted `N blocked →` button shown while any agent waits on a prompt.
     fn render_blocked_jump(&self, blocked: usize, cx: &Context<Self>) -> Stateful<Div> {
-        let t = &self.theme;
-        let amber = status_color(AgentStatus::Blocked, hsla(t.muted_fg));
+        let tokens = self.ui_tokens();
+        let amber = status_color(AgentStatus::Blocked, &tokens);
         div()
             .id("agent-blocked-jump")
             .mx(px(10.0))
@@ -1630,12 +1675,12 @@ impl Workbench {
             .justify_center()
             .flex_shrink_0()
             .cursor(CursorStyle::PointingHand)
-            .bg(hsla(t.palette_input_bg))
+            .bg(tokens.input_bg)
             .border_1()
             .border_color(amber)
             .text_size(px(11.0))
             .text_color(amber)
-            .hover(|s| s.bg(hsla(t.palette_selected_bg)))
+            .hover(|s| s.bg(tokens.hover_bg))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _e, w, cx| this.jump_to_blocked_agent(w, cx)),
@@ -1662,6 +1707,7 @@ impl Workbench {
             return None;
         };
         let t = &self.theme;
+        let tokens = self.ui_tokens();
         Some(
             div()
                 .mx(px(10.0))
@@ -1673,7 +1719,7 @@ impl Workbench {
                 .child(
                     div()
                         .text_size(px(10.0))
-                        .text_color(hsla(t.muted_fg))
+                        .text_color(tokens.fg_muted)
                         .child(format!(
                             "Name the new {} · Enter to start · Esc to cancel",
                             pending.harness.label()
@@ -1685,11 +1731,11 @@ impl Workbench {
                         .py(px(4.0))
                         .flex()
                         .items_center()
-                        .bg(hsla(t.palette_input_bg))
+                        .bg(tokens.input_bg)
                         .border_1()
-                        .border_color(hsla(t.tab_active_top_border))
+                        .border_color(tokens.accent)
                         .text_size(px(12.0))
-                        .text_color(hsla(t.editor_fg))
+                        .text_color(tokens.fg_primary)
                         .child(
                             div()
                                 .flex_1()
@@ -1698,10 +1744,10 @@ impl Workbench {
                                 .child(value.render_inline(
                                     true,
                                     "",
-                                    hsla(t.editor_fg),
-                                    hsla(t.muted_fg),
+                                    tokens.fg_primary,
+                                    tokens.fg_muted,
                                     hsla(t.selection_bg),
-                                    hsla(t.editor_fg),
+                                    tokens.fg_primary,
                                 )),
                         ),
                 ),
@@ -1710,7 +1756,8 @@ impl Workbench {
 
     /// Agent list of every workspace in stable creation order.
     fn render_agent_list(&self, cx: &Context<Self>) -> Stateful<Div> {
-        let t = &self.theme;
+        let tokens = self.ui_tokens();
+        let metrics = self.ui_metrics();
         let agents = agent_list_order(
             self.agent_manager.agents(),
             self.agent_manager.active_workspace_id(),
@@ -1730,17 +1777,63 @@ impl Workbench {
                     .pt(px(8.0))
                     .pb(px(3.0))
                     .text_size(px(10.0))
-                    .text_color(hsla(t.muted_fg))
+                    .text_color(tokens.fg_muted)
                     .child(format!("AGENTS ({})", agents.len())),
             );
         if agents.is_empty() {
             list = list.child(
                 div()
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .text_size(px(11.0))
-                    .text_color(hsla(t.muted_fg))
-                    .child("No agents yet. Pick a harness above."),
+                    .mx(px(10.0))
+                    .my(px(8.0))
+                    .p(px(12.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(6.0))
+                    .rounded(px(metrics.control_radius))
+                    .bg(tokens.surface_elevated)
+                    .border_1()
+                    .border_color(tokens.border_subtle)
+                    .child(icons::icon(icons::AGENTS, 22.0).text_color(tokens.fg_muted))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(tokens.fg_primary)
+                            .child("No agents yet"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(tokens.fg_muted)
+                            .text_center()
+                            .child("Pick a harness above, or start a shell in this workspace."),
+                    )
+                    .child(
+                        div()
+                            .id("agent-empty-launch")
+                            .mt(px(4.0))
+                            .h(px(26.0))
+                            .px(px(12.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .rounded(px(metrics.control_radius))
+                            .cursor(CursorStyle::PointingHand)
+                            .bg(tokens.accent)
+                            .border_1()
+                            .border_color(tokens.accent)
+                            .text_color(tokens.accent_fg)
+                            .text_size(px(11.0))
+                            .hover(|s| s.border_color(tokens.accent_fg))
+                            .child(icons::icon(icons::ADD, 11.0))
+                            .child(format!("New {}", AgentHarness::Shell.label()))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _e, w, cx| {
+                                    this.begin_agent_launch(AgentHarness::Shell, w, cx)
+                                }),
+                            ),
+                    ),
             );
         }
         for (idx, agent) in agents.into_iter().enumerate() {
@@ -1767,8 +1860,10 @@ impl Workbench {
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let t = &self.theme;
+        let tokens = self.ui_tokens();
+        let metrics = self.ui_metrics();
         let selected = self.agent_manager.active_agent_id() == Some(agent.id);
-        let color = status_color(agent.status, hsla(t.muted_fg));
+        let color = status_color(agent.status, &tokens);
         let agent_id = agent.id;
         let rename_id = agent.id;
         let restart_id = agent.id;
@@ -1786,37 +1881,44 @@ impl Workbench {
                 .child(value.render_inline(
                     true,
                     "",
-                    hsla(t.tab_active_fg),
-                    hsla(t.muted_fg),
+                    tokens.fg_primary,
+                    tokens.fg_muted,
                     hsla(t.selection_bg),
-                    hsla(t.tab_active_fg),
+                    tokens.fg_primary,
                 )),
             None => div()
                 .flex_1()
                 .min_w_0()
                 .overflow_hidden()
                 .text_size(px(12.0))
-                .text_color(hsla(t.tab_active_fg))
+                .text_color(if selected {
+                    tokens.selected_fg
+                } else {
+                    tokens.fg_primary
+                })
                 .child(agent.name.clone()),
         };
 
         div()
             .id(("agent-row", idx))
+            .mx(px(4.0))
+            .my(px(1.0))
             .px(px(10.0))
             .py(px(6.0))
             .flex()
             .flex_col()
             .gap(px(2.0))
             .flex_shrink_0()
+            .rounded(px(metrics.control_radius))
             .cursor(CursorStyle::PointingHand)
             .bg(if selected {
-                hsla(t.palette_selected_bg)
+                tokens.selected_bg
             } else {
-                hsla(t.sidebar_bg)
+                tokens.chrome_bg
             })
             .border_b_1()
-            .border_color(hsla(t.panel_border))
-            .hover(|s| s.bg(hsla(t.current_line_bg)))
+            .border_color(tokens.border_subtle)
+            .hover(|s| s.bg(tokens.hover_bg))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _e, w, cx| this.focus_agent(agent_id, w, cx)),
@@ -1828,29 +1930,23 @@ impl Workbench {
                     .gap(px(6.0))
                     .overflow_hidden()
                     .whitespace_nowrap()
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(px(11.0))
-                            .text_color(color)
-                            .child(status_glyph(agent.status)),
-                    )
+                    .child(status_mark(agent.status, 11.0, &tokens))
                     .child(
                         div()
                             .flex_shrink_0()
                             .px(px(4.0))
-                            .bg(hsla(t.palette_input_bg))
-                            .text_size(px(10.0))
-                            .text_color(hsla(t.muted_fg))
+                            .bg(tokens.input_bg)
+                            .text_size(px(10.5))
+                            .text_color(tokens.fg_muted)
                             .child(truncate_middle(workspace_name, 14)),
                     )
                     .child(
                         div()
                             .flex_shrink_0()
                             .px(px(4.0))
-                            .bg(hsla(t.palette_input_bg))
-                            .text_size(px(10.0))
-                            .text_color(hsla(t.tab_active_fg))
+                            .bg(tokens.input_bg)
+                            .text_size(px(10.5))
+                            .text_color(tokens.fg_primary)
                             .child(agent.harness.short_badge()),
                     )
                     .child(name_slot)
@@ -1876,7 +1972,7 @@ impl Workbench {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_size(px(10.0))
-                            .text_color(hsla(t.muted_fg))
+                            .text_color(tokens.fg_muted)
                             .child(truncate_middle(
                                 &agent.cwd.display().to_string(),
                                 AGENT_DETAIL_CHARS,
@@ -1893,8 +1989,8 @@ impl Workbench {
                                     .id(("agent-rename", idx))
                                     .px(px(3.0))
                                     .cursor(CursorStyle::PointingHand)
-                                    .text_color(hsla(t.sidebar_fg))
-                                    .hover(|s| s.text_color(hsla(t.tab_active_fg)))
+                                    .text_color(tokens.fg_secondary)
+                                    .hover(|s| s.text_color(tokens.fg_primary))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _e, w, cx| {
@@ -1909,8 +2005,8 @@ impl Workbench {
                                     .id(("agent-restart", idx))
                                     .px(px(3.0))
                                     .cursor(CursorStyle::PointingHand)
-                                    .text_color(hsla(t.sidebar_fg))
-                                    .hover(|s| s.text_color(hsla(t.tab_active_fg)))
+                                    .text_color(tokens.fg_secondary)
+                                    .hover(|s| s.text_color(tokens.fg_primary))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _e, w, cx| {
@@ -1925,8 +2021,8 @@ impl Workbench {
                                     .id(("agent-close", idx))
                                     .px(px(3.0))
                                     .cursor(CursorStyle::PointingHand)
-                                    .text_color(hsla(t.sidebar_fg))
-                                    .hover(|s| s.text_color(hsla(t.tab_active_fg)))
+                                    .text_color(tokens.fg_secondary)
+                                    .hover(|s| s.text_color(tokens.fg_primary))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _e, w, cx| {
@@ -2059,8 +2155,8 @@ mod tests {
 
     #[test]
     fn status_glyphs_mark_done_with_check_and_failed_with_cross() {
-        assert_eq!(status_glyph(AgentStatus::Done), "✓");
-        assert_eq!(status_glyph(AgentStatus::Failed), "✕");
+        assert_eq!(status_glyph(AgentStatus::Done), icons::CHECK);
+        assert_eq!(status_glyph(AgentStatus::Failed), icons::ERROR);
         assert_eq!(status_glyph(AgentStatus::Working), "●");
         assert_eq!(status_glyph(AgentStatus::Blocked), "●");
     }

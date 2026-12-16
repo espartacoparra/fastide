@@ -1,0 +1,330 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>fastIde — 09 Marathon (Graphic Realism / Swiss Sci-Fi)</title>
+  <style>
+    :root {
+      --font-ui: "Helvetica Neue", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --font-mono: ui-monospace, "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+      --t: 120ms cubic-bezier(0.2, 0, 0, 1);
+    }
+
+    [data-theme="dark"] {
+      --bg-base: #0a0b0d;
+      --bg-panel: #111316;
+      --bg-editor: #0d0f12;
+      --bg-card: #181b20;
+      --bg-hover: rgba(204, 255, 0, 0.1);
+      --bg-selected: #ccff00;
+      --fg-on-selected: #0a0b0d;
+
+      --border-grid: rgba(255, 255, 255, 0.14);
+      --border-strong: #ffffff;
+
+      --fg-primary: #f5f7fa;
+      --fg-secondary: #a1a7b3;
+      --fg-muted: #686f7d;
+
+      --acid: #ccff00;
+      --signal: #ff3b1f;
+      --cyan: #00e5ff;
+
+      --syn-kw: #ccff00;
+      --syn-fn: #ffffff;
+      --syn-type: #00e5ff;
+      --syn-str: #ff6b4a;
+      --syn-num: #ccff00;
+      --syn-cm: #686f7d;
+      --line-hl: rgba(204, 255, 0, 0.06);
+      --backdrop: rgba(5, 6, 8, 0.72);
+    }
+
+    [data-theme="light"] {
+      --bg-base: #e7e9ec;
+      --bg-panel: #f4f5f7;
+      --bg-editor: #ffffff;
+      --bg-card: #e2e5ea;
+      --bg-hover: rgba(10, 11, 13, 0.07);
+      --bg-selected: #0a0b0d;
+      --fg-on-selected: #ccff00;
+
+      --border-grid: rgba(10, 11, 13, 0.18);
+      --border-strong: #0a0b0d;
+
+      --fg-primary: #0a0b0d;
+      --fg-secondary: #3f444e;
+      --fg-muted: #6b7280;
+
+      --acid: #95bd00;
+      --signal: #e62e12;
+      --cyan: #007ea7;
+
+      --syn-kw: #e62e12;
+      --syn-fn: #0a0b0d;
+      --syn-type: #007ea7;
+      --syn-str: #4d7c0f;
+      --syn-num: #b45309;
+      --syn-cm: #6b7280;
+      --line-hl: rgba(10, 11, 13, 0.04);
+      --backdrop: rgba(10, 11, 13, 0.3);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      height: 100%; width: 100%; overflow: hidden;
+      font-family: var(--font-ui); font-size: 13px; color: var(--fg-primary);
+      background: var(--bg-base); -webkit-font-smoothing: antialiased;
+    }
+    button, input { font: inherit; color: inherit; background: transparent; border: none; }
+    button { cursor: pointer; transition: background var(--t), color var(--t), border-color var(--t); }
+    :focus-visible { outline: 2px solid var(--acid); outline-offset: -2px; }
+    @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; } }
+
+    .marathon {
+      display: grid; grid-template-rows: 46px 1fr 28px;
+      height: 100vh;
+    }
+
+    /* Bold Swiss-Industrial Header */
+    .topbar {
+      display: grid; grid-template-columns: 260px 1fr 260px; align-items: stretch;
+      background: var(--bg-panel); border-bottom: 2px solid var(--border-grid);
+    }
+    .brand-cell {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 0 14px; border-right: 1px solid var(--border-grid);
+      background: var(--acid); color: #0a0b0d;
+    }
+    .brand-name { font-weight: 900; letter-spacing: -0.03em; font-size: 15px; text-transform: uppercase; }
+    .brand-code { font-family: var(--font-mono); font-size: 10.5px; font-weight: 700; }
+
+    .cmd-cell {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 0 16px; border-right: 1px solid var(--border-grid);
+      font-family: var(--font-mono); font-size: 11.5px; color: var(--fg-secondary);
+      text-align: left;
+    }
+    .cmd-cell:hover { background: var(--bg-hover); color: var(--fg-primary); }
+
+    .ctrl-cell {
+      display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding: 0 12px;
+    }
+    .swiss-btn {
+      height: 26px; padding: 0 10px; border: 1px solid var(--border-grid);
+      font-family: var(--font-mono); font-size: 10.5px; font-weight: 700;
+      letter-spacing: 0.08em; text-transform: uppercase;
+    }
+    .swiss-btn:hover { background: var(--bg-selected); color: var(--fg-on-selected); border-color: var(--bg-selected); }
+    .swiss-btn.signal { background: var(--signal); color: #fff; border-color: var(--signal); }
+
+    /* Grid Body */
+    .body {
+      display: grid; grid-template-columns: 260px 1fr 260px;
+      min-height: 0;
+    }
+
+    .col {
+      background: var(--bg-panel); border-right: 1px solid var(--border-grid);
+      display: flex; flex-direction: column; min-height: 0;
+    }
+    .col-right { border-right: none; border-left: 1px solid var(--border-grid); }
+
+    .col-head {
+      display: flex; align-items: center; justify-content: space-between;
+      height: 34px; padding: 0 14px; border-bottom: 1px solid var(--border-grid);
+      font-family: var(--font-mono); font-size: 10.5px; font-weight: 700;
+      letter-spacing: 0.12em; text-transform: uppercase; color: var(--fg-muted);
+    }
+
+    .list { flex: 1; padding: 8px; display: flex; flex-direction: column; gap: 3px; overflow-y: auto; }
+    .row {
+      display: flex; align-items: center; justify-content: space-between;
+      height: 30px; padding: 0 10px;
+      font-family: var(--font-mono); font-size: 12px; color: var(--fg-secondary);
+      text-align: left; width: 100%;
+    }
+    .row:hover { background: var(--bg-hover); color: var(--fg-primary); }
+    .row.selected { background: var(--bg-selected); color: var(--fg-on-selected); font-weight: 800; }
+
+    /* Center */
+    .center {
+      display: grid; grid-template-rows: 34px 1fr;
+      background: var(--bg-editor); min-height: 0; min-width: 0;
+    }
+    .tabs {
+      display: flex; align-items: stretch; border-bottom: 1px solid var(--border-grid);
+      background: var(--bg-panel);
+    }
+    .tab {
+      display: inline-flex; align-items: center; gap: 8px;
+      padding: 0 16px; border-right: 1px solid var(--border-grid);
+      font-family: var(--font-mono); font-size: 11.5px; font-weight: 600;
+      text-transform: uppercase; letter-spacing: 0.04em; color: var(--fg-muted);
+    }
+    .tab:hover { color: var(--fg-primary); }
+    .tab.active {
+      background: var(--bg-editor); color: var(--fg-primary);
+      box-shadow: inset 0 3px 0 var(--acid);
+    }
+
+    .editor {
+      overflow: auto; padding: 16px 0;
+      font-family: var(--font-mono); font-size: 13px; line-height: 23px;
+    }
+    .line { display: grid; grid-template-columns: 54px 1fr; padding-right: 18px; }
+    .line.current { background: var(--line-hl); }
+    .ln { text-align: right; padding-right: 16px; color: var(--fg-muted); user-select: none; }
+    .line.current .ln { color: var(--acid); font-weight: 800; }
+    .code { white-space: pre; }
+    .kw { color: var(--syn-kw); font-weight: 700; }
+    .fn { color: var(--syn-fn); font-weight: 600; }
+    .ty { color: var(--syn-type); }
+    .st { color: var(--syn-str); }
+    .nu { color: var(--syn-num); }
+    .cm { color: var(--syn-cm); }
+
+    /* Right Spec Block */
+    .spec-wrap { padding: 12px; display: flex; flex-direction: column; gap: 12px; }
+    .spec-card {
+      border: 1px solid var(--border-grid); background: var(--bg-card); padding: 10px 12px;
+      display: flex; flex-direction: column; gap: 6px;
+    }
+    .big-num { font-size: 28px; font-weight: 900; letter-spacing: -0.04em; line-height: 1; }
+    .barcode {
+      height: 18px;
+      background: repeating-linear-gradient(90deg, var(--fg-primary) 0 2px, transparent 2px 4px, var(--fg-primary) 4px 7px, transparent 7px 9px);
+      opacity: 0.75;
+    }
+
+    .status {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 0 14px; background: var(--bg-panel); border-top: 2px solid var(--border-grid);
+      font-family: var(--font-mono); font-size: 11px; letter-spacing: 0.06em; color: var(--fg-secondary);
+    }
+
+    .overlay {
+      position: fixed; inset: 0; background: var(--backdrop);
+      display: none; align-items: flex-start; justify-content: center; padding-top: 80px; z-index: 50;
+    }
+    .overlay.open { display: flex; }
+    .palette {
+      width: 540px; background: var(--bg-panel); border: 2px solid var(--acid);
+    }
+    .palette input { width: 100%; padding: 14px 16px; border-bottom: 1px solid var(--border-grid); font-family: var(--font-mono); outline: none; }
+    .p-list { padding: 8px; display: flex; flex-direction: column; gap: 3px; }
+  </style>
+</head>
+<body>
+  <div class="marathon">
+    <header class="topbar" role="banner">
+      <div class="brand-cell">
+        <span class="brand-name">FASTIDE</span>
+        <span class="brand-code">RUN//09</span>
+      </div>
+      <button class="cmd-cell" id="cmdBtn" type="button">
+        <span>SEARCH_INDEX // FILES, COMMANDS, UI_STYLE</span>
+        <span style="font-weight:800">[CTRL+K]</span>
+      </button>
+      <div class="ctrl-cell">
+        <button class="swiss-btn" id="themeBtn" type="button">DARK</button>
+        <button class="swiss-btn signal" type="button">BUILD</button>
+      </div>
+    </header>
+
+    <div class="body">
+      <aside class="col" aria-label="Files">
+        <div class="col-head"><span>DIR // SRC</span><span>04</span></div>
+        <div class="list">
+          <button class="row selected" data-file="marathon.rs" type="button"><span>marathon.rs</span><span>M</span></button>
+          <button class="row" data-file="theme.rs" type="button"><span>theme.rs</span><span>M</span></button>
+          <button class="row" data-file="workbench.rs" type="button"><span>workbench.rs</span><span>A</span></button>
+          <button class="row" data-file="Cargo.toml" type="button"><span>Cargo.toml</span><span>-</span></button>
+        </div>
+      </aside>
+
+      <main class="center">
+        <div class="tabs" role="tablist">
+          <button class="tab active" data-tab="marathon.rs" type="button">marathon.rs</button>
+          <button class="tab" data-tab="theme.rs" type="button">theme.rs</button>
+          <button class="tab" data-tab="workbench.rs" type="button">workbench.rs</button>
+        </div>
+        <section class="editor" id="editor" aria-label="Code editor"></section>
+      </main>
+
+      <aside class="col col-right" aria-label="Runner Telemetry">
+        <div class="col-head"><span>SPEC // GIT</span><span>MAIN</span></div>
+        <div class="spec-wrap">
+          <div class="spec-card">
+            <span style="font-family:var(--font-mono);font-size:10px;color:var(--fg-muted)">TESTS PASSED</span>
+            <span class="big-num">36/36</span>
+            <div class="barcode" aria-hidden="true"></div>
+          </div>
+          <div class="spec-card">
+            <span style="font-family:var(--font-mono);font-size:10px;color:var(--fg-muted)">STAGED PAYLOAD</span>
+            <div style="font-family:var(--font-mono);font-size:11.5px;">+3 FILES · 0 WARNINGS</div>
+          </div>
+        </div>
+      </aside>
+    </div>
+
+    <footer class="status" role="contentinfo">
+      <div>MARATHON_UI // TAU_CETI // MAIN</div>
+      <div>LN 07 COL 12 // UTF-8 // RUST</div>
+    </footer>
+  </div>
+
+  <div class="overlay" id="overlay" role="dialog" aria-modal="true">
+    <div class="palette">
+      <input id="pIn" type="text" placeholder="COMMAND // SWITCH UI_STYLE…" />
+      <div class="p-list">
+        <button class="row selected" type="button"><span>UI_STYLE :: MARATHON_GRAPHIC</span><span>ACTIVE</span></button>
+        <button class="row" type="button"><span>UI_STYLE :: FALLOUT_PIPBOY</span><span>LOAD</span></button>
+        <button class="row" type="button"><span>UI_STYLE :: EVANGELION_NERV</span><span>LOAD</span></button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const CODE = {
+      "marathon.rs": [
+        '<span class="cm">// MARATHON :: Swiss graphic realism, stark grids &amp; acid chartreuse signals.</span>',
+        '<span class="kw">pub struct</span> <span class="ty">MarathonStyle</span> {',
+        '    <span class="kw">pub</span> acid_signal: <span class="ty">Rgb</span>,   <span class="cm">// #ccff00</span>',
+        '    <span class="kw">pub</span> alert_red: <span class="ty">Rgb</span>,     <span class="cm">// #ff3b1f</span>',
+        '    <span class="kw">pub</span> hard_grid: <span class="ty">bool</span>,',
+        '}',
+        '',
+        '<span class="kw">pub fn</span> <span class="fn">extract_build</span>() -&gt; <span class="ty">u32</span> { <span class="nu">36</span> }'
+      ],
+      "theme.rs": ['<span class="cm">// High-contrast Swiss blocks invert cleanly between Dark and Concrete Light.</span>', '<span class="kw">pub const</span> ACID: <span class="ty">u32</span> = <span class="nu">0xccff00</span>;'],
+      "workbench.rs": ['<span class="cm">// Sharp 0px geometry + bold status header in Marathon UI mode.</span>', '<span class="kw">pub fn</span> <span class="fn">is_marathon</span>(&amp;<span class="kw">self</span>) -&gt; <span class="ty">bool</span> { <span class="kw">true</span> }']
+    };
+    const editor = document.getElementById('editor');
+    function openF(f) {
+      const lines = CODE[f] || CODE['marathon.rs'];
+      editor.innerHTML = lines.map((l, i) => `<div class="line ${i === 6 ? 'current' : ''}"><span class="ln">${String(i+1).padStart(2,'0')}</span><span class="code">${l || ' '}</span></div>`).join('');
+      document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === f));
+      document.querySelectorAll('.row[data-file]').forEach(r => r.classList.toggle('selected', r.dataset.file === f));
+    }
+    openF('marathon.rs');
+    document.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => openF(t.dataset.tab)));
+    document.querySelectorAll('.row[data-file]').forEach(r => r.addEventListener('click', () => openF(r.dataset.file)));
+    const themeBtn = document.getElementById('themeBtn');
+    themeBtn.addEventListener('click', () => {
+      const next = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+      document.documentElement.setAttribute('data-theme', next);
+      themeBtn.textContent = next === 'dark' ? 'DARK' : 'CONCRETE';
+    });
+    const overlay = document.getElementById('overlay');
+    const pIn = document.getElementById('pIn');
+    document.getElementById('cmdBtn').addEventListener('click', () => { overlay.classList.add('open'); pIn.focus(); });
+    overlay.addEventListener('click', e => { if (e.target === overlay) overlay.classList.remove('open'); });
+    document.addEventListener('keydown', e => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); overlay.classList.toggle('open'); pIn.focus(); }
+      if (e.key === 'Escape') overlay.classList.remove('open');
+    });
+  </script>
+</body>
+</html>

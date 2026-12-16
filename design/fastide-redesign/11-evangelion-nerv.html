@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="nerv">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>fastIde — 11 Evangelion NERV (MAGI Tactical System)</title>
+  <style>
+    :root {
+      --font-mono: ui-monospace, "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+      --font-display: "Arial Narrow", "Helvetica Neue", "Segoe UI", sans-serif;
+      --t: 120ms linear;
+    }
+
+    [data-theme="nerv"] {
+      --bg-void: #070709;
+      --bg-panel: #0e0d11;
+      --bg-editor: #09090c;
+      --bg-card: #151217;
+      --bg-hover: rgba(255, 115, 0, 0.14);
+      --bg-selected: rgba(255, 115, 0, 0.24);
+
+      --orange: #ff7300;
+      --red: #ff2229;
+      --green: #26ff6b;
+      --amber: #ffb800;
+
+      --border: rgba(255, 115, 0, 0.42);
+      --border-red: rgba(255, 34, 41, 0.65);
+
+      --fg-primary: #ffdfc2;
+      --fg-secondary: #cc8b52;
+      --fg-muted: #7a5233;
+
+      --syn-kw: #ff2229;
+      --syn-fn: #ff7300;
+      --syn-type: #26ff6b;
+      --syn-str: #ffb800;
+      --syn-num: #ff5500;
+      --syn-cm: #7a5233;
+      --line-hl: rgba(255, 115, 0, 0.08);
+      --backdrop: rgba(4, 3, 5, 0.78);
+    }
+
+    [data-theme="unit01"] {
+      --bg-void: #090611;
+      --bg-panel: #120c21;
+      --bg-editor: #0c0817;
+      --bg-card: #1b1330;
+      --bg-hover: rgba(57, 255, 20, 0.12);
+      --bg-selected: rgba(168, 85, 247, 0.28);
+
+      --orange: #39ff14;
+      --red: #c084fc;
+      --green: #39ff14;
+      --amber: #facc15;
+
+      --border: rgba(168, 85, 247, 0.45);
+      --border-red: rgba(57, 255, 20, 0.55);
+
+      --fg-primary: #ede9fe;
+      --fg-secondary: #b4a3db;
+      --fg-muted: #705c9c;
+
+      --syn-kw: #39ff14;
+      --syn-fn: #c084fc;
+      --syn-type: #38bdf8;
+      --syn-str: #facc15;
+      --syn-num: #fb923c;
+      --syn-cm: #705c9c;
+      --line-hl: rgba(168, 85, 247, 0.1);
+      --backdrop: rgba(6, 4, 12, 0.78);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      height: 100%; width: 100%; overflow: hidden;
+      font-family: var(--font-mono); font-size: 12.5px; color: var(--fg-primary);
+      background: var(--bg-void);
+    }
+    button, input { font: inherit; color: inherit; background: transparent; border: none; }
+    button { cursor: pointer; transition: background var(--t), color var(--t), border-color var(--t); }
+    :focus-visible { outline: 2px solid var(--orange); outline-offset: -2px; }
+
+    .nerv {
+      display: grid; grid-template-rows: 46px 1fr 28px;
+      height: 100vh;
+    }
+
+    /* NERV MAGI Header with Hazard Stripe Accent */
+    .topbar {
+      display: grid; grid-template-columns: 270px 1fr 270px; align-items: center;
+      background: var(--bg-panel); border-bottom: 2px solid var(--orange);
+      position: relative;
+    }
+    .hazard {
+      position: absolute; top: 0; left: 0; right: 0; height: 4px;
+      background: repeating-linear-gradient(-45deg, var(--orange) 0 8px, #09090c 8px 16px);
+    }
+    .nerv-brand {
+      display: flex; align-items: center; gap: 10px; padding: 4px 12px 0;
+    }
+    .nerv-badge {
+      background: var(--red); color: #fff; font-family: var(--font-display);
+      font-weight: 900; font-size: 13px; letter-spacing: 0.14em; padding: 2px 8px;
+    }
+    .magi-label { color: var(--orange); font-weight: 700; font-size: 11px; letter-spacing: 0.1em; }
+
+    .magi-cmd {
+      display: flex; align-items: center; justify-content: space-between;
+      height: 28px; margin: 4px 16px 0; padding: 0 12px;
+      background: var(--bg-void); border: 1px solid var(--border);
+      color: var(--fg-secondary); font-size: 11.5px;
+    }
+    .magi-cmd:hover { border-color: var(--orange); color: var(--fg-primary); }
+
+    .top-right { display: flex; justify-content: flex-end; gap: 8px; padding: 4px 12px 0; }
+    .eva-btn {
+      height: 26px; padding: 0 10px; border: 1px solid var(--border);
+      background: var(--bg-card); color: var(--orange); font-size: 11px; font-weight: 700; letter-spacing: 0.08em;
+    }
+    .eva-btn:hover { background: var(--orange); color: #09090c; }
+    .eva-btn.green { border-color: var(--green); color: var(--green); }
+
+    .body {
+      display: grid; grid-template-columns: 256px 1fr 280px;
+      min-height: 0;
+    }
+
+    .pane {
+      background: var(--bg-panel); border-right: 1px solid var(--border);
+      display: flex; flex-direction: column; min-height: 0;
+    }
+    .pane-right { border-right: none; border-left: 1px solid var(--border); }
+
+    .p-head {
+      display: flex; justify-content: space-between; align-items: center;
+      height: 32px; padding: 0 10px; border-bottom: 1px solid var(--border);
+      background: var(--bg-card); font-size: 10.5px; font-weight: 700;
+      letter-spacing: 0.12em; color: var(--orange);
+    }
+
+    .list { flex: 1; padding: 8px; display: flex; flex-direction: column; gap: 3px; overflow-y: auto; }
+    .row {
+      display: flex; justify-content: space-between; align-items: center;
+      height: 28px; padding: 0 9px; border-left: 3px solid transparent;
+      color: var(--fg-secondary); text-align: left; width: 100%;
+    }
+    .row:hover { background: var(--bg-hover); color: var(--fg-primary); }
+    .row.selected { background: var(--bg-selected); border-left-color: var(--red); color: var(--fg-primary); font-weight: 700; }
+
+    /* Center */
+    .center {
+      display: grid; grid-template-rows: 32px 1fr;
+      background: var(--bg-editor); min-height: 0; min-width: 0;
+    }
+    .tabs { display: flex; border-bottom: 1px solid var(--border); background: var(--bg-void); }
+    .tab {
+      padding: 0 14px; border-right: 1px solid var(--border);
+      font-size: 11.5px; color: var(--fg-muted); font-weight: 700;
+    }
+    .tab.active {
+      background: var(--bg-editor); color: var(--orange);
+      box-shadow: inset 0 2px 0 var(--red);
+    }
+
+    .editor { overflow: auto; padding: 14px 0; font-size: 13px; line-height: 23px; }
+    .line { display: grid; grid-template-columns: 52px 1fr; padding-right: 16px; }
+    .line.current { background: var(--line-hl); }
+    .ln { text-align: right; padding-right: 16px; color: var(--fg-muted); user-select: none; }
+    .line.current .ln { color: var(--red); font-weight: 700; }
+    .code { white-space: pre; }
+    .kw { color: var(--syn-kw); font-weight: 700; }
+    .fn { color: var(--syn-fn); }
+    .ty { color: var(--syn-type); }
+    .st { color: var(--syn-str); }
+    .nu { color: var(--syn-num); }
+    .cm { color: var(--syn-cm); }
+
+    /* Right MAGI Consensus Panel */
+    .magi-wrap { padding: 10px; display: flex; flex-direction: column; gap: 10px; overflow-y: auto; }
+    .magi-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+    .magi-node {
+      border: 1px solid var(--green); background: rgba(38, 255, 107, 0.08);
+      padding: 8px 6px; text-align: center;
+    }
+    .magi-node-name { font-size: 9.5px; color: var(--fg-secondary); display: block; }
+    .magi-node-ok { font-size: 11px; font-weight: 800; color: var(--green); }
+
+    .sync-box {
+      border: 1px solid var(--border); background: var(--bg-card); padding: 10px;
+      display: flex; flex-direction: column; gap: 6px;
+    }
+    .sync-val { font-size: 26px; font-weight: 900; color: var(--green); letter-spacing: -0.02em; }
+
+    .status {
+      display: flex; justify-content: space-between; align-items: center;
+      padding: 0 12px; background: var(--bg-panel); border-top: 2px solid var(--red);
+      font-size: 11px; font-weight: 700; letter-spacing: 0.08em; color: var(--orange);
+    }
+
+    .overlay {
+      position: fixed; inset: 0; background: var(--backdrop);
+      display: none; align-items: flex-start; justify-content: center; padding-top: 80px; z-index: 50;
+    }
+    .overlay.open { display: flex; }
+    .palette { width: 540px; background: var(--bg-panel); border: 2px solid var(--orange); }
+    .palette input { width: 100%; padding: 13px 15px; border-bottom: 1px solid var(--border); outline: none; }
+    .p-list { padding: 8px; display: flex; flex-direction: column; gap: 3px; }
+  </style>
+</head>
+<body>
+  <div class="nerv">
+    <header class="topbar" role="banner">
+      <div class="hazard" aria-hidden="true"></div>
+      <div class="nerv-brand">
+        <span class="nerv-badge">NERV</span>
+        <span class="magi-label">MAGI // FASTIDE</span>
+      </div>
+      <button class="magi-cmd" id="cmdBtn" type="button">
+        <span>DIRECTIVE :: QUERY_FILE / UI_STYLE</span>
+        <span style="color:var(--orange)">[CTRL+K]</span>
+      </button>
+      <div class="top-right">
+        <button class="eva-btn" id="modeBtn" type="button">NERV_HQ</button>
+        <button class="eva-btn green" type="button">SYNC 100%</button>
+      </div>
+    </header>
+
+    <div class="body">
+      <aside class="pane" aria-label="Workspace Files">
+        <div class="p-head"><span>SECTOR // CRATES</span><span>04</span></div>
+        <div class="list">
+          <button class="row selected" data-file="magi.rs" type="button"><span>magi.rs</span><span style="color:var(--amber)">M</span></button>
+          <button class="row" data-file="theme.rs" type="button"><span>theme.rs</span><span style="color:var(--amber)">M</span></button>
+          <button class="row" data-file="workbench.rs" type="button"><span>workbench.rs</span><span style="color:var(--green)">A</span></button>
+          <button class="row" data-file="Cargo.toml" type="button"><span>Cargo.toml</span></button>
+        </div>
+      </aside>
+
+      <main class="center">
+        <div class="tabs" role="tablist">
+          <button class="tab active" data-tab="magi.rs" type="button">MAGI.RS</button>
+          <button class="tab" data-tab="theme.rs" type="button">THEME.RS</button>
+          <button class="tab" data-tab="workbench.rs" type="button">WORKBENCH.RS</button>
+        </div>
+        <section class="editor" id="editor" aria-label="Code editor"></section>
+      </main>
+
+      <aside class="pane pane-right" aria-label="MAGI Consensus">
+        <div class="p-head"><span>MAGI // CONSENSUS</span><span>3/3</span></div>
+        <div class="magi-wrap">
+          <div class="magi-grid">
+            <div class="magi-node"><span class="magi-node-name">MELCHIOR</span><span class="magi-node-ok">PASS</span></div>
+            <div class="magi-node"><span class="magi-node-name">BALTHASAR</span><span class="magi-node-ok">PASS</span></div>
+            <div class="magi-node"><span class="magi-node-name">CASPER</span><span class="magi-node-ok">PASS</span></div>
+          </div>
+          <div class="sync-box">
+            <span style="font-size:10px;color:var(--fg-secondary);letter-spacing:0.1em;">SYNCHRONIZATION RATIO</span>
+            <span class="sync-val">99.4%</span>
+            <span style="font-size:11px;color:var(--fg-secondary);">36/36 tests · 0 warnings · main</span>
+          </div>
+        </div>
+      </aside>
+    </div>
+
+    <footer class="status" role="contentinfo">
+      <span>PATTERN BLUE: NONE // MAGI ONLINE // BRANCH: MAIN</span>
+      <span>LN 08 : COL 15 // UTF-8 // RUST</span>
+    </footer>
+  </div>
+
+  <div class="overlay" id="overlay" role="dialog" aria-modal="true">
+    <div class="palette">
+      <input id="pIn" type="text" placeholder="MAGI :: ENTER DIRECTIVE OR UI STYLE…" />
+      <div class="p-list">
+        <button class="row selected" type="button"><span>UI_STYLE :: EVANGELION NERV (MAGI)</span><span style="color:var(--green)">ACTIVE</span></button>
+        <button class="row" type="button"><span>UI_STYLE :: MARATHON GRAPHIC</span><span>LOAD</span></button>
+        <button class="row" type="button"><span>UI_STYLE :: FALLOUT PIP-BOY</span><span>LOAD</span></button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const CODE = {
+      "magi.rs": [
+        '<span class="cm">// NERV MAGI SYSTEM :: high-alert tactical orange/red/green consensus HUD.</span>',
+        '<span class="kw">pub struct</span> <span class="ty">MagiSystem</span> {',
+        '    <span class="kw">pub</span> melchior_ok: <span class="ty">bool</span>,',
+        '    <span class="kw">pub</span> balthasar_ok: <span class="ty">bool</span>,',
+        '    <span class="kw">pub</span> casper_ok: <span class="ty">bool</span>,',
+        '}',
+        '',
+        '<span class="kw">pub fn</span> <span class="fn">sync_ratio</span>() -&gt; <span class="ty">f32</span> { <span class="nu">99.4</span> }'
+      ],
+      "theme.rs": ['<span class="cm">// Toggle between NERV HQ Orange/Red and EVA Unit-01 Purple/Neon Green.</span>', '<span class="kw">pub const</span> NERV_ORANGE: <span class="ty">u32</span> = <span class="nu">0xff7300</span>;'],
+      "workbench.rs": ['<span class="cm">// Renders hazard header accent + MAGI status strip in Evangelion UI style.</span>', '<span class="kw">pub fn</span> <span class="fn">is_nerv</span>(&amp;<span class="kw">self</span>) -&gt; <span class="ty">bool</span> { <span class="kw">true</span> }']
+    };
+    const editor = document.getElementById('editor');
+    function openF(f) {
+      const lines = CODE[f] || CODE['magi.rs'];
+      editor.innerHTML = lines.map((l, i) => `<div class="line ${i === 7 ? 'current' : ''}"><span class="ln">${String(i+1).padStart(2,'0')}</span><span class="code">${l || ' '}</span></div>`).join('');
+      document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === f));
+      document.querySelectorAll('.row[data-file]').forEach(r => r.classList.toggle('selected', r.dataset.file === f));
+    }
+    openF('magi.rs');
+    document.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => openF(t.dataset.tab)));
+    document.querySelectorAll('.row[data-file]').forEach(r => r.addEventListener('click', () => openF(r.dataset.file)));
+    const modeBtn = document.getElementById('modeBtn');
+    modeBtn.addEventListener('click', () => {
+      const next = document.documentElement.getAttribute('data-theme') === 'nerv' ? 'unit01' : 'nerv';
+      document.documentElement.setAttribute('data-theme', next);
+      modeBtn.textContent = next === 'nerv' ? 'NERV_HQ' : 'UNIT_01';
+    });
+    const overlay = document.getElementById('overlay');
+    const pIn = document.getElementById('pIn');
+    document.getElementById('cmdBtn').addEventListener('click', () => { overlay.classList.add('open'); pIn.focus(); });
+    overlay.addEventListener('click', e => { if (e.target === overlay) overlay.classList.remove('open'); });
+    document.addEventListener('keydown', e => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); overlay.classList.toggle('open'); pIn.focus(); }
+      if (e.key === 'Escape') overlay.classList.remove('open');
+    });
+  </script>
+</body>
+</html>

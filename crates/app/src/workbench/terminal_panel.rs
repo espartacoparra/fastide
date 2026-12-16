@@ -6,7 +6,7 @@ use std::panic::Location;
 use std::rc::Rc;
 
 use gpui::{
-    div, fill, point, px, rgb, size, App, Bounds, ContentMask, Context, CursorStyle, Element,
+    div, fill, point, px, rgb, size, App, Bounds, ContentMask, Context, CursorStyle, Div, Element,
     ElementId, FontStyle, FontWeight, GlobalElementId, Hsla, InspectorElementId,
     InteractiveElement, IntoElement, KeyDownEvent, LayoutId, Modifiers, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, ScrollDelta,
@@ -19,17 +19,17 @@ use terminal::{
 use workspace::{AgentHarness, AgentSessionMeta, AgentStatus};
 
 use super::agents_panel::{
-    shift_agent_terminals_after_removal, status_color, status_glyph, terminal_tab_slots,
-    truncate_middle,
+    shift_agent_terminals_after_removal, status_mark, terminal_tab_slots, truncate_middle,
 };
 use super::{InputFocus, Workbench, ACTIVITY_BAR_WIDTH};
 use crate::editor::EditorView;
 use crate::icons;
-use crate::theme::hsla;
+use crate::theme::{hsla, UiStyle};
 
 pub(super) const TERM_FONT_PX: f32 = 13.0;
 pub(super) const TERM_LINE_PX: f32 = 16.0;
-const TERM_HEADER_PX: f32 = 32.0;
+const TERM_FROST_MARGIN_PX: f32 = 4.0;
+const TERM_FROST_BORDER_PX: f32 = 1.0;
 const TERM_PADDING_PX: f32 = 8.0;
 const RESIZE_HANDLE_PX: f32 = 4.0;
 
@@ -412,11 +412,14 @@ impl Workbench {
         if self.right_open {
             center_w -= self.right_width + RESIZE_HANDLE_PX;
         }
-        let cols = ((center_w - TERM_PADDING_PX * 2.0) / char_w)
+        let inset = self.terminal_body_inset();
+        let cols = ((center_w - TERM_PADDING_PX * 2.0 - inset * 2.0) / char_w)
             .floor()
             .max(20.0) as u16;
-        let body_h =
-            self.effective_terminal_height(window) - TERM_HEADER_PX - TERM_PADDING_PX * 2.0;
+        let body_h = self.effective_terminal_height(window)
+            - self.terminal_header_px()
+            - TERM_PADDING_PX * 2.0
+            - inset * 2.0;
         let rows = (body_h / TERM_LINE_PX).floor().max(1.0) as u16;
         (rows, cols)
     }
@@ -833,13 +836,105 @@ impl Workbench {
         self.render_terminal_panel_inner(None, false, cx)
     }
 
+    /// Height of the terminal header row; follows the active UI style.
+    pub(super) fn terminal_header_px(&self) -> f32 {
+        self.ui_metrics().header_height
+    }
+
+    /// Space the FrostStudio card frame takes on each side of the terminal body (margin + border).
+    fn terminal_body_inset(&self) -> f32 {
+        if self.ui_style == UiStyle::FrostStudio {
+            TERM_FROST_MARGIN_PX + TERM_FROST_BORDER_PX
+        } else {
+            0.0
+        }
+    }
+
+    /// Centered empty state for the terminal body: glyph, title, hint, and a themed action.
+    fn render_terminal_empty_state(&self, cx: &Context<Self>, error: Option<&str>) -> Div {
+        let tokens = self.ui_tokens();
+        let metrics = self.ui_metrics();
+        let (glyph, glyph_color, title, hint, action_icon, action_label) = match error {
+            Some(err) => (
+                icons::ERROR,
+                tokens.danger,
+                "Could not start the terminal".to_owned(),
+                err.to_owned(),
+                icons::REFRESH,
+                "Try Again",
+            ),
+            None => (
+                icons::TERMINAL,
+                tokens.fg_muted,
+                "No terminal running".to_owned(),
+                "Open a shell to run commands here.".to_owned(),
+                icons::ADD,
+                "New Terminal",
+            ),
+        };
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(8.0))
+            .px(px(16.0))
+            .py(px(12.0))
+            .child(icons::icon(glyph, 28.0).text_color(glyph_color))
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .text_color(tokens.fg_primary)
+                    .child(title),
+            )
+            .child(
+                div()
+                    .max_w(px(380.0))
+                    .text_size(px(11.0))
+                    .text_color(tokens.fg_muted)
+                    .text_center()
+                    .child(hint),
+            )
+            .child(
+                div()
+                    .id("terminal-empty-action")
+                    .mt(px(6.0))
+                    .h(px(28.0))
+                    .px(px(12.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .rounded(px(metrics.control_radius))
+                    .cursor(CursorStyle::PointingHand)
+                    .bg(tokens.accent)
+                    .border_1()
+                    .border_color(tokens.accent)
+                    .text_color(tokens.accent_fg)
+                    .text_size(px(12.0))
+                    .hover(|s| s.border_color(tokens.accent_fg))
+                    .child(icons::icon(action_icon, 12.0))
+                    .child(action_label)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _e, w, cx| {
+                            cx.stop_propagation();
+                            this.open_terminal_from_header(w, cx);
+                        }),
+                    ),
+            )
+    }
+
     fn render_terminal_panel_inner(
         &self,
         height: Option<f32>,
         show_header: bool,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let t = &self.theme;
+        let tokens = self.ui_tokens();
+        let metrics = self.ui_metrics();
         let focused = self.input_focus == InputFocus::Terminal;
 
         // The tab bar lists only the active workspace's terminals and agents, labelled with its
@@ -866,9 +961,10 @@ impl Workbench {
                     .flex()
                     .items_center()
                     .whitespace_nowrap()
-                    .bg(hsla(t.palette_input_bg))
+                    .rounded(px(metrics.control_radius))
+                    .bg(tokens.input_bg)
                     .text_size(px(11.0))
-                    .text_color(hsla(t.tab_active_fg))
+                    .text_color(tokens.fg_primary)
                     .child(truncate_middle(name, 24)),
             );
         }
@@ -891,19 +987,20 @@ impl Workbench {
                 .items_center()
                 .gap(px(6.0))
                 .whitespace_nowrap()
+                .rounded(px(metrics.control_radius))
                 .cursor(CursorStyle::PointingHand)
                 .text_size(px(12.0))
                 .bg(if active {
-                    hsla(t.current_line_bg)
+                    tokens.active_bg
                 } else {
-                    hsla(t.panel_bg)
+                    gpui::transparent_black()
                 })
                 .text_color(if active {
-                    hsla(t.tab_active_fg)
+                    tokens.fg_primary
                 } else {
-                    hsla(t.muted_fg)
+                    tokens.fg_muted
                 })
-                .hover(|s| s.bg(hsla(t.current_line_bg)))
+                .hover(|s| s.bg(tokens.hover_bg))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _e, w, cx| {
@@ -917,19 +1014,15 @@ impl Workbench {
                     badge,
                     status,
                 } => tab
-                    .child(
-                        div()
-                            .text_size(px(10.0))
-                            .text_color(status_color(status, hsla(t.muted_fg)))
-                            .child(status_glyph(status)),
-                    )
+                    .child(status_mark(status, 10.0, &tokens))
                     .child(name)
                     .child(
                         div()
                             .px(px(4.0))
-                            .bg(hsla(t.palette_input_bg))
-                            .text_size(px(9.0))
-                            .text_color(hsla(t.tab_active_fg))
+                            .rounded(px(metrics.control_radius))
+                            .bg(tokens.input_bg)
+                            .text_size(px(10.5))
+                            .text_color(tokens.fg_primary)
                             .child(badge),
                     ),
                 TerminalTabLabel::Standalone(label) => tab.child(label),
@@ -939,8 +1032,9 @@ impl Workbench {
                     div()
                         .id(("term-tab-close", idx))
                         .px(px(3.0))
-                        .text_color(hsla(t.muted_fg))
-                        .hover(|s| s.text_color(hsla(t.tab_active_fg)))
+                        .text_size(px(11.0))
+                        .text_color(tokens.fg_muted)
+                        .hover(|s| s.text_color(tokens.fg_primary))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _e, w, cx| {
@@ -948,7 +1042,7 @@ impl Workbench {
                                 this.kill_terminal(idx, w, cx);
                             }),
                         )
-                        .child("×"),
+                        .child(icons::icon(icons::CLOSE, 11.0)),
                 ),
             );
         }
@@ -960,9 +1054,10 @@ impl Workbench {
                 .px(px(8.0))
                 .flex()
                 .items_center()
+                .rounded(px(metrics.control_radius))
                 .cursor(CursorStyle::PointingHand)
-                .text_color(hsla(t.sidebar_fg))
-                .hover(|s| s.bg(hsla(t.current_line_bg)))
+                .text_color(tokens.fg_secondary)
+                .hover(|s| s.bg(tokens.hover_bg))
                 .child(icons::icon(label, 14.0))
         };
 
@@ -1002,8 +1097,8 @@ impl Workbench {
             )
             .on_mouse_move(cx.listener(|this, e, _w, cx| this.on_terminal_mouse_move(e, cx)));
 
-        let default_fg = hsla(t.editor_fg);
-        let selection_bg = hsla(t.selection_bg);
+        let default_fg = tokens.fg_primary;
+        let selection_bg = hsla(self.theme.selection_bg);
         if let Some(term) = self.terminals.get(self.active_terminal) {
             body = body.child(TerminalElement {
                 screen: term.screen(focused),
@@ -1013,27 +1108,32 @@ impl Workbench {
                 layout: Rc::clone(&self.terminal_layout),
             });
         } else if let Some(err) = &self.terminal_error {
-            body = body
-                .font_family(EditorView::mono_font_family())
-                .text_size(px(TERM_FONT_PX))
-                .child(
-                    div()
-                        .text_color(rgb(0xf48771))
-                        .child(format!("Could not start the terminal: {err}")),
-                )
-                .child(div().text_color(hsla(t.muted_fg)).child(
-                    "Check that $SHELL points to an installed shell, then press + to retry.",
-                ));
+            body = body.child(self.render_terminal_empty_state(cx, Some(err.as_str())));
         } else {
-            body = body
-                .font_family(EditorView::mono_font_family())
-                .text_size(px(TERM_FONT_PX))
-                .child(
-                    div()
-                        .text_color(hsla(t.muted_fg))
-                        .child("No terminal running. Press + to open one."),
-                );
+            body = body.child(self.render_terminal_empty_state(cx, None));
         }
+
+        // FrostStudio frames the terminal as an inset card, echoing Warp's block look.
+        let frost_card = self.ui_style == UiStyle::FrostStudio;
+        if frost_card {
+            body = body
+                .border_1()
+                .border_color(tokens.border_subtle)
+                .rounded(px(metrics.control_radius));
+        }
+        let frame = div()
+            .id("terminal-body-frame")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .p(px(if frost_card {
+                TERM_FROST_MARGIN_PX
+            } else {
+                0.0
+            }))
+            .child(body);
 
         let panel = div()
             .id("terminal-panel")
@@ -1041,7 +1141,7 @@ impl Workbench {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .bg(hsla(t.panel_bg));
+            .bg(tokens.editor_bg);
         let panel = match height {
             Some(h) => panel.h(px(h)).flex_shrink_0(),
             None => panel.flex_1().h_full().min_h_0(),
@@ -1050,14 +1150,15 @@ impl Workbench {
         let panel = if show_header {
             panel.child(
                 div()
-                    .h(px(TERM_HEADER_PX))
+                    .h(px(metrics.header_height))
                     .px(px(12.0))
                     .flex()
                     .items_center()
                     .justify_between()
                     .flex_shrink_0()
+                    .bg(tokens.chrome_bg)
                     .border_b_1()
-                    .border_color(hsla(t.panel_border))
+                    .border_color(tokens.border_subtle)
                     .child(
                         div()
                             .flex()
@@ -1070,9 +1171,9 @@ impl Workbench {
                                     .gap(px(5.0))
                                     .text_size(px(11.0))
                                     .text_color(if focused {
-                                        hsla(t.tab_active_fg)
+                                        tokens.fg_primary
                                     } else {
-                                        hsla(t.sidebar_header_fg)
+                                        tokens.fg_muted
                                     })
                                     .child(icons::icon(icons::TERMINAL, 12.0))
                                     .child("TERMINAL"),
@@ -1095,14 +1196,14 @@ impl Workbench {
                                     .px(px(8.0))
                                     .flex()
                                     .items_center()
+                                    .rounded(px(metrics.control_radius))
                                     .cursor(CursorStyle::PointingHand)
-                                    .text_size(px(12.0))
                                     .text_color(if self.terminal_maximized {
-                                        hsla(t.tab_active_fg)
+                                        tokens.fg_primary
                                     } else {
-                                        hsla(t.sidebar_fg)
+                                        tokens.fg_secondary
                                     })
-                                    .hover(|s| s.bg(hsla(t.current_line_bg)))
+                                    .hover(|s| s.bg(tokens.hover_bg))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _e, w, cx| {
@@ -1111,7 +1212,14 @@ impl Workbench {
                                             cx.notify();
                                         }),
                                     )
-                                    .child(if self.terminal_maximized { "⤓" } else { "⤢" }),
+                                    .child(icons::icon(
+                                        if self.terminal_maximized {
+                                            icons::SCREEN_NORMAL
+                                        } else {
+                                            icons::SCREEN_FULL
+                                        },
+                                        12.0,
+                                    )),
                             )
                             .child(header_button("terminal-hide", icons::CLOSE).on_mouse_down(
                                 MouseButton::Left,
@@ -1126,7 +1234,7 @@ impl Workbench {
             panel
         };
 
-        panel.child(body)
+        panel.child(frame)
     }
 }
 

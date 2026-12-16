@@ -1,0 +1,459 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>fastIde — 03 Quiet Focus (Borderless Minimal)</title>
+  <style>
+    :root {
+      --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", "Inter", system-ui, sans-serif;
+      --font-mono: ui-monospace, "JetBrains Mono", "Cascadia Code", "SF Mono", Consolas, monospace;
+      --radius-sm: 6px;
+      --radius-md: 10px;
+      --transition: 140ms ease;
+    }
+
+    [data-theme="dark"] {
+      --bg-editor: #121417;
+      --bg-drawer: #16181c;
+      --bg-elevated: #1d2026;
+      --bg-hover: rgba(255, 255, 255, 0.055);
+      --bg-selected: rgba(255, 255, 255, 0.09);
+      --hairline: rgba(255, 255, 255, 0.06);
+      --border-focus: #38bdf8;
+
+      --fg-primary: #edf0f5;
+      --fg-secondary: #98a2b3;
+      --fg-muted: #667085;
+
+      --accent: #38bdf8;
+      --accent-soft: rgba(56, 189, 248, 0.14);
+      --success: #34d399;
+      --warning: #fbbf24;
+
+      --syn-kw: #d8b4fe;
+      --syn-fn: #7dd3fc;
+      --syn-type: #67e8f9;
+      --syn-str: #86efac;
+      --syn-num: #fde047;
+      --syn-comment: #667085;
+      --line-hl: rgba(255, 255, 255, 0.025);
+
+      --shadow-overlay: 0 24px 60px rgba(0, 0, 0, 0.6), 0 0 0 1px rgba(255, 255, 255, 0.09);
+      --backdrop: rgba(8, 10, 14, 0.52);
+    }
+
+    [data-theme="light"] {
+      --bg-editor: #ffffff;
+      --bg-drawer: #f8f9fb;
+      --bg-elevated: #ffffff;
+      --bg-hover: rgba(15, 23, 42, 0.045);
+      --bg-selected: rgba(15, 23, 42, 0.08);
+      --hairline: rgba(15, 23, 42, 0.075);
+      --border-focus: #0284c7;
+
+      --fg-primary: #111827;
+      --fg-secondary: #4b5563;
+      --fg-muted: #6b7280;
+
+      --accent: #0284c7;
+      --accent-soft: rgba(2, 132, 199, 0.1);
+      --success: #059669;
+      --warning: #b45309;
+
+      --syn-kw: #7c3aed;
+      --syn-fn: #0284c7;
+      --syn-type: #0f766e;
+      --syn-str: #15803d;
+      --syn-num: #b45309;
+      --syn-comment: #6b7280;
+      --line-hl: rgba(15, 23, 42, 0.025);
+
+      --shadow-overlay: 0 20px 44px rgba(15, 23, 42, 0.15), 0 0 0 1px rgba(15, 23, 42, 0.08);
+      --backdrop: rgba(15, 23, 42, 0.2);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      height: 100%;
+      width: 100%;
+      overflow: hidden;
+      font-family: var(--font-ui);
+      font-size: 13px;
+      color: var(--fg-primary);
+      background: var(--bg-editor);
+      -webkit-font-smoothing: antialiased;
+    }
+    button, input { font: inherit; color: inherit; background: transparent; border: none; }
+    button { cursor: pointer; transition: background var(--transition), color var(--transition); }
+    :focus-visible { outline: 2px solid var(--border-focus); outline-offset: -2px; }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { transition: none !important; animation: none !important; }
+    }
+
+    .app {
+      display: grid;
+      grid-template-rows: 40px 1fr 24px;
+      height: 100vh;
+    }
+
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 14px;
+      background: var(--bg-editor);
+      border-bottom: 1px solid var(--hairline);
+    }
+
+    .header-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .drawer-switch {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      padding: 2px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-hover);
+    }
+    .mode-btn {
+      height: 24px;
+      padding: 0 9px;
+      border-radius: 5px;
+      font-size: 11.5px;
+      font-weight: 500;
+      color: var(--fg-secondary);
+    }
+    .mode-btn:hover { color: var(--fg-primary); }
+    .mode-btn.active { background: var(--bg-elevated); color: var(--fg-primary); }
+
+    .path-crumb {
+      font-size: 12px;
+      color: var(--fg-muted);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .path-crumb strong { color: var(--fg-primary); font-weight: 500; }
+
+    .header-right {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .quiet-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 26px;
+      padding: 0 9px;
+      border-radius: var(--radius-sm);
+      font-size: 11.5px;
+      color: var(--fg-secondary);
+    }
+    .quiet-btn:hover { background: var(--bg-hover); color: var(--fg-primary); }
+
+    .kbd {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--fg-muted);
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: var(--bg-hover);
+    }
+
+    .workspace {
+      display: grid;
+      grid-template-columns: 264px 1fr;
+      min-height: 0;
+    }
+    .workspace.drawer-closed { grid-template-columns: 1fr; }
+
+    .drawer {
+      background: var(--bg-drawer);
+      border-right: 1px solid var(--hairline);
+      padding: 12px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      overflow-y: auto;
+    }
+    .drawer.hidden { display: none; }
+
+    .drawer-heading {
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--fg-muted);
+      padding: 0 8px;
+    }
+
+    .list { display: flex; flex-direction: column; gap: 2px; }
+    .item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      height: 28px;
+      padding: 0 10px;
+      border-radius: var(--radius-sm);
+      font-size: 12.5px;
+      color: var(--fg-secondary);
+      text-align: left;
+      width: 100%;
+    }
+    .item:hover { background: var(--bg-hover); color: var(--fg-primary); }
+    .item.selected { background: var(--bg-selected); color: var(--fg-primary); font-weight: 500; }
+
+    .stage {
+      display: grid;
+      grid-template-rows: 34px 1fr;
+      min-height: 0;
+      min-width: 0;
+    }
+
+    .underline-tabs {
+      display: flex;
+      align-items: flex-end;
+      gap: 18px;
+      padding: 0 24px;
+      border-bottom: 1px solid var(--hairline);
+    }
+    .u-tab {
+      position: relative;
+      height: 33px;
+      font-size: 12.5px;
+      color: var(--fg-muted);
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .u-tab:hover { color: var(--fg-primary); }
+    .u-tab.active { color: var(--fg-primary); font-weight: 500; }
+    .u-tab.active::after {
+      content: "";
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      height: 2px;
+      background: var(--accent);
+      border-radius: 2px 2px 0 0;
+    }
+
+    .code-stage {
+      overflow: auto;
+      padding: 20px 24px;
+      font-family: var(--font-mono);
+      font-size: 13.5px;
+      line-height: 24px;
+    }
+    .code-line { display: grid; grid-template-columns: 44px 1fr; }
+    .code-line.current { background: var(--line-hl); border-radius: 4px; }
+    .ln { color: var(--fg-muted); text-align: right; padding-right: 18px; user-select: none; opacity: 0.65; }
+    .code-line.current .ln { opacity: 1; color: var(--fg-primary); }
+    .code { white-space: pre; }
+    .kw { color: var(--syn-kw); }
+    .fn { color: var(--syn-fn); }
+    .ty { color: var(--syn-type); }
+    .st { color: var(--syn-str); }
+    .nu { color: var(--syn-num); }
+    .cm { color: var(--syn-comment); font-style: italic; }
+
+    .whisper-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 14px;
+      border-top: 1px solid var(--hairline);
+      font-size: 11px;
+      color: var(--fg-muted);
+    }
+
+    .overlay {
+      position: fixed; inset: 0; background: var(--backdrop);
+      display: none; align-items: flex-start; justify-content: center; padding-top: 84px; z-index: 40;
+    }
+    .overlay.open { display: flex; }
+    .palette {
+      width: 520px; border-radius: var(--radius-md); background: var(--bg-elevated);
+      box-shadow: var(--shadow-overlay); overflow: hidden;
+    }
+    .palette-in { width: 100%; padding: 14px 16px; border-bottom: 1px solid var(--hairline); font-size: 14px; outline: none; }
+    .palette-list { padding: 6px; display: flex; flex-direction: column; gap: 2px; }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header class="header" role="banner">
+      <div class="header-left">
+        <div class="drawer-switch" role="tablist" aria-label="Unified drawer mode">
+          <button class="mode-btn active" data-drawer="files" type="button">Files</button>
+          <button class="mode-btn" data-drawer="git" type="button">Git · 3</button>
+          <button class="mode-btn" data-drawer="agents" type="button">Agents</button>
+          <button class="mode-btn" data-drawer="none" type="button">Focus</button>
+        </div>
+        <div class="path-crumb">
+          <span>fastIde</span><span>/</span><span>crates/app/src</span><span>/</span><strong id="topFile">editor.rs</strong>
+        </div>
+      </div>
+
+      <div class="header-right">
+        <button class="quiet-btn" id="cmdBtn" type="button">Commands <span class="kbd">Ctrl+K</span></button>
+        <button class="quiet-btn" id="themeBtn" type="button">Dark</button>
+      </div>
+    </header>
+
+    <div class="workspace" id="workspace">
+      <aside class="drawer" id="drawer" aria-label="Workspace Drawer">
+        <div class="drawer-heading" id="drawerTitle">Files</div>
+        <div class="list" id="drawerList"></div>
+      </aside>
+
+      <main class="stage">
+        <div class="underline-tabs" role="tablist">
+          <button class="u-tab active" data-tab="editor.rs" type="button">editor.rs</button>
+          <button class="u-tab" data-tab="theme.rs" type="button">theme.rs</button>
+          <button class="u-tab" data-tab="workbench.rs" type="button">workbench.rs</button>
+        </div>
+        <section class="code-stage" id="codeStage" aria-label="Code editor"></section>
+      </main>
+    </div>
+
+    <footer class="whisper-bar" role="contentinfo">
+      <span>⎇ main · rust-analyzer ready · 0 diagnostics</span>
+      <span>Ln 11, Col 14 · UTF-8 · Rust</span>
+    </footer>
+  </div>
+
+  <div class="overlay" id="overlay" role="dialog" aria-modal="true" aria-label="Command Palette">
+    <div class="palette">
+      <input class="palette-in" id="pIn" type="text" placeholder="Go to file or run command…" />
+      <div class="palette-list">
+        <button class="item selected" type="button"><span>Toggle Focus Mode (Hide Drawer)</span><span class="kbd">Ctrl+B</span></button>
+        <button class="item" type="button"><span>Switch Color Theme</span><span class="kbd">Ctrl+K T</span></button>
+        <button class="item" type="button"><span>Open Terminal Overlay</span><span class="kbd">Ctrl+`</span></button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const DRAWERS = {
+      files: {
+        title: "Files",
+        items: [
+          { label: "editor.rs", meta: "M", file: "editor.rs" },
+          { label: "theme.rs", meta: "M", file: "theme.rs" },
+          { label: "workbench.rs", meta: "M", file: "workbench.rs" },
+          { label: "palette.rs", meta: "A", file: "theme.rs" },
+          { label: "Cargo.toml", meta: "", file: "editor.rs" }
+        ]
+      },
+      git: {
+        title: "Source Control · main",
+        items: [
+          { label: "editor.rs", meta: "+42 -12", file: "editor.rs" },
+          { label: "theme.rs", meta: "+68 -19", file: "theme.rs" },
+          { label: "workbench.rs", meta: "+110 -44", file: "workbench.rs" }
+        ]
+      },
+      agents: {
+        title: "Agents",
+        items: [
+          { label: "pi · fastIde UI audit", meta: "idle", file: "workbench.rs" },
+          { label: "cargo-watch · tests", meta: "passing", file: "theme.rs" }
+        ]
+      }
+    };
+
+    const CODE = {
+      "editor.rs": [
+        '<span class="cm">/// Quiet Focus: generous line-height and zero visual noise around code.</span>',
+        '<span class="kw">pub struct</span> <span class="ty">EditorView</span> {',
+        '    buffer: <span class="ty">Entity</span>&lt;<span class="ty">TextBuffer</span>&gt;,',
+        '    font_scale: <span class="ty">f32</span>,',
+        '    show_gutter: <span class="ty">bool</span>,',
+        '}',
+        '',
+        '<span class="kw">impl</span> <span class="ty">EditorView</span> {',
+        '    <span class="kw">pub fn</span> <span class="fn">line_height</span>(&amp;<span class="kw">self</span>) -&gt; <span class="ty">Pixels</span> {',
+        '        <span class="fn">px</span>(<span class="nu">24.0</span> * <span class="kw">self</span>.font_scale)',
+        '    }',
+        '}'
+      ],
+      "theme.rs": [
+        '<span class="cm">/// Hairline dividers keep chrome quiet across dark and light palettes.</span>',
+        '<span class="kw">pub fn</span> <span class="fn">hairline</span>(is_light: <span class="ty">bool</span>) -&gt; <span class="ty">Hsla</span> {',
+        '    <span class="kw">if</span> is_light { <span class="fn">hsla</span>(<span class="nu">0.6</span>, <span class="nu">0.2</span>, <span class="nu">0.1</span>, <span class="nu">0.08</span>) } <span class="kw">else</span> { <span class="fn">hsla</span>(<span class="nu">0.0</span>, <span class="nu">0.0</span>, <span class="nu">1.0</span>, <span class="nu">0.06</span>) }',
+        '}'
+      ],
+      "workbench.rs": [
+        '<span class="cm">/// Single unified drawer maximizes editor width (~78% of viewport).</span>',
+        '<span class="kw">pub enum</span> <span class="ty">DrawerMode</span> { Files, Git, Agents, Hidden }'
+      ]
+    };
+
+    let currentFile = "editor.rs";
+    const codeStage = document.getElementById('codeStage');
+    const topFile = document.getElementById('topFile');
+    function openFile(name) {
+      currentFile = name;
+      topFile.textContent = name;
+      const lines = CODE[name] || CODE['editor.rs'];
+      codeStage.innerHTML = lines.map((l, i) =>
+        `<div class="code-line ${i === 9 ? 'current' : ''}"><span class="ln">${i + 1}</span><span class="code">${l || ' '}</span></div>`
+      ).join('');
+      document.querySelectorAll('.u-tab').forEach(t => t.classList.toggle('active', t.dataset.tab === name));
+    }
+
+    const drawer = document.getElementById('drawer');
+    const workspace = document.getElementById('workspace');
+    const drawerTitle = document.getElementById('drawerTitle');
+    const drawerList = document.getElementById('drawerList');
+    function setDrawer(mode) {
+      document.querySelectorAll('.mode-btn').forEach(b => b.classList.toggle('active', b.dataset.drawer === mode));
+      if (mode === 'none') {
+        drawer.classList.add('hidden');
+        workspace.classList.add('drawer-closed');
+        return;
+      }
+      drawer.classList.remove('hidden');
+      workspace.classList.remove('drawer-closed');
+      const data = DRAWERS[mode];
+      drawerTitle.textContent = data.title;
+      drawerList.innerHTML = data.items.map(it =>
+        `<button class="item ${it.file === currentFile ? 'selected' : ''}" data-open="${it.file}" type="button"><span>${it.label}</span><span style="color:var(--fg-muted);font-family:var(--font-mono);font-size:11px;">${it.meta}</span></button>`
+      ).join('');
+      drawerList.querySelectorAll('[data-open]').forEach(btn => {
+        btn.addEventListener('click', () => { openFile(btn.dataset.open); setDrawer(mode); });
+      });
+    }
+
+    document.querySelectorAll('.mode-btn').forEach(b => b.addEventListener('click', () => setDrawer(b.dataset.drawer)));
+    document.querySelectorAll('.u-tab').forEach(t => t.addEventListener('click', () => openFile(t.dataset.tab)));
+    openFile('editor.rs');
+    setDrawer('files');
+
+    const themeBtn = document.getElementById('themeBtn');
+    themeBtn.addEventListener('click', () => {
+      const next = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+      document.documentElement.setAttribute('data-theme', next);
+      themeBtn.textContent = next === 'dark' ? 'Dark' : 'Light';
+    });
+
+    const overlay = document.getElementById('overlay');
+    const pIn = document.getElementById('pIn');
+    document.getElementById('cmdBtn').addEventListener('click', () => { overlay.classList.add('open'); pIn.focus(); });
+    overlay.addEventListener('click', e => { if (e.target === overlay) overlay.classList.remove('open'); });
+    document.addEventListener('keydown', e => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); overlay.classList.toggle('open'); pIn.focus(); }
+      if (e.key === 'Escape') overlay.classList.remove('open');
+    });
+  </script>
+</body>
+</html>

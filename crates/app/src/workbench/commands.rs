@@ -281,6 +281,12 @@ impl Workbench {
             "workbench.action.selectTheme" => {
                 self.open_palette(PaletteMode::ThemePicker, window, cx);
             }
+            "workbench.action.selectUiStyle" => {
+                self.open_ui_style_picker(cx);
+            }
+            "workbench.action.selectFont" => {
+                self.open_font_picker(cx);
+            }
             "workbench.action.importVsixTheme" => {
                 self.left_open = true;
                 self.left_panel = LeftPanel::Explorer;
@@ -497,8 +503,11 @@ impl Workbench {
                         .map(Path::to_path_buf)
                         .or_else(|| std::env::var("HOME").ok().map(PathBuf::from))
                     {
-                        self.palette_query
-                            .set_text(format!("{}{}", root.display(), std::path::MAIN_SEPARATOR));
+                        self.palette_query.set_text(format!(
+                            "{}{}",
+                            root.display(),
+                            std::path::MAIN_SEPARATOR
+                        ));
                     }
                     self.palette_selected = 0;
                     self.refresh_folder_matches(cx);

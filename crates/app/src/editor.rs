@@ -21,7 +21,7 @@ use theme::Theme;
 
 mod completions;
 mod find;
-mod font;
+pub(crate) mod font;
 
 actions!(
     editor,

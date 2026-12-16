@@ -8,7 +8,7 @@ use std::time::Duration;
 use ::commands::CommandRegistry;
 use git::GitRepo;
 use gpui::{
-    div, img, px, rgb, AnyElement, AppContext, ClipboardItem, Context, CursorStyle, Decorations,
+    div, img, prelude::FluentBuilder, px, rgb, AnyElement, AppContext, ClipboardItem, Context, CursorStyle, Decorations,
     Entity, FocusHandle, Focusable, Image, ImageFormat, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render,
     ResizeEdge, ScrollDelta, ScrollEvent, StatefulInteractiveElement, Styled, Window,
@@ -24,9 +24,10 @@ use terminal::TerminalSession;
 use theme::Theme;
 use workspace::{AgentHarness, AgentManagerState, FileTree, SearchMatch, WorkspaceWatcher};
 
+use crate::editor::font::font_choices;
 use crate::editor::{EditorEvent, EditorView};
 use crate::icons;
-use crate::theme::hsla;
+use crate::theme::{hsla, TabStyle, UiMetrics, UiStyle, UiTokens};
 use crate::updater::{self, UpdateCheckOutcome, UpdateInfo, UpdateStatus};
 
 mod agents_panel;
@@ -50,8 +51,7 @@ use settings::Settings;
 use terminal_panel::TerminalLayout;
 
 const ACTIVITY_BAR_WIDTH: f32 = 48.0;
-const MENU_BAR_HEIGHT: f32 = 34.0;
-const STATUS_BAR_HEIGHT: f32 = 24.0;
+const RESIZE_HANDLE_SIZE: f32 = 5.0;
 const TABS_BAR_HEIGHT: f32 = 35.0;
 const MIN_SIDEBAR_WIDTH: f32 = 150.0;
 const MAX_SIDEBAR_WIDTH: f32 = 520.0;
@@ -99,6 +99,8 @@ enum PaletteMode {
     SaveAs,
     References,
     ThemePicker,
+    UiStylePicker,
+    FontPicker,
     LayoutPicker,
     GitBranch,
     GitCreateBranch,
@@ -475,6 +477,12 @@ fn menu_entries(id: MenuId) -> &'static [MenuEntry] {
 pub struct Workbench {
     theme: Theme,
     theme_before_preview: Option<Theme>,
+    pub(crate) ui_style: UiStyle,
+    pub(crate) ui_style_before_preview: Option<UiStyle>,
+    /// Live font family (`None` = System Default), applied to the workbench root.
+    pub(crate) ui_font_family: Option<String>,
+    /// Family snapshot taken when the font picker opens; restored on cancel.
+    pub(crate) font_before_preview: Option<Option<String>>,
     app_logo: Arc<Image>,
     settings: Settings,
     commands: CommandRegistry,
@@ -957,6 +965,10 @@ impl Workbench {
         let mut wb = Self {
             theme,
             theme_before_preview: None,
+            ui_style: UiStyle::from_id(&settings.ui_style),
+            ui_style_before_preview: None,
+            ui_font_family: settings.font_family.clone(),
+            font_before_preview: None,
             app_logo,
             settings: settings.clone(),
             commands,
@@ -1501,12 +1513,43 @@ impl Workbench {
         cx.notify();
     }
 
+    /// Sets the switchable UI style and persists `"workbench.uiStyle"` to the
+    /// user's `settings.json` (same path rules as `commit_theme`).
+    pub(crate) fn persist_ui_style(&mut self, style: UiStyle) {
+        self.ui_style = style;
+        self.settings.ui_style = style.id().to_string();
+        if let Some(path) = user_config_path("settings.json") {
+            if path.exists() {
+                if let Err(e) = Settings::persist_ui_style(&path, style.id()) {
+                    self.notice = Some(format!("Could not save UI style: {e}"));
+                }
+            }
+        }
+    }
+
+    /// Sets the live font family and persists `"editor.fontFamily"` (same path rules as
+    /// `persist_ui_style`). An empty family means System Default.
+    pub(crate) fn persist_font_family(&mut self, family: &str) {
+        let trimmed = family.trim();
+        self.settings.font_family = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        self.ui_font_family = self.settings.font_family.clone();
+        if let Some(path) = user_config_path("settings.json") {
+            if path.exists() {
+                if let Err(e) = Settings::persist_font_family(&path, trimmed) {
+                    self.notice = Some(format!("Could not save font family: {e}"));
+                }
+            }
+        }
+    }
+
     fn reload_settings(&mut self, cx: &mut Context<Self>) {
         let (loaded, warn) = Settings::load(
             user_config_path("settings.json").as_deref(),
             self.workspace_dir(),
         );
         self.settings = loaded;
+        self.ui_style = UiStyle::from_id(&self.settings.ui_style);
+        self.ui_font_family = self.settings.font_family.clone();
         self.theme = Theme::by_name(&self.settings.color_theme);
         self.editor_font_scale = self.settings.font_scale();
         for editor in self.tabs.clone() {
@@ -3418,7 +3461,7 @@ impl Workbench {
         clamp_terminal_height(
             self.terminal_height,
             f32::from(window.viewport_size().height),
-            self.layout.status_bar,
+            self.chrome_height(),
         )
     }
 
@@ -3456,13 +3499,7 @@ impl Workbench {
         }
         let vp = window.viewport_size();
         let max_sidebar_w = (f32::from(vp.width) - 120.0).max(MAX_SIDEBAR_WIDTH);
-        let chrome_h = MENU_BAR_HEIGHT
-            + if self.layout.status_bar {
-                STATUS_BAR_HEIGHT
-            } else {
-                0.0
-            }
-            + 4.0;
+        let chrome_h = self.chrome_height();
         let max_term_h = (f32::from(vp.height) - chrome_h).max(MIN_TERMINAL_HEIGHT);
         match drag.target {
             ResizeTarget::LeftSidebar => {
@@ -3497,13 +3534,15 @@ impl Workbench {
 
     fn render_menu_bar(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let t = &self.theme;
+        let tokens = self.ui_tokens();
+        let metrics = self.ui_metrics();
         let is_active = window.is_window_active();
         let is_maximized = window.is_maximized();
-        let bar_bg = hsla(t.tabs_bg);
+        let bar_bg = tokens.chrome_bg;
         let item_fg = if is_active {
-            hsla(t.tab_active_fg)
+            tokens.fg_primary
         } else {
-            hsla(t.muted_fg)
+            tokens.fg_secondary
         };
         let title_fg = if is_active {
             hsla(t.tab_inactive_fg)
@@ -3538,14 +3577,18 @@ impl Workbench {
             .top(px(0.0))
             .left(px(0.0))
             .w_full()
-            .h(px(MENU_BAR_HEIGHT))
+            .h(px(metrics.titlebar_height))
             .flex()
             .items_center()
             .bg(bar_bg)
             .text_size(px(12.0))
             .text_color(item_fg)
             .border_b_1()
-            .border_color(hsla(t.panel_border))
+            .border_color(if self.has_strong_chrome() {
+                tokens.accent
+            } else {
+                tokens.border_subtle
+            })
             .child(
                 div()
                     .pl(px(10.0))
@@ -3577,16 +3620,16 @@ impl Workbench {
                 .items_center()
                 .cursor(CursorStyle::PointingHand)
                 .bg(if active {
-                    hsla(t.palette_selected_bg)
+                    tokens.selected_bg
                 } else {
                     bar_bg
                 })
                 .text_color(if active {
-                    hsla(t.tab_active_fg)
+                    tokens.selected_fg
                 } else {
                     item_fg
                 })
-                .hover(|s| s.bg(hsla(t.palette_selected_bg)).text_color(hsla(t.tab_active_fg)))
+                .hover(|s| s.bg(tokens.selected_bg).text_color(tokens.selected_fg))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _e, _w, cx| {
@@ -3607,7 +3650,7 @@ impl Workbench {
             bar = bar.child(button);
         }
 
-        // Draggable titlebar spacer with centered file/workspace title.
+        // Draggable titlebar spacer hosting the centered Command Palette trigger.
         let mut bar = bar.child(
             div()
                 .id("window-titlebar-drag")
@@ -3629,9 +3672,53 @@ impl Workbench {
                 .on_mouse_down(MouseButton::Right, |e, window, _| {
                     window.show_window_menu(e.position);
                 })
-                .text_size(px(12.0))
-                .text_color(title_fg)
-                .child(title_text),
+                .child(
+                    div()
+                        .id("titlebar-command-pill")
+                        .w_full()
+                        .max_w(px(460.0))
+                        .h(px(22.0))
+                        .px(px(8.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(8.0))
+                        .rounded(px(metrics.control_radius))
+                        .bg(tokens.input_bg)
+                        .border_1()
+                        .border_color(tokens.border_subtle)
+                        .text_size(px(12.0))
+                        .text_color(title_fg)
+                        .cursor(CursorStyle::PointingHand)
+                        .hover(move |s| s.border_color(tokens.border_strong))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _e, w, cx| {
+                                cx.stop_propagation();
+                                this.open_palette(PaletteMode::Commands, w, cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .child(title_text),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(5.0))
+                                .rounded(px(3.0))
+                                .bg(tokens.surface_elevated)
+                                .border_1()
+                                .border_color(tokens.border_subtle)
+                                .text_size(px(10.0))
+                                .text_color(tokens.fg_primary)
+                                .child("Ctrl+P"),
+                        ),
+                ),
         );
 
         match &self.update_status {
@@ -3672,12 +3759,14 @@ impl Workbench {
                         .py(px(2.0))
                         .rounded(px(4.0))
                         .text_size(px(11.0))
-                        .text_color(hsla(t.muted_fg))
+                        .text_color(tokens.fg_secondary)
                         .child("Updating..."),
                 );
             }
             _ => {}
         }
+
+        bar = bar.child(self.render_titlebar_ui_style_badge(cx));
 
         // Modern theme-matched window controls (Minimize, Maximize/Restore, Close).
         let max_icon = if is_maximized {
@@ -3697,7 +3786,7 @@ impl Workbench {
                     .justify_center()
                     .cursor(CursorStyle::PointingHand)
                     .text_color(item_fg)
-                    .hover(|s| s.bg(hsla(t.palette_selected_bg)).text_color(hsla(t.tab_active_fg)))
+                    .hover(|s| s.bg(tokens.selected_bg).text_color(tokens.selected_fg))
                     .window_control_area(WindowControlArea::Min)
                     .on_mouse_down(MouseButton::Left, |_e, window, cx| {
                         window.minimize_window();
@@ -3716,7 +3805,7 @@ impl Workbench {
                     .justify_center()
                     .cursor(CursorStyle::PointingHand)
                     .text_color(item_fg)
-                    .hover(|s| s.bg(hsla(t.palette_selected_bg)).text_color(hsla(t.tab_active_fg)))
+                    .hover(|s| s.bg(tokens.selected_bg).text_color(tokens.selected_fg))
                     .window_control_area(WindowControlArea::Max)
                     .on_mouse_down(MouseButton::Left, |_e, window, cx| {
                         window.zoom_window();
@@ -3888,9 +3977,10 @@ impl Workbench {
 
     fn render_menu_dropdown(&self, id: MenuId, cx: &Context<Self>) -> impl IntoElement {
         let t = &self.theme;
+        let tokens = self.ui_tokens();
         let mut list = div()
             .absolute()
-            .top(px(MENU_BAR_HEIGHT))
+            .top(px(self.ui_metrics().titlebar_height))
             .left(px(0.0))
             .w(px(260.0))
             .py(px(4.0))
@@ -3929,8 +4019,8 @@ impl Workbench {
                             .cursor(CursorStyle::PointingHand)
                             .text_color(hsla(t.sidebar_fg))
                             .hover(|s| {
-                                s.bg(hsla(t.palette_selected_bg))
-                                    .text_color(hsla(t.tab_active_fg))
+                                s.bg(tokens.selected_bg)
+                                    .text_color(tokens.selected_fg)
                             })
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -3956,7 +4046,7 @@ impl Workbench {
     }
 
     fn render_activity_bar(&self, cx: &Context<Self>) -> impl IntoElement {
-        let t = &self.theme;
+        let tokens = self.ui_tokens();
         let explorer_active = self.left_open && self.left_panel == LeftPanel::Explorer;
         let search_active = self.left_open && self.left_panel == LeftPanel::Search;
         let agents_active = self.left_open && self.left_panel == LeftPanel::Agents;
@@ -3970,67 +4060,24 @@ impl Workbench {
             .flex_col()
             .items_center()
             .pt(px(6.0))
-            .bg(hsla(t.activity_bar_bg))
+            .bg(tokens.chrome_bg)
             .child(self.activity_button(
                 "ab-explorer",
                 icons::FILES,
                 explorer_active,
-                cx.listener(|this, _e, w, cx| {
-                    if this.left_open && this.left_panel == LeftPanel::Explorer {
-                        this.left_open = false;
-                    } else {
-                        if this.left_panel == LeftPanel::Agents && this.terminal_maximized {
-                            this.terminal_maximized = false;
-                            this.sync_terminal_sizes(w);
-                            this.focus_active_editor(w, cx);
-                        }
-                        this.left_panel = LeftPanel::Explorer;
-                        this.left_open = true;
-                    }
-                    cx.notify();
-                }),
+                cx.listener(|this, _e, w, cx| this.activate_explorer_panel(w, cx)),
             ))
             .child(self.activity_button(
                 "ab-search",
                 icons::SEARCH,
                 search_active,
-                cx.listener(|this, _e, w, cx| {
-                    if this.left_open && this.left_panel == LeftPanel::Search {
-                        this.left_open = false;
-                    } else {
-                        if this.left_panel == LeftPanel::Agents && this.terminal_maximized {
-                            this.terminal_maximized = false;
-                            this.sync_terminal_sizes(w);
-                        }
-                        this.left_panel = LeftPanel::Search;
-                        this.left_open = true;
-                        this.input_focus = InputFocus::GlobalSearch;
-                        w.focus(&this.focus_handle, cx);
-                    }
-                    cx.notify();
-                }),
+                cx.listener(|this, _e, w, cx| this.activate_search_panel(w, cx)),
             ))
             .child(self.activity_button(
                 "ab-agents",
                 icons::AGENTS,
                 agents_active,
-                cx.listener(|this, _e, w, cx| {
-                    if this.left_open
-                        && this.left_panel == LeftPanel::Agents
-                        && !this.diff_open
-                        && !this.git_graph_open
-                    {
-                        this.left_open = false;
-                        if this.terminal_maximized {
-                            this.terminal_maximized = false;
-                            this.sync_terminal_sizes(w);
-                            this.focus_active_editor(w, cx);
-                        }
-                        cx.notify();
-                    } else {
-                        this.show_agents_panel(cx);
-                    }
-                }),
+                cx.listener(|this, _e, w, cx| this.activate_agents_panel(w, cx)),
             ))
             .child(self.activity_button(
                 "ab-scm",
@@ -4066,36 +4113,77 @@ impl Workbench {
         active: bool,
         on_click: impl Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
     ) -> impl IntoElement {
-        let t = &self.theme;
+        let tokens = self.ui_tokens();
+        let metrics = self.ui_metrics();
+        let inactive_bg = tokens.chrome_bg;
+        let hover_bg = tokens.hover_bg;
+        // Rounded icon well; the active item gets a left accent pill indicator.
+        let well = div()
+            .w(px(38.0))
+            .h(px(36.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(metrics.control_radius))
+            .bg(if active { tokens.selected_bg } else { inactive_bg })
+            .text_color(if active { tokens.selected_fg } else { tokens.fg_muted })
+            .hover(move |s| {
+                if active {
+                    s
+                } else {
+                    s.bg(hover_bg).text_color(tokens.fg_primary)
+                }
+            })
+            .child(icons::icon(glyph, 22.0));
         div()
             .id(id)
+            .relative()
             .w_full()
-            .h(px(48.0))
+            .h(px(44.0))
             .flex()
             .items_center()
             .justify_center()
             .cursor(CursorStyle::PointingHand)
-            .border_l_2()
-            .border_color(if active {
-                hsla(t.activity_bar_active_border)
-            } else {
-                hsla(t.activity_bar_bg)
-            })
-            .text_color(if active {
-                hsla(t.activity_bar_fg)
-            } else {
-                hsla(t.activity_bar_inactive_fg)
-            })
-            .hover(|s| s.text_color(hsla(t.activity_bar_fg)))
             .on_mouse_down(MouseButton::Left, on_click)
-            .child(icons::icon(glyph, 24.0))
+            .child(well)
+            .children(active.then(|| {
+                div()
+                    .absolute()
+                    .left(px(0.0))
+                    .top(px(12.0))
+                    .w(px(3.0))
+                    .h(px(20.0))
+                    .rounded(px(2.0))
+                    .bg(tokens.accent)
+            }))
     }
 
     fn render_left_sidebar(&self, cx: &Context<Self>) -> AnyElement {
+        let panel = self.render_left_sidebar_panel(cx);
+        // Docked styles without the vertical Activity Bar keep every sidebar view reachable via a segmented switcher.
+        if self.ui_metrics().show_activity_bar {
+            return panel;
+        }
+        div()
+            .w(px(self.left_width))
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .bg(self.ui_tokens().chrome_bg)
+            .child(self.render_sidebar_segments(cx))
+            .child(div().flex_1().min_h_0().w_full().overflow_hidden().child(panel))
+            .into_any_element()
+    }
+
+    fn render_left_sidebar_panel(&self, cx: &Context<Self>) -> AnyElement {
         if self.left_panel == LeftPanel::Agents {
             return self.render_agents_sidebar(cx).into_any_element();
         }
         let t = &self.theme;
+        let tokens = self.ui_tokens();
+        let metrics = self.ui_metrics();
         let header = match self.left_panel {
             LeftPanel::Explorer => "EXPLORER",
             LeftPanel::Search => "SEARCH",
@@ -4108,18 +4196,18 @@ impl Workbench {
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .bg(hsla(t.sidebar_bg))
-            .text_color(hsla(t.sidebar_fg))
+            .bg(tokens.chrome_bg)
+            .text_color(tokens.fg_secondary)
             .overflow_hidden()
             .child(
                 div()
-                    .h(px(TABS_BAR_HEIGHT))
+                    .h(px(metrics.header_height))
                     .px(px(12.0))
                     .flex()
                     .items_center()
                     .justify_between()
                     .text_size(px(11.0))
-                    .text_color(hsla(t.sidebar_header_fg))
+                    .text_color(tokens.fg_secondary)
                     .child(header)
                     .child(self.render_explorer_toolbar(cx)),
             );
@@ -4182,7 +4270,7 @@ impl Workbench {
                             .px(px(12.0))
                             .py(px(4.0))
                             .text_size(px(11.0))
-                            .text_color(hsla(t.sidebar_header_fg))
+                            .text_color(tokens.fg_secondary)
                             .child(folder_header),
                     );
 
@@ -4211,27 +4299,37 @@ impl Workbench {
                         let badge_color = rgb(row.icon.color);
                         let name = row.name.clone();
 
+                        let row_hover = tokens.hover_bg;
                         let mut row_el = div()
                             .id(("tree-row", self.explorer_scroll_row + idx))
                             .h(px(if is_root { 25.0 } else { 22.0 }))
+                            .mx(px(4.0))
                             .pl(px(indent))
                             .pr(px(8.0))
+                            .rounded(px(metrics.control_radius))
                             .flex()
                             .items_center()
                             .gap(px(6.0))
                             .cursor(CursorStyle::PointingHand)
                             .bg(if is_selected {
-                                hsla(t.current_line_bg)
-                            } else if is_root {
-                                hsla(t.tabs_bg)
+                                tokens.selected_bg
                             } else {
-                                hsla(t.sidebar_bg)
+                                tokens.chrome_bg
+                            })
+                            .hover(move |s| {
+                                if is_selected {
+                                    s
+                                } else {
+                                    s.bg(row_hover)
+                                }
                             })
                             .text_size(px(if is_root { 12.0 } else { 13.0 }))
-                            .text_color(if is_root {
-                                hsla(t.tab_active_fg)
+                            .text_color(if is_selected {
+                                tokens.selected_fg
+                            } else if is_root {
+                                tokens.fg_primary
                             } else {
-                                hsla(t.sidebar_fg)
+                                tokens.fg_secondary
                             })
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -4268,7 +4366,7 @@ impl Workbench {
                                     .w(px(18.0))
                                     .flex_shrink_0()
                                     .text_size(px(10.0))
-                                    .text_color(badge_color)
+                                    .text_color(if is_selected { tokens.selected_fg } else { badge_color.into() })
                                     .child(badge),
                             )
                             .child(
@@ -4288,8 +4386,8 @@ impl Workbench {
                                         .id(("tree-root-remove", self.explorer_scroll_row + idx))
                                         .px(px(4.0))
                                         .text_size(px(11.0))
-                                        .text_color(hsla(t.muted_fg))
-                                        .hover(|s| s.text_color(hsla(t.tab_active_fg)))
+                                        .text_color(tokens.fg_secondary)
+                                        .hover(|s| s.text_color(tokens.fg_primary))
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(move |this, _e, w, cx| {
@@ -4381,12 +4479,16 @@ impl Workbench {
                                         hsla(t.panel_border)
                                     })
                                     .bg(if self.global_search_regex {
-                                        hsla(t.palette_selected_bg)
+                                        tokens.selected_bg
                                     } else {
                                         hsla(t.palette_input_bg)
                                     })
                                     .text_size(px(11.0))
-                                    .text_color(hsla(t.editor_fg))
+                                    .text_color(if self.global_search_regex {
+                                        tokens.selected_fg
+                                    } else {
+                                        hsla(t.editor_fg)
+                                    })
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _e, _w, cx| {
@@ -4443,9 +4545,9 @@ impl Workbench {
                                     .px(px(8.0))
                                     .py(px(5.0))
                                     .cursor(CursorStyle::PointingHand)
-                                    .bg(rgb(0x0e639c))
+                                    .bg(tokens.accent)
                                     .text_size(px(11.0))
-                                    .text_color(rgb(0xffffff))
+                                    .text_color(tokens.accent_fg)
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _e, _w, cx| {
@@ -4462,7 +4564,7 @@ impl Workbench {
                         .px(px(10.0))
                         .pb(px(4.0))
                         .text_size(px(11.0))
-                        .text_color(hsla(t.muted_fg))
+                        .text_color(tokens.fg_secondary)
                         .child(format!("{} result(s)", self.global_search_results.len())),
                 );
 
@@ -4617,7 +4719,9 @@ impl Workbench {
     }
 
     fn render_tabs_bar(&self, cx: &Context<Self>) -> impl IntoElement {
-        let t = &self.theme;
+        let tokens = self.ui_tokens();
+        let metrics = self.ui_metrics();
+        let tab_h = metrics.tab_bar_height;
         let file_tabs: &[Entity<EditorView>] = &self.tabs;
         let mut strip = div()
             .id("tabs-strip")
@@ -4649,11 +4753,15 @@ impl Workbench {
             } else {
                 view.title()
             };
+            let title = if metrics.tab_style == TabStyle::Indexed {
+                format!("{:02}:: {title}", idx + 1)
+            } else {
+                title
+            };
+            let look = tab_look(metrics.tab_style, active, &tokens, metrics.control_radius);
 
             strip = strip.child(
-                div()
-                    .id(("tab", idx))
-                    .h_full()
+                tab_chrome(div().id(("tab", idx)), look, tab_h)
                     .flex_shrink_0()
                     .whitespace_nowrap()
                     .px(px(12.0))
@@ -4661,35 +4769,22 @@ impl Workbench {
                     .items_center()
                     .gap(px(8.0))
                     .cursor(CursorStyle::PointingHand)
-                    .bg(if active {
-                        hsla(t.tab_active_bg)
-                    } else {
-                        hsla(t.tab_inactive_bg)
-                    })
-                    .text_color(if active {
-                        hsla(t.tab_active_fg)
-                    } else {
-                        hsla(t.tab_inactive_fg)
-                    })
-                    .border_t_2()
-                    .border_color(if active {
-                        hsla(t.tab_active_top_border)
-                    } else {
-                        hsla(t.tab_inactive_bg)
-                    })
-                    .border_r_1()
                     .text_size(px(13.0))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _e, w, cx| this.switch_tab(idx, w, cx)),
                     )
+                    .children(look.top_accent.map(|c| tab_edge_line(c, true)))
+                    .children(look.bottom_accent.map(|c| tab_edge_line(c, false)))
                     .child(title)
                     .child(
                         div()
                             .id(("tab-close", idx))
                             .px(px(3.0))
+                            .rounded(px(3.0))
                             .text_size(px(12.0))
-                            .text_color(hsla(t.muted_fg))
+                            .text_color(look.fg)
+                            .hover(move |s| s.bg(tokens.active_bg).text_color(tokens.fg_primary))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _e, w, cx| {
@@ -4697,7 +4792,7 @@ impl Workbench {
                                     this.close_tab(idx, w, cx);
                                 }),
                             )
-                            .child(icons::icon(icons::CLOSE, 12.0)),
+                            .child(icons::icon(icons::CLOSE, 11.0)),
                     ),
             );
         }
@@ -4709,10 +4804,9 @@ impl Workbench {
                     view.entry.file_name(),
                     if view.staged { "Index" } else { "Working Tree" }
                 );
+                let look = tab_look(metrics.tab_style, true, &tokens, metrics.control_radius);
                 strip = strip.child(
-                    div()
-                        .id("tab-diff")
-                        .h_full()
+                    tab_chrome(div().id("tab-diff"), look, tab_h)
                         .flex_shrink_0()
                         .whitespace_nowrap()
                         .px(px(12.0))
@@ -4720,11 +4814,6 @@ impl Workbench {
                         .items_center()
                         .gap(px(8.0))
                         .cursor(CursorStyle::PointingHand)
-                        .bg(hsla(t.tab_active_bg))
-                        .text_color(hsla(t.tab_active_fg))
-                        .border_t_2()
-                        .border_color(hsla(t.tab_active_top_border))
-                        .border_r_1()
                         .text_size(px(13.0))
                         .on_mouse_down(
                             MouseButton::Left,
@@ -4733,13 +4822,17 @@ impl Workbench {
                                 cx.notify();
                             }),
                         )
+                        .children(look.top_accent.map(|c| tab_edge_line(c, true)))
+                        .children(look.bottom_accent.map(|c| tab_edge_line(c, false)))
                         .child(title)
                         .child(
                             div()
                                 .id("tab-diff-close")
                                 .px(px(3.0))
+                                .rounded(px(3.0))
                                 .text_size(px(12.0))
-                                .text_color(hsla(t.muted_fg))
+                                .text_color(look.fg)
+                                .hover(move |s| s.bg(tokens.active_bg).text_color(tokens.fg_primary))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _e, _w, cx| {
@@ -4748,17 +4841,16 @@ impl Workbench {
                                         cx.notify();
                                     }),
                                 )
-                                .child(icons::icon(icons::CLOSE, 12.0)),
+                                .child(icons::icon(icons::CLOSE, 11.0)),
                         ),
                 );
             }
         }
 
         if self.git_graph_open {
+            let look = tab_look(metrics.tab_style, true, &tokens, metrics.control_radius);
             strip = strip.child(
-                div()
-                    .id("tab-graph")
-                    .h_full()
+                tab_chrome(div().id("tab-graph"), look, tab_h)
                     .flex_shrink_0()
                     .whitespace_nowrap()
                     .px(px(12.0))
@@ -4766,19 +4858,18 @@ impl Workbench {
                     .items_center()
                     .gap(px(8.0))
                     .cursor(CursorStyle::PointingHand)
-                    .bg(hsla(t.tab_active_bg))
-                    .text_color(hsla(t.tab_active_fg))
-                    .border_t_2()
-                    .border_color(hsla(t.tab_active_top_border))
-                    .border_r_1()
                     .text_size(px(13.0))
+                    .children(look.top_accent.map(|c| tab_edge_line(c, true)))
+                    .children(look.bottom_accent.map(|c| tab_edge_line(c, false)))
                     .child("Git Graph")
                     .child(
                         div()
                             .id("tab-graph-close")
                             .px(px(3.0))
+                            .rounded(px(3.0))
                             .text_size(px(12.0))
-                            .text_color(hsla(t.muted_fg))
+                            .text_color(look.fg)
+                            .hover(move |s| s.bg(tokens.active_bg).text_color(tokens.fg_primary))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _e, w, cx| {
@@ -4788,7 +4879,7 @@ impl Workbench {
                                     cx.notify();
                                 }),
                             )
-                            .child(icons::icon(icons::CLOSE, 12.0)),
+                            .child(icons::icon(icons::CLOSE, 11.0)),
                     ),
             );
         }
@@ -4802,22 +4893,22 @@ impl Workbench {
                 .flex()
                 .items_center()
                 .cursor(CursorStyle::PointingHand)
-                .text_size(px(15.0))
-                .text_color(hsla(t.muted_fg))
+                .text_color(tokens.fg_secondary)
+                .hover(move |s| s.text_color(tokens.fg_primary))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _e, w, cx| this.open_new_untitled(w, cx)),
                 )
-                .child("+"),
+                .child(icons::icon(icons::ADD, 13.0)),
         );
 
         let mut bar = div()
-            .h(px(TABS_BAR_HEIGHT))
+            .h(px(tab_h))
             .w_full()
             .flex_shrink_0()
             .flex()
             .items_center()
-            .bg(hsla(t.tabs_bg))
+            .bg(tokens.chrome_bg)
             .overflow_hidden()
             .child(strip);
 
@@ -4833,10 +4924,9 @@ impl Workbench {
                         .items_center()
                         .cursor(CursorStyle::PointingHand)
                         .border_l_1()
-                        .border_color(hsla(t.panel_border))
-                        .text_size(px(13.0))
-                        .text_color(hsla(t.muted_fg))
-                        .hover(|s| s.text_color(hsla(t.tab_active_fg)))
+                        .border_color(tokens.border_subtle)
+                        .text_color(tokens.fg_secondary)
+                        .hover(move |s| s.text_color(tokens.fg_primary))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _e, _w, cx| {
@@ -4846,7 +4936,7 @@ impl Workbench {
                                 cx.notify();
                             }),
                         )
-                        .child("‹"),
+                        .child(icons::icon(icons::CHEVRON_LEFT, 11.0)),
                 )
                 .child(
                     div()
@@ -4857,9 +4947,8 @@ impl Workbench {
                         .flex()
                         .items_center()
                         .cursor(CursorStyle::PointingHand)
-                        .text_size(px(13.0))
-                        .text_color(hsla(t.muted_fg))
-                        .hover(|s| s.text_color(hsla(t.tab_active_fg)))
+                        .text_color(tokens.fg_secondary)
+                        .hover(move |s| s.text_color(tokens.fg_primary))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _e, _w, cx| {
@@ -4869,7 +4958,7 @@ impl Workbench {
                                 cx.notify();
                             }),
                         )
-                        .child("›"),
+                        .child(icons::icon(icons::CHEVRON_RIGHT, 11.0)),
                 );
         }
 
@@ -4878,6 +4967,7 @@ impl Workbench {
 
     fn render_find_bar(&self, cx: &Context<Self>) -> impl IntoElement {
         let t = &self.theme;
+        let tokens = self.ui_tokens();
         let match_count = self
             .tabs
             .get(self.active_tab)
@@ -4942,11 +5032,15 @@ impl Workbench {
                         hsla(t.panel_border)
                     })
                     .bg(if self.find_case_sensitive {
-                        hsla(t.palette_selected_bg)
+                        tokens.selected_bg
                     } else {
                         hsla(t.palette_input_bg)
                     })
-                    .text_color(hsla(t.editor_fg))
+                    .text_color(if self.find_case_sensitive {
+                        tokens.selected_fg
+                    } else {
+                        hsla(t.editor_fg)
+                    })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _e, w, cx| {
@@ -4976,11 +5070,15 @@ impl Workbench {
                         hsla(t.panel_border)
                     })
                     .bg(if self.find_whole_word {
-                        hsla(t.palette_selected_bg)
+                        tokens.selected_bg
                     } else {
                         hsla(t.palette_input_bg)
                     })
-                    .text_color(hsla(t.editor_fg))
+                    .text_color(if self.find_whole_word {
+                        tokens.selected_fg
+                    } else {
+                        hsla(t.editor_fg)
+                    })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _e, w, cx| {
@@ -5010,11 +5108,15 @@ impl Workbench {
                         hsla(t.panel_border)
                     })
                     .bg(if self.find_regex {
-                        hsla(t.palette_selected_bg)
+                        tokens.selected_bg
                     } else {
                         hsla(t.palette_input_bg)
                     })
-                    .text_color(hsla(t.editor_fg))
+                    .text_color(if self.find_regex {
+                        tokens.selected_fg
+                    } else {
+                        hsla(t.editor_fg)
+                    })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _e, w, cx| {
@@ -5116,6 +5218,9 @@ impl Workbench {
 
     fn render_status_bar(&self, cx: &Context<Self>) -> impl IntoElement {
         let t = &self.theme;
+        let tokens = self.ui_tokens();
+        let metrics = self.ui_metrics();
+        let hover_bg = tokens.hover_bg;
         let chord_hint = self.resolver.pending_hint();
         let bg = if chord_hint.is_some() {
             hsla(t.status_bar_chord_bg)
@@ -5159,17 +5264,12 @@ impl Workbench {
             })
             .unwrap_or_default();
 
-        let left_text = if left_extra.is_empty() {
-            format!(
-                "⎇ {branch}   ✖ {errors}  ⚠ {warnings}   [{}]",
-                self.keymap.preset().name()
-            )
-        } else {
-            format!(
-                "⎇ {branch}   ✖ {errors}  ⚠ {warnings}   [{}]   {left_extra}",
-                self.keymap.preset().name()
-            )
-        };
+        let extra_line = left_extra
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
 
         let (pos_label, eol_label, wrap_label, lang_label) =
             if let Some(editor) = self.tabs.get(self.active_tab) {
@@ -5198,11 +5298,57 @@ impl Workbench {
         if let Some(agents_item) = self.render_agents_status_item(cx) {
             right_bar = right_bar.child(agents_item);
         }
+        right_bar = right_bar.child(
+            div()
+                .id("status-ui-style")
+                .px(px(6.0))
+                .rounded(px(3.0))
+                .cursor(CursorStyle::PointingHand)
+                .hover(move |s| s.bg(hover_bg))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _e, w, cx| {
+                        w.focus(&this.focus_handle, cx);
+                        this.open_ui_style_picker(cx);
+                    }),
+                )
+                .child(self.ui_style.name()),
+        );
+        let font_label = self
+            .ui_font_family
+            .as_deref()
+            .map(|family| {
+                font_choices()
+                    .iter()
+                    .find(|c| c.family == family)
+                    .map_or(family, |c| c.name)
+                    .to_string()
+            })
+            .unwrap_or_else(|| "Font".to_string());
+        right_bar = right_bar.child(
+            div()
+                .id("status-font")
+                .px(px(6.0))
+                .rounded(px(3.0))
+                .cursor(CursorStyle::PointingHand)
+                .hover(move |s| s.bg(hover_bg))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _e, w, cx| {
+                        w.focus(&this.focus_handle, cx);
+                        this.open_font_picker(cx);
+                    }),
+                )
+                .child(font_label),
+        );
         if !pos_label.is_empty() {
             right_bar = right_bar.child(
                 div()
                     .id("status-pos")
                     .cursor(CursorStyle::PointingHand)
+                    .px(px(4.0))
+                    .rounded(px(3.0))
+                    .hover(move |s| s.bg(hover_bg))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _e, w, cx| {
@@ -5218,6 +5364,9 @@ impl Workbench {
                 div()
                     .id("status-eol")
                     .cursor(CursorStyle::PointingHand)
+                    .px(px(4.0))
+                    .rounded(px(3.0))
+                    .hover(move |s| s.bg(hover_bg))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _e, w, cx| {
@@ -5230,6 +5379,9 @@ impl Workbench {
                 div()
                     .id("status-wrap")
                     .cursor(CursorStyle::PointingHand)
+                    .px(px(4.0))
+                    .rounded(px(3.0))
+                    .hover(move |s| s.bg(hover_bg))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _e, w, cx| {
@@ -5241,13 +5393,6 @@ impl Workbench {
         if !lang_label.is_empty() {
             right_bar = right_bar.child(lang_label);
         }
-
-        let left_single_line = left_text
-            .lines()
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_string();
 
         let wsl_distro = self
             .workspace_dir()
@@ -5283,6 +5428,43 @@ impl Workbench {
             );
         }
 
+        let fg = hsla(t.status_bar_fg);
+        let mut left_items = div()
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .whitespace_nowrap()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(icons::icon(icons::GIT_BRANCH, 12.0))
+                    .child(branch),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(3.0))
+                    .text_color(if errors > 0 { tokens.danger } else { fg })
+                    .child(icons::icon(icons::ERROR, 12.0))
+                    .child(errors.to_string()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(3.0))
+                    .text_color(if warnings > 0 { tokens.warning } else { fg })
+                    .child(icons::icon(icons::WARNING, 12.0))
+                    .child(warnings.to_string()),
+            )
+            .child(format!("[{}]", self.keymap.preset().name()));
+        if !extra_line.is_empty() {
+            left_items = left_items.child(extra_line);
+        }
+
         left_group = left_group.child(
             div()
                 .id("status-left")
@@ -5290,18 +5472,21 @@ impl Workbench {
                 .min_w_0()
                 .overflow_hidden()
                 .whitespace_nowrap()
+                .px(px(4.0))
+                .rounded(px(3.0))
                 .cursor(CursorStyle::PointingHand)
+                .hover(move |s| s.bg(hover_bg))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _e, w, cx| {
                         this.execute_command("workbench.actions.view.problems", w, cx);
                     }),
                 )
-                .child(left_single_line),
+                .child(left_items),
         );
 
         div()
-            .h(px(STATUS_BAR_HEIGHT))
+            .h(px(metrics.status_bar_height))
             .w_full()
             .flex_shrink_0()
             .overflow_hidden()
@@ -5318,6 +5503,619 @@ impl Workbench {
     }
 }
 
+impl Workbench {
+    pub(crate) fn ui_tokens(&self) -> UiTokens {
+        UiTokens::resolve(&self.theme, self.ui_style)
+    }
+
+    pub(crate) fn ui_metrics(&self) -> UiMetrics {
+        self.ui_style.metrics()
+    }
+
+    /// Styles that use the bold accent/border treatment (Cyberpunk, Marathon, Pip-Boy, NERV).
+    fn has_strong_chrome(&self) -> bool {
+        matches!(
+            self.ui_style,
+            UiStyle::CyberpunkNetrunner
+                | UiStyle::MarathonRunner
+                | UiStyle::FalloutPipBoy
+                | UiStyle::EvangelionNerv
+        )
+    }
+
+    /// Thickness of the drag targets between panes. Padded styles use the pane gap so the gutter hosts the hairline.
+    fn handle_thickness(&self) -> f32 {
+        let m = self.ui_metrics();
+        if m.outer_padding > 0.0 {
+            m.pane_gap.max(RESIZE_HANDLE_SIZE)
+        } else {
+            RESIZE_HANDLE_SIZE
+        }
+    }
+
+    /// Vertical space above and below the terminal, used to clamp its height.
+    fn chrome_height(&self) -> f32 {
+        let m = self.ui_metrics();
+        let status = if self.layout.status_bar {
+            m.status_bar_height + m.pane_gap
+        } else {
+            0.0
+        };
+        m.titlebar_height
+            + m.tab_bar_height
+            + status
+            + m.outer_padding * 2.0
+            + self.handle_thickness()
+    }
+
+    /// Wraps a pane in an elevated card on padded styles; docked styles get the child unchanged.
+    fn pane_frame(&self, child: impl IntoElement, grow: bool) -> AnyElement {
+        let metrics = self.ui_metrics();
+        if metrics.outer_padding <= 0.0 {
+            return child.into_any_element();
+        }
+        let tokens = self.ui_tokens();
+        let border = if self.has_strong_chrome() {
+            tokens.border_strong
+        } else {
+            tokens.border_subtle
+        };
+        let frame = div()
+            .h_full()
+            .min_h_0()
+            .flex()
+            .overflow_hidden()
+            .border_1()
+            .border_color(border);
+        let frame = if grow {
+            frame.flex_1().min_w_0()
+        } else {
+            frame.flex_shrink_0()
+        };
+        let frame = if metrics.pane_radius > 0.0 {
+            frame
+                .rounded(px(metrics.pane_radius))
+                .shadow(crate::theme::pane_shadow(tokens.is_light))
+        } else {
+            frame
+        };
+        frame.child(child).into_any_element()
+    }
+
+    /// Thin top strip with alternating accent/dark segments for the NERV hazard look.
+    fn render_hazard_stripe(&self) -> impl IntoElement {
+        let tokens = self.ui_tokens();
+        div()
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .w_full()
+            .h(px(3.0))
+            .flex()
+            .flex_row()
+            .children((0..48).map(move |i| {
+                div()
+                    .flex_1()
+                    .h_full()
+                    .bg(if i % 2 == 0 {
+                        tokens.accent
+                    } else {
+                        tokens.canvas_bg
+                    })
+            }))
+    }
+
+    /// Clickable UI Style badge in the titlebar; opens the style picker.
+    fn render_titlebar_ui_style_badge(&self, cx: &Context<Self>) -> impl IntoElement {
+        let tokens = self.ui_tokens();
+        let metrics = self.ui_metrics();
+        div()
+            .id("titlebar-ui-style")
+            .mr(px(8.0))
+            .h(px(22.0))
+            .px(px(8.0))
+            .flex()
+            .items_center()
+            .flex_shrink_0()
+            .rounded(px(metrics.control_radius))
+            .border_1()
+            .border_color(tokens.border_subtle)
+            .text_size(px(11.0))
+            .text_color(tokens.fg_secondary)
+            .cursor(CursorStyle::PointingHand)
+            .hover(move |s| {
+                s.bg(tokens.hover_bg)
+                    .text_color(tokens.fg_primary)
+                    .border_color(tokens.border_strong)
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _e, w, cx| {
+                    w.focus(&this.focus_handle, cx);
+                    this.open_ui_style_picker(cx);
+                }),
+            )
+            .child(self.ui_style.name())
+    }
+
+    /// Activates the Explorer sidebar, closing it when it is already the active view.
+    fn activate_explorer_panel(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.left_open && self.left_panel == LeftPanel::Explorer {
+            self.left_open = false;
+        } else {
+            if self.left_panel == LeftPanel::Agents && self.terminal_maximized {
+                self.terminal_maximized = false;
+                self.sync_terminal_sizes(w);
+                self.focus_active_editor(w, cx);
+            }
+            self.left_panel = LeftPanel::Explorer;
+            self.left_open = true;
+        }
+        cx.notify();
+    }
+
+    /// Activates the Search sidebar and focuses its query input.
+    fn activate_search_panel(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.left_open && self.left_panel == LeftPanel::Search {
+            self.left_open = false;
+        } else {
+            if self.left_panel == LeftPanel::Agents && self.terminal_maximized {
+                self.terminal_maximized = false;
+                self.sync_terminal_sizes(w);
+            }
+            self.left_panel = LeftPanel::Search;
+            self.left_open = true;
+            self.input_focus = InputFocus::GlobalSearch;
+            w.focus(&self.focus_handle, cx);
+        }
+        cx.notify();
+    }
+
+    /// Activates the Agents sidebar, closing it when it is already the active view.
+    fn activate_agents_panel(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.left_open
+            && self.left_panel == LeftPanel::Agents
+            && !self.diff_open
+            && !self.git_graph_open
+        {
+            self.left_open = false;
+            if self.terminal_maximized {
+                self.terminal_maximized = false;
+                self.sync_terminal_sizes(w);
+                self.focus_active_editor(w, cx);
+            }
+            cx.notify();
+        } else {
+            self.show_agents_panel(cx);
+        }
+    }
+
+    /// Compact text-and-icon button shared by the sidebar switcher and the editor dock.
+    fn tool_button(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        glyph: &'static str,
+        active: bool,
+        on_click: impl Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
+    ) -> gpui::Stateful<gpui::Div> {
+        let tokens = self.ui_tokens();
+        let metrics = self.ui_metrics();
+        div()
+            .id(id)
+            .h(px(metrics.header_height - 4.0))
+            .px(px(8.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(5.0))
+            .rounded(px(metrics.control_radius))
+            .cursor(CursorStyle::PointingHand)
+            .text_size(px(11.0))
+            .bg(if active {
+                tokens.selected_bg
+            } else {
+                tokens.chrome_bg
+            })
+            .text_color(if active {
+                tokens.selected_fg
+            } else {
+                tokens.fg_secondary
+            })
+            .hover(move |s| {
+                if active {
+                    s
+                } else {
+                    s.bg(tokens.hover_bg).text_color(tokens.fg_primary)
+                }
+            })
+            .on_mouse_down(MouseButton::Left, on_click)
+            .child(icons::icon(glyph, 12.0))
+            .child(label)
+    }
+
+    /// Horizontal Files / Search / Agents switcher for styles without the vertical Activity Bar.
+    fn render_sidebar_segments(&self, cx: &Context<Self>) -> impl IntoElement {
+        let tokens = self.ui_tokens();
+        let metrics = self.ui_metrics();
+        let explorer_active = self.left_open && self.left_panel == LeftPanel::Explorer;
+        let search_active = self.left_open && self.left_panel == LeftPanel::Search;
+        let agents_active = self.left_open
+            && self.left_panel == LeftPanel::Agents
+            && !self.diff_open
+            && !self.git_graph_open;
+        div()
+            .w_full()
+            .h(px(metrics.header_height + 6.0))
+            .flex_shrink_0()
+            .px(px(8.0))
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .bg(tokens.chrome_bg)
+            .border_b_1()
+            .border_color(tokens.border_subtle)
+            .child(
+                self.tool_button(
+                    "seg-explorer",
+                    "Files",
+                    icons::FILES,
+                    explorer_active,
+                    cx.listener(|this, _e, w, cx| this.activate_explorer_panel(w, cx)),
+                )
+                .flex_1()
+                .min_w_0(),
+            )
+            .child(
+                self.tool_button(
+                    "seg-search",
+                    "Search",
+                    icons::SEARCH,
+                    search_active,
+                    cx.listener(|this, _e, w, cx| this.activate_search_panel(w, cx)),
+                )
+                .flex_1()
+                .min_w_0(),
+            )
+            .child(
+                self.tool_button(
+                    "seg-agents",
+                    "Agents",
+                    icons::AGENTS,
+                    agents_active,
+                    cx.listener(|this, _e, w, cx| this.activate_agents_panel(w, cx)),
+                )
+                .flex_1()
+                .min_w_0(),
+            )
+    }
+
+    /// Floating action dock anchored to the editor's bottom-right (AgenticDeck).
+    fn render_floating_editor_dock(&self, cx: &Context<Self>) -> impl IntoElement {
+        let tokens = self.ui_tokens();
+        let metrics = self.ui_metrics();
+        div()
+            .absolute()
+            .right(px(16.0))
+            .bottom(px(12.0))
+            .p(px(4.0))
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .rounded(px(metrics.overlay_radius))
+            .bg(tokens.surface_elevated)
+            .border_1()
+            .border_color(tokens.border_subtle)
+            .shadow(crate::theme::overlay_shadow(tokens.is_light))
+            .child(
+                self.tool_button(
+                    "dock-format",
+                    "Format",
+                    icons::EDIT,
+                    false,
+                    cx.listener(|this, _e, w, cx| {
+                        this.execute_command("editor.action.formatDocument", w, cx);
+                    }),
+                )
+                .bg(tokens.surface_elevated),
+            )
+            .child(
+                self.tool_button(
+                    "dock-terminal",
+                    "Terminal",
+                    icons::TERMINAL,
+                    false,
+                    cx.listener(|this, _e, w, cx| {
+                        this.execute_command("workbench.action.terminal.toggleTerminal", w, cx);
+                    }),
+                )
+                .bg(tokens.surface_elevated),
+            )
+            .child(
+                self.tool_button(
+                    "dock-agents",
+                    "Agents",
+                    icons::AGENTS,
+                    false,
+                    cx.listener(|this, _e, _w, cx| this.show_agents_panel(cx)),
+                )
+                .bg(tokens.surface_elevated),
+            )
+            .child(
+                self.tool_button(
+                    "dock-ui-style",
+                    "UI Style",
+                    icons::LAYOUT,
+                    false,
+                    cx.listener(|this, _e, w, cx| {
+                        w.focus(&this.focus_handle, cx);
+                        this.open_ui_style_picker(cx);
+                    }),
+                )
+                .bg(tokens.surface_elevated),
+            )
+    }
+
+    /// Empty state shown when no file is open: shortcut card plus quick actions.
+    fn render_empty_state(&self, cx: &Context<Self>) -> impl IntoElement {
+        let tokens = self.ui_tokens();
+        let metrics = self.ui_metrics();
+        let shortcuts: [(&str, &str); 6] = [
+            ("Quick Open File", "Ctrl+P"),
+            ("Command Palette", "Ctrl+Shift+P"),
+            ("Global Search", "Ctrl+Shift+F"),
+            ("Toggle Explorer", "Ctrl+B"),
+            ("Toggle Terminal", "Ctrl+:"),
+            ("Toggle Source Control", "Ctrl+Alt+B"),
+        ];
+        let mut card = div()
+            .w(px(380.0))
+            .p(px(16.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .rounded(px(metrics.overlay_radius))
+            .bg(tokens.chrome_bg)
+            .border_1()
+            .border_color(tokens.border_subtle)
+            .shadow(crate::theme::pane_shadow(tokens.is_light));
+        for (label, keys) in shortcuts {
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .py(px(4.0))
+                    .text_size(px(12.0))
+                    .child(div().text_color(tokens.fg_secondary).child(label))
+                    .child(
+                        div()
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(tokens.surface_elevated)
+                            .border_1()
+                            .border_color(tokens.border_subtle)
+                            .text_size(px(11.0))
+                            .text_color(tokens.fg_primary)
+                            .child(keys),
+                    ),
+            );
+        }
+        card = card.child(
+            div()
+                .mt(px(10.0))
+                .flex()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .id("empty-open-palette")
+                        .flex_1()
+                        .h(px(28.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(metrics.control_radius))
+                        .bg(tokens.accent)
+                        .text_color(tokens.accent_fg)
+                        .text_size(px(12.0))
+                        .cursor(CursorStyle::PointingHand)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _e, w, cx| {
+                                this.open_palette(PaletteMode::Commands, w, cx);
+                            }),
+                        )
+                        .child("Open Command Palette"),
+                )
+                .child(
+                    div()
+                        .id("empty-switch-ui-style")
+                        .flex_1()
+                        .h(px(28.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(metrics.control_radius))
+                        .border_1()
+                        .border_color(tokens.border_strong)
+                        .text_size(px(12.0))
+                        .text_color(tokens.fg_primary)
+                        .cursor(CursorStyle::PointingHand)
+                        .hover(move |s| s.bg(tokens.hover_bg))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _e, w, cx| {
+                                w.focus(&this.focus_handle, cx);
+                                this.open_ui_style_picker(cx);
+                            }),
+                        )
+                        .child("Switch UI Style"),
+                ),
+        );
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(14.0))
+            .text_color(tokens.fg_muted)
+            .child(img(Arc::clone(&self.app_logo)).w(px(72.0)).h(px(72.0)))
+            .child(
+                div()
+                    .text_size(px(16.0))
+                    .text_color(tokens.fg_primary)
+                    .child("fastIde"),
+            )
+            .child(card)
+    }
+}
+
+/// Drag target between panes: a `thickness` hit area with a 1px hairline that turns accent on hover.
+fn resize_handle(
+    id: &'static str,
+    vertical_bar: bool,
+    tokens: &UiTokens,
+    thickness: f32,
+    cursor: CursorStyle,
+    on_down: impl Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    let accent = tokens.accent;
+    let hairline = tokens.border_subtle;
+    let hit = div()
+        .id(id)
+        .group(id)
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor(cursor)
+        .on_mouse_down(MouseButton::Left, on_down);
+    let (hit, line) = if vertical_bar {
+        (hit.w(px(thickness)).h_full(), div().w(px(1.0)).h_full())
+    } else {
+        (hit.h(px(thickness)).w_full(), div().h(px(1.0)).w_full())
+    };
+    hit.child(line.bg(hairline).group_hover(id, move |s| s.bg(accent)))
+}
+
+/// Per-tab colors and borders for one `TabStyle`.
+#[derive(Clone, Copy)]
+struct TabLook {
+    bg: gpui::Hsla,
+    fg: gpui::Hsla,
+    hover_bg: Option<gpui::Hsla>,
+    top_accent: Option<gpui::Hsla>,
+    bottom_accent: Option<gpui::Hsla>,
+    side_border: Option<gpui::Hsla>,
+    box_border: Option<gpui::Hsla>,
+    radius: f32,
+    capsule: bool,
+}
+
+fn tab_look(style: TabStyle, active: bool, tokens: &UiTokens, control_radius: f32) -> TabLook {
+    let accent = tokens.accent;
+    let mut look = TabLook {
+        bg: if active {
+            tokens.editor_bg
+        } else {
+            tokens.chrome_bg
+        },
+        fg: if active {
+            tokens.fg_primary
+        } else {
+            tokens.fg_secondary
+        },
+        hover_bg: if active { None } else { Some(tokens.hover_bg) },
+        top_accent: None,
+        bottom_accent: None,
+        side_border: None,
+        box_border: None,
+        radius: 0.0,
+        capsule: false,
+    };
+    match style {
+        TabStyle::TopAccent => {
+            look.radius = control_radius;
+            look.side_border = Some(tokens.border_subtle);
+            look.top_accent = active.then_some(accent);
+        }
+        TabStyle::Capsule => {
+            look.capsule = true;
+            if active {
+                look.fg = tokens.selected_fg;
+            }
+            look.radius = control_radius;
+            look.bg = if active {
+                tokens.selected_bg
+            } else {
+                tokens.chrome_bg
+            };
+            look.box_border = Some(if active {
+                tokens.border_subtle
+            } else {
+                tokens.chrome_bg
+            });
+        }
+        TabStyle::Underline => look.bottom_accent = active.then_some(accent),
+        TabStyle::Angular => {
+            look.side_border = Some(tokens.border_strong);
+            look.top_accent = active.then_some(accent);
+        }
+        TabStyle::Indexed => {
+            look.side_border = Some(tokens.border_subtle);
+            look.bottom_accent = active.then_some(accent);
+        }
+    }
+    look
+}
+
+/// Applies the shared tab frame (colors, radius, borders, hover, height) to a tab element.
+fn tab_chrome(
+    el: gpui::Stateful<gpui::Div>,
+    look: TabLook,
+    tab_h: f32,
+) -> gpui::Stateful<gpui::Div> {
+    let mut el = el.relative().bg(look.bg).text_color(look.fg);
+    if let Some(hover) = look.hover_bg {
+        el = el.hover(move |s| s.bg(hover));
+    }
+    if look.capsule {
+        el = el.h(px(tab_h - 8.0)).mx(px(2.0)).rounded(px(look.radius));
+    } else {
+        el = el.h_full();
+        if look.radius > 0.0 {
+            el = el.rounded(px(look.radius));
+        }
+    }
+    if let Some(c) = look.box_border {
+        el = el.border_1().border_color(c);
+    }
+    if let Some(c) = look.side_border {
+        el = el.border_l_1().border_r_1().border_color(c);
+    }
+    el
+}
+
+/// 2px accent edge drawn at the top or bottom of a tab.
+fn tab_edge_line(color: gpui::Hsla, top: bool) -> gpui::Div {
+    let line = div()
+        .absolute()
+        .left(px(0.0))
+        .right(px(0.0))
+        .h(px(2.0))
+        .bg(color);
+    if top {
+        line.top(px(0.0))
+    } else {
+        line.bottom(px(0.0))
+    }
+}
+
 impl Focusable for Workbench {
     fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
         self.focus_handle.clone()
@@ -5326,6 +6124,8 @@ impl Focusable for Workbench {
 
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = self.ui_tokens();
+        let metrics = self.ui_metrics();
         let t = &self.theme;
 
         let mut center = div()
@@ -5336,31 +6136,54 @@ impl Render for Workbench {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .bg(hsla(t.editor_bg))
+            .bg(tokens.editor_bg)
             .child(self.render_tabs_bar(cx));
 
         // Breadcrumbs bar (file path segments + active cursor diagnostic)
         if !self.diff_open && !self.git_graph_open {
             if let Some(editor) = self.tabs.get(self.active_tab) {
                 let view = editor.read(cx);
-                let crumb = if let Some(path) = view.file_path() {
+                let crumbs: Vec<String> = if let Some(path) = view.file_path() {
                     let rel = self
                         .workspace_dir()
                         .and_then(|root| path.strip_prefix(root).ok())
                         .unwrap_or(path.as_path());
                     rel.components()
                         .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                        .collect::<Vec<_>>()
-                        .join(" › ")
+                        .collect()
                 } else {
-                    view.title()
+                    vec![view.title()]
                 };
                 let cursor_diag = view
                     .diagnostic_at_cursor()
                     .map(|d| (d.severity, d.message.clone()));
+                let last_crumb = crumbs.len().saturating_sub(1);
+                let mut crumb_row = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap();
+                for (i, seg) in crumbs.into_iter().enumerate() {
+                    if i > 0 {
+                        crumb_row = crumb_row.child(
+                            icons::icon(icons::CHEVRON_RIGHT, 10.0).text_color(tokens.fg_muted),
+                        );
+                    }
+                    crumb_row = crumb_row.child(
+                        div()
+                            .text_color(if i == last_crumb {
+                                tokens.fg_primary
+                            } else {
+                                tokens.fg_muted
+                            })
+                            .child(seg),
+                    );
+                }
                 center = center.child(
                     div()
-                        .h(px(22.0))
+                        .h(px(26.0))
                         .w_full()
                         .px(px(12.0))
                         .flex()
@@ -5368,12 +6191,11 @@ impl Render for Workbench {
                         .justify_between()
                         .gap(px(12.0))
                         .flex_shrink_0()
-                        .bg(hsla(t.editor_bg))
+                        .bg(tokens.editor_bg)
                         .border_b_1()
-                        .border_color(hsla(t.panel_border))
+                        .border_color(tokens.border_subtle)
                         .text_size(px(11.0))
-                        .text_color(hsla(t.muted_fg))
-                        .child(crumb)
+                        .child(crumb_row)
                         .children(cursor_diag.map(|(sev, msg)| {
                             let color = match sev {
                                 DiagnosticSeverity::Error => rgb(0xf48771),
@@ -5400,6 +6222,7 @@ impl Render for Workbench {
             center = center.child(self.render_git_graph(cx));
         } else if let Some(active_editor) = self.tabs.get(self.active_tab).cloned() {
             let mut editor_row = div()
+                .relative()
                 .flex_1()
                 .min_h_0()
                 .w_full()
@@ -5496,40 +6319,12 @@ impl Render for Workbench {
                             ),
                     );
             }
+            if metrics.show_floating_editor_dock {
+                editor_row = editor_row.child(self.render_floating_editor_dock(cx));
+            }
             center = center.child(editor_row);
         } else {
-            center = center.child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .overflow_hidden()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(8.0))
-                    .text_color(hsla(t.muted_fg))
-                    .text_size(px(13.0))
-                    .child(
-                        div()
-                            .pb(px(8.0))
-                            .child(img(Arc::clone(&self.app_logo)).w(px(88.0)).h(px(88.0))),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(16.0))
-                            .text_color(hsla(t.tab_active_fg))
-                            .pb(px(6.0))
-                            .child("fastIde"),
-                    )
-                    .child("Ctrl+P        Quick Open File")
-                    .child("Ctrl+Shift+P  Command Palette")
-                    .child("Ctrl+Shift+F  Global Search")
-                    .child("Ctrl+B        Toggle Explorer")
-                    .child("Ctrl+:        Toggle Terminal")
-                    .child("Ctrl+Alt+B    Toggle Source Control"),
-            );
+            center = center.child(self.render_empty_state(cx));
         }
 
         let in_agents_view = self.left_open
@@ -5562,21 +6357,16 @@ impl Render for Workbench {
             } else {
                 let term_h = self.effective_terminal_height(window);
                 center = center
-                    .child(
-                        div()
-                            .id("resize-terminal")
-                            .h(px(4.0))
-                            .w_full()
-                            .flex_shrink_0()
-                            .cursor(CursorStyle::ResizeUpDown)
-                            .bg(hsla(t.panel_border))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, e, _w, cx| {
-                                    this.start_resize(ResizeTarget::Terminal, e, cx)
-                                }),
-                            ),
-                    )
+                    .child(resize_handle(
+                        "resize-terminal",
+                        false,
+                        &tokens,
+                        self.handle_thickness(),
+                        CursorStyle::ResizeUpDown,
+                        cx.listener(|this, e, _w, cx| {
+                            this.start_resize(ResizeTarget::Terminal, e, cx)
+                        }),
+                    ))
                     .child(self.render_terminal_panel(Some(term_h), cx));
             }
         }
@@ -5589,7 +6379,7 @@ impl Render for Workbench {
             .flex_row()
             .overflow_hidden();
 
-        if self.layout.activity_bar {
+        if metrics.show_activity_bar && self.layout.activity_bar {
             body = body.child(self.render_activity_bar(cx));
         }
 
@@ -5637,28 +6427,23 @@ impl Render for Workbench {
                     container.w(px(self.left_width)).flex_shrink_0()
                 }
             };
-            body = body.child(left_slot);
+            body = body.child(self.pane_frame(left_slot, false));
             if !self.left_maximized {
-                body = body.child(
-                    div()
-                        .id("resize-left")
-                        .w(px(4.0))
-                        .h_full()
-                        .flex_shrink_0()
-                        .cursor(CursorStyle::ResizeLeftRight)
-                        .bg(hsla(t.panel_border))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, e, _w, cx| {
-                                this.start_resize(ResizeTarget::LeftSidebar, e, cx)
-                            }),
-                        ),
-                );
+                body = body.child(resize_handle(
+                    "resize-left",
+                    true,
+                    &tokens,
+                    self.handle_thickness(),
+                    CursorStyle::ResizeLeftRight,
+                    cx.listener(|this, e, _w, cx| {
+                        this.start_resize(ResizeTarget::LeftSidebar, e, cx)
+                    }),
+                ));
             }
         }
 
         if !hide_center {
-            body = body.child(center);
+            body = body.child(self.pane_frame(center, true));
         }
 
         if self.right_open && !(self.left_open && self.left_maximized) {
@@ -5694,50 +6479,58 @@ impl Render for Workbench {
                 self.render_right_sidebar(cx)
             };
             if !self.right_maximized {
-                body = body.child(
-                    div()
-                        .id("resize-right")
-                        .w(px(4.0))
-                        .h_full()
-                        .flex_shrink_0()
-                        .cursor(CursorStyle::ResizeLeftRight)
-                        .bg(hsla(t.panel_border))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, e, _w, cx| {
-                                this.start_resize(ResizeTarget::RightSidebar, e, cx)
-                            }),
-                        ),
-                );
+                body = body.child(resize_handle(
+                    "resize-right",
+                    true,
+                    &tokens,
+                    self.handle_thickness(),
+                    CursorStyle::ResizeLeftRight,
+                    cx.listener(|this, e, _w, cx| {
+                        this.start_resize(ResizeTarget::RightSidebar, e, cx)
+                    }),
+                ));
             }
-            body = body.child(right_slot);
+            body = body.child(self.pane_frame(right_slot, false));
+        }
+
+        // Shell below the titlebar: outer padding and pane gutters only apply to padded styles.
+        let mut shell = div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .bg(tokens.canvas_bg)
+            .p(px(metrics.outer_padding))
+            .gap(px(metrics.pane_gap))
+            .child(body);
+        if self.layout.status_bar {
+            shell = shell.child(self.render_status_bar(cx));
         }
 
         let mut root = div()
             .id("workbench-root")
             .relative()
+            .when_some(self.ui_font_family.clone(), |el, family| el.font_family(family))
             .track_focus(&self.focus_handle)
             .size_full()
             .flex()
             .flex_col()
-            .bg(hsla(t.editor_bg))
+            .bg(tokens.canvas_bg)
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .capture_key_down(cx.listener(Self::on_key_down))
             .child(
                 div()
-                    .h(px(MENU_BAR_HEIGHT))
+                    .h(px(metrics.titlebar_height))
                     .w_full()
                     .flex_shrink_0()
-                    .bg(hsla(t.tabs_bg)),
+                    .bg(tokens.chrome_bg),
             )
-            .child(body);
+            .child(shell);
         if !window.is_maximized() {
             root = root.border_1().border_color(hsla(t.panel_border));
-        }
-
-        if self.layout.status_bar {
-            root = root.child(self.render_status_bar(cx));
         }
 
         if self.active_menu.is_some() {
@@ -5758,6 +6551,9 @@ impl Render for Workbench {
         }
 
         root = root.child(self.render_menu_bar(window, cx));
+        if metrics.show_hazard_stripe {
+            root = root.child(self.render_hazard_stripe());
+        }
         root = self.attach_window_resize_handles(root, window);
 
         if let Some((repo_idx, pos)) = self.git_repo_context_menu {
@@ -5884,12 +6680,10 @@ fn user_config_path(filename: &str) -> Option<PathBuf> {
     workspace::user_config_path(filename)
 }
 
-fn clamp_terminal_height(requested: f32, viewport_h: f32, status_bar: bool) -> f32 {
+fn clamp_terminal_height(requested: f32, viewport_h: f32, chrome_h: f32) -> f32 {
     if viewport_h <= 0.0 {
         return requested.max(MIN_TERMINAL_HEIGHT);
     }
-    let chrome_h =
-        MENU_BAR_HEIGHT + TABS_BAR_HEIGHT + if status_bar { STATUS_BAR_HEIGHT } else { 0.0 } + 4.0;
     let max_for_viewport = (viewport_h - chrome_h).max(MIN_TERMINAL_HEIGHT);
     requested.clamp(MIN_TERMINAL_HEIGHT, max_for_viewport)
 }
@@ -6041,9 +6835,9 @@ mod tests {
     #[test]
     fn terminal_height_clamps_to_non_fullscreen_viewport() {
         // Large viewport preserves requested height.
-        assert_eq!(clamp_terminal_height(260.0, 900.0, true), 260.0);
+        assert_eq!(clamp_terminal_height(260.0, 900.0, 97.0), 260.0);
         // Smaller non-fullscreen viewport clamps oversized terminal height so the bottom stays visible.
-        let clamped = clamp_terminal_height(450.0, 520.0, true);
+        let clamped = clamp_terminal_height(450.0, 520.0, 97.0);
         assert!(clamped < 450.0);
         assert!(clamped >= MIN_TERMINAL_HEIGHT);
     }

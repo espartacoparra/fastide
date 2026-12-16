@@ -1,10 +1,9 @@
 use gpui::{
-    div, px, rgb, rgba, Context, CursorStyle, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, ParentElement, Styled, Window,
+    div, px, Context, CursorStyle, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    ParentElement, Styled, Window,
 };
 
 use crate::icons;
-use crate::theme::hsla;
 
 use super::Workbench;
 
@@ -338,7 +337,8 @@ impl Workbench {
         dialog: &CloseConfirmDialog,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let t = &self.theme;
+        let tokens = self.ui_tokens();
+        let metrics = self.ui_metrics();
 
         let choices = dialog.choices();
         let selected_choice = dialog.selected_choice();
@@ -353,18 +353,19 @@ impl Workbench {
                 .gap(px(2.0))
                 .px(px(10.0))
                 .py(px(6.0))
-                .bg(hsla(t.palette_input_bg))
+                .rounded(px(metrics.control_radius))
+                .bg(tokens.input_bg)
                 .border_1()
-                .border_color(hsla(t.panel_border))
+                .border_color(tokens.border_subtle)
                 .text_size(px(12.0))
-                .text_color(hsla(t.editor_fg));
+                .text_color(tokens.fg_primary);
             for name in dialog.dirty_names.iter().take(6) {
                 list = list.child(format!("● {name}"));
             }
             if dialog.dirty_names.len() > 6 {
                 list = list.child(
                     div()
-                        .text_color(hsla(t.muted_fg))
+                        .text_color(tokens.fg_muted)
                         .child(format!("… and {} more", dialog.dirty_names.len() - 6)),
                 );
             }
@@ -381,50 +382,44 @@ impl Workbench {
 
         for choice in choices {
             let is_selected = choice == selected_choice;
+            // Selected button shows a focus ring (fg_primary border); the rest
+            // carry their role color on the border so roles stay distinct.
             let (id, label, bg, fg, border) = match choice {
                 CloseConfirmChoice::Save => (
                     "close-confirm-save",
                     "Save",
+                    tokens.accent,
+                    tokens.accent_fg,
                     if is_selected {
-                        rgb(0x1177bb)
+                        tokens.fg_primary
                     } else {
-                        rgb(0x0e639c)
-                    },
-                    rgb(0xffffff),
-                    if is_selected {
-                        rgb(0x75beff)
-                    } else {
-                        rgb(0x0e639c)
+                        tokens.accent
                     },
                 ),
                 CloseConfirmChoice::DontSave => (
                     "close-confirm-dont-save",
                     "Don't Save",
+                    tokens.danger,
+                    tokens.accent_fg,
                     if is_selected {
-                        rgb(0x9a2e2e)
+                        tokens.fg_primary
                     } else {
-                        rgb(0x5a1d1d)
-                    },
-                    rgb(0xffffff),
-                    if is_selected {
-                        rgb(0xf48771)
-                    } else {
-                        rgb(0x7a2b2b)
+                        tokens.danger
                     },
                 ),
                 CloseConfirmChoice::Cancel => (
                     "close-confirm-cancel",
                     "Cancel",
                     if is_selected {
-                        rgb(0x3c3c3c)
+                        tokens.hover_bg
                     } else {
-                        rgb(0x2d2d2d)
+                        tokens.surface_elevated
                     },
-                    rgb(0xcccccc),
+                    tokens.fg_primary,
                     if is_selected {
-                        rgb(0x75beff)
+                        tokens.accent
                     } else {
-                        rgb(0x454545)
+                        tokens.border_subtle
                     },
                 ),
             };
@@ -434,6 +429,7 @@ impl Workbench {
                     .id(id)
                     .px(px(14.0))
                     .py(px(6.0))
+                    .rounded(px(metrics.control_radius))
                     .cursor(CursorStyle::PointingHand)
                     .bg(bg)
                     .border_1()
@@ -457,7 +453,7 @@ impl Workbench {
             .top(px(0.0))
             .left(px(0.0))
             .size_full()
-            .bg(rgba(0x00000099))
+            .bg(tokens.backdrop)
             .flex()
             .items_center()
             .justify_center()
@@ -473,9 +469,12 @@ impl Workbench {
                     .id("close-confirm-modal")
                     .w(px(460.0))
                     .p(px(20.0))
-                    .bg(hsla(t.palette_bg))
+                    .bg(tokens.surface_elevated)
+                    .rounded(px(metrics.overlay_radius))
                     .border_1()
-                    .border_color(hsla(t.palette_border))
+                    .border_color(tokens.border_strong)
+                    .shadow(crate::theme::overlay_shadow(tokens.is_light))
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
                     .gap(px(12.0))
@@ -492,21 +491,21 @@ impl Workbench {
                             .gap(px(10.0))
                             .child(
                                 div()
-                                    .text_color(rgb(0xcca700))
+                                    .text_color(tokens.warning)
                                     .child(icons::icon(icons::WARNING, 20.0)),
                             )
                             .child(
                                 div()
                                     .flex_1()
                                     .text_size(px(14.0))
-                                    .text_color(hsla(t.tab_active_fg))
+                                    .text_color(tokens.fg_primary)
                                     .child(headline),
                             ),
                     )
                     .child(
                         div()
                             .text_size(px(12.0))
-                            .text_color(hsla(t.muted_fg))
+                            .text_color(tokens.fg_muted)
                             .child(detail),
                     )
                     .child(file_list)

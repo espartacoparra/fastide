@@ -15,10 +15,10 @@ use gpui::{
     Pixels, Point, StatefulInteractiveElement, Styled, Subscription, Window,
 };
 
-use super::{InputFocus, Workbench, TABS_BAR_HEIGHT};
+use super::{InputFocus, Workbench};
 use crate::editor::{DiffLineKind, EditorView};
 use crate::icons;
-use crate::theme::hsla;
+use crate::theme::UiTokens;
 
 /// Editable multi-line commit message with a UTF-8-safe byte cursor and selection.
 #[derive(Debug, Default, Clone)]
@@ -105,12 +105,12 @@ impl CommitInput {
         format!("{}|{}", &self.text[..c], &self.text[c..])
     }
 
-    pub fn render_multiline(&self, focused: bool, placeholder: &str, t: &theme::Theme) -> Div {
+    pub fn render_multiline(&self, focused: bool, placeholder: &str, tokens: &UiTokens) -> Div {
         if self.text.is_empty() && !focused {
-            return div().text_color(hsla(t.muted_fg)).child(placeholder.to_string());
+            return div().text_color(tokens.fg_muted).child(placeholder.to_string());
         }
         if !focused {
-            return div().text_color(hsla(t.editor_fg)).child(self.text.clone());
+            return div().text_color(tokens.fg_primary).child(self.text.clone());
         }
 
         let sel = self.selection_range();
@@ -132,8 +132,8 @@ impl CommitInput {
                 if le > ls {
                     row = row.child(
                         div()
-                            .bg(hsla(t.selection_bg))
-                            .text_color(hsla(t.editor_fg))
+                            .bg(tokens.selected_bg)
+                            .text_color(tokens.selected_fg)
                             .child(self.text[ls..le].to_string()),
                     );
                 }
@@ -148,7 +148,7 @@ impl CommitInput {
                     div()
                         .w(px(1.5))
                         .h(px(14.0))
-                        .bg(hsla(t.editor_fg)),
+                        .bg(tokens.fg_primary),
                 );
                 if cursor < line_end {
                     row = row.child(self.text[cursor..line_end].to_string());
@@ -490,22 +490,36 @@ fn git_graph_lane_count(commits: &[GitGraphCommit]) -> usize {
         .clamp(1, GIT_GRAPH_MAX_LANES)
 }
 
-/// Badge color for one ref decoration: HEAD blue, tags yellow, remotes red, branches green.
-fn git_ref_color(name: &str) -> u32 {
+/// Kind of one ref decoration; picks the badge tone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GitRefKind {
+    Head,
+    Tag,
+    Remote,
+    Branch,
+}
+
+/// Classifies a ref decoration: HEAD, tag, remote, or local branch.
+fn git_ref_kind(name: &str) -> GitRefKind {
     if name.starts_with("HEAD") {
-        0x75beff
+        GitRefKind::Head
     } else if name.starts_with("tag: ") {
-        0xe2c08d
+        GitRefKind::Tag
     } else if name.starts_with("origin/") || name.starts_with("upstream/") {
-        0xf48771
+        GitRefKind::Remote
     } else {
-        0x89d185
+        GitRefKind::Branch
     }
 }
 
 /// Outlined badge for one ref decoration such as `HEAD -> main` or `tag: v1.0`.
-fn git_ref_badge(name: &str) -> Div {
-    let color: gpui::Hsla = rgb(git_ref_color(name)).into();
+fn git_ref_badge(name: &str, tokens: &UiTokens) -> Div {
+    let color = match git_ref_kind(name) {
+        GitRefKind::Head => tokens.info,
+        GitRefKind::Tag => tokens.warning,
+        GitRefKind::Remote => tokens.danger,
+        GitRefKind::Branch => tokens.success,
+    };
     div()
         .h(px(15.0))
         .px(px(4.0))
@@ -515,14 +529,14 @@ fn git_ref_badge(name: &str) -> Div {
         .whitespace_nowrap()
         .border_1()
         .border_color(color)
-        .text_size(px(10.0))
+        .text_size(px(10.5))
         .text_color(color)
         .child(name.to_string())
 }
 
 /// Appends side-by-side diff rows to `body`, capped at `MAX_RENDERED_DIFF_ROWS`.
 /// Shared by the working-tree diff editor and the Git Graph commit detail pane.
-fn append_diff_rows<E: ParentElement>(mut body: E, rows: &[DiffRow], t: &theme::Theme) -> E {
+fn append_diff_rows<E: ParentElement>(mut body: E, rows: &[DiffRow], tokens: &UiTokens) -> E {
     let total_rows = rows.len();
     for (idx, row) in rows.iter().take(MAX_RENDERED_DIFF_ROWS).enumerate() {
         if row.kind == DiffKind::Hunk {
@@ -533,11 +547,11 @@ fn append_diff_rows<E: ParentElement>(mut body: E, rows: &[DiffRow], t: &theme::
                     .px(px(10.0))
                     .py(px(3.0))
                     .flex_shrink_0()
-                    .bg(rgb(0x1f2d3d))
+                    .bg(tokens.info.alpha(0.16))
                     .border_t_1()
                     .border_b_1()
-                    .border_color(hsla(t.panel_border))
-                    .text_color(rgb(0x75beff))
+                    .border_color(tokens.border_subtle)
+                    .text_color(tokens.accent)
                     .child(row.header.clone()),
             );
             continue;
@@ -570,8 +584,8 @@ fn append_diff_rows<E: ParentElement>(mut body: E, rows: &[DiffRow], t: &theme::
                     .justify_end()
                     .pr(px(6.0))
                     .border_r_1()
-                    .border_color(hsla(t.panel_border))
-                    .text_color(hsla(t.muted_fg))
+                    .border_color(tokens.border_subtle)
+                    .text_color(tokens.fg_muted)
                     .child(old_no),
             )
             .child(
@@ -583,7 +597,7 @@ fn append_diff_rows<E: ParentElement>(mut body: E, rows: &[DiffRow], t: &theme::
                     .child(old_text),
             );
         if row.kind == DiffKind::Delete {
-            left = left.bg(rgb(0x4b1818));
+            left = left.bg(tokens.danger.alpha(0.2));
         }
 
         let mut right = div()
@@ -600,8 +614,8 @@ fn append_diff_rows<E: ParentElement>(mut body: E, rows: &[DiffRow], t: &theme::
                     .justify_end()
                     .pr(px(6.0))
                     .border_r_1()
-                    .border_color(hsla(t.panel_border))
-                    .text_color(hsla(t.muted_fg))
+                    .border_color(tokens.border_subtle)
+                    .text_color(tokens.fg_muted)
                     .child(new_no),
             )
             .child(
@@ -613,7 +627,7 @@ fn append_diff_rows<E: ParentElement>(mut body: E, rows: &[DiffRow], t: &theme::
                     .child(new_text),
             );
         if row.kind == DiffKind::Add {
-            right = right.bg(rgb(0x1f3a24));
+            right = right.bg(tokens.success.alpha(0.2));
         }
 
         body = body.child(
@@ -625,26 +639,26 @@ fn append_diff_rows<E: ParentElement>(mut body: E, rows: &[DiffRow], t: &theme::
                 .h(px(18.0))
                 .flex_shrink_0()
                 .child(left)
-                .child(div().w(px(2.0)).h_full().flex_shrink_0().bg(rgb(0x525252)))
+                .child(div().w(px(2.0)).h_full().flex_shrink_0().bg(tokens.border_subtle))
                 .child(right),
         );
     }
     if total_rows > MAX_RENDERED_DIFF_ROWS {
-        body = body.child(div().p(px(8.0)).text_color(hsla(t.muted_fg)).child(format!(
+        body = body.child(div().p(px(8.0)).text_color(tokens.fg_muted).child(format!(
             "Diff truncated: showing first {MAX_RENDERED_DIFF_ROWS} of {total_rows} rows."
         )));
     }
     body
 }
 
-fn status_color(code: char) -> u32 {
+/// Tone for a porcelain status code: modified warning, added/untracked success,
+/// renamed info, deleted and anything unexpected danger.
+fn status_color(code: char, tokens: &UiTokens) -> gpui::Hsla {
     match code {
-        'M' => 0xe2c08d,
-        'A' => 0x81b88b,
-        'U' => 0x73c991,
-        'D' => 0xc74e39,
-        'R' | 'C' if code == 'R' => 0x73c991,
-        _ => 0xe4676b,
+        'M' => tokens.warning,
+        'A' | 'U' => tokens.success,
+        'R' => tokens.info,
+        _ => tokens.danger,
     }
 }
 
@@ -1467,7 +1481,8 @@ impl Workbench {
         label: &'static str,
         color: gpui::Hsla,
     ) -> gpui::Stateful<Div> {
-        let t = &self.theme;
+        let tokens = self.ui_tokens();
+        let metrics = self.ui_metrics();
         div()
             .id(id)
             .w(px(20.0))
@@ -1478,7 +1493,8 @@ impl Workbench {
             .flex_shrink_0()
             .cursor(CursorStyle::PointingHand)
             .text_color(color)
-            .hover(|s| s.bg(hsla(t.palette_selected_bg)))
+            .rounded(px(metrics.control_radius))
+            .hover(|s| s.bg(tokens.hover_bg))
             .child(icons::icon(label, 14.0))
     }
 
@@ -1487,7 +1503,7 @@ impl Workbench {
         title: String,
         actions: Vec<gpui::Stateful<Div>>,
     ) -> impl IntoElement {
-        let t = &self.theme;
+        let tokens = self.ui_tokens();
         let mut bar = div().flex().items_center().gap(px(2.0));
         for a in actions {
             bar = bar.child(a);
@@ -1499,9 +1515,10 @@ impl Workbench {
             .items_center()
             .justify_between()
             .flex_shrink_0()
-            .bg(hsla(t.sidebar_bg))
+            .bg(tokens.chrome_bg)
+            .hover(|s| s.bg(tokens.hover_bg))
             .text_size(px(11.0))
-            .text_color(hsla(t.sidebar_header_fg))
+            .text_color(tokens.fg_muted)
             .child(title)
             .child(bar)
     }
@@ -1514,13 +1531,14 @@ impl Workbench {
         entry: &GitEntry,
         staged: bool,
     ) -> impl IntoElement {
-        let t = &self.theme;
+        let tokens = self.ui_tokens();
+        let metrics = self.ui_metrics();
         let state = &self.git_repos[repo_idx];
         let selected = self.git_diff.as_ref().is_some_and(|d| {
             d.repo_root == state.repo.root() && d.staged == staged && d.entry.path == entry.path
         });
         let armed = !staged && state.confirm_discard.as_deref() == Some(entry.path.as_str());
-        let color = rgb(status_color(entry.code));
+        let color = status_color(entry.code, &tokens);
         let section: &'static str = if staged { "git-staged" } else { "git-changes" };
         let id_base = repo_idx * 100_000 + idx;
 
@@ -1537,7 +1555,7 @@ impl Workbench {
                 self.git_icon_button(
                     (section, 10_000 + id_base),
                     icons::GO_TO_FILE,
-                    hsla(t.sidebar_fg),
+                    tokens.fg_secondary,
                 )
                 .on_mouse_down(
                     MouseButton::Left,
@@ -1554,7 +1572,7 @@ impl Workbench {
                 self.git_icon_button(
                     (section, 20_000 + id_base),
                     icons::REMOVE,
-                    hsla(t.sidebar_fg),
+                    tokens.fg_secondary,
                 )
                 .on_mouse_down(
                     MouseButton::Left,
@@ -1575,7 +1593,7 @@ impl Workbench {
                     .flex()
                     .items_center()
                     .cursor(CursorStyle::PointingHand)
-                    .bg(rgb(0xa1260d))
+                    .bg(tokens.danger)
                     .text_size(px(11.0))
                     .text_color(rgb(0xffffff))
                     .child("Discard?")
@@ -1590,7 +1608,7 @@ impl Workbench {
                 self.git_icon_button(
                     (section, 30_000 + id_base),
                     icons::DISCARD,
-                    hsla(t.sidebar_fg),
+                    tokens.fg_secondary,
                 )
                 .on_mouse_down(
                     MouseButton::Left,
@@ -1604,7 +1622,7 @@ impl Workbench {
                 self.git_icon_button(
                     (section, 20_000 + id_base),
                     icons::ADD,
-                    rgb(0x89d185).into(),
+                    tokens.success.into(),
                 )
                 .on_mouse_down(
                     MouseButton::Left,
@@ -1625,13 +1643,14 @@ impl Workbench {
             .items_center()
             .gap(px(8.0))
             .flex_shrink_0()
+            .rounded(px(metrics.control_radius))
             .cursor(CursorStyle::PointingHand)
             .bg(if selected {
-                hsla(t.palette_selected_bg)
+                tokens.selected_bg
             } else {
-                hsla(t.sidebar_bg)
+                tokens.chrome_bg
             })
-            .hover(|s| s.bg(hsla(t.current_line_bg)))
+            .hover(|s| s.bg(tokens.hover_bg))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _e, w, cx| {
@@ -1643,7 +1662,11 @@ impl Workbench {
                     .w(px(12.0))
                     .flex_shrink_0()
                     .text_size(px(11.0))
-                    .text_color(color)
+                    .text_color(if selected {
+                        tokens.selected_fg
+                    } else {
+                        color
+                    })
                     .child(entry.code.to_string()),
             )
             .child(
@@ -1658,12 +1681,17 @@ impl Workbench {
                         div()
                             .flex_shrink_0()
                             .text_size(px(13.0))
+                            .text_color(if selected {
+                                tokens.selected_fg
+                            } else {
+                                tokens.fg_primary
+                            })
                             .child(entry.file_name().to_string()),
                     )
                     .child(
                         div()
                             .text_size(px(11.0))
-                            .text_color(hsla(t.muted_fg))
+                            .text_color(tokens.fg_muted)
                             .child(dir),
                     ),
             )
@@ -1671,7 +1699,7 @@ impl Workbench {
     }
 
     pub(super) fn render_diff_editor(&self, cx: &Context<Self>) -> Div {
-        let t = &self.theme;
+        let tokens = self.ui_tokens();
         let Some(view) = &self.git_diff else {
             return div().flex_1().min_h_0().w_full();
         };
@@ -1711,7 +1739,7 @@ impl Workbench {
                         )
                         .child(left_ed),
                 )
-                .child(div().w(px(2.0)).h_full().flex_shrink_0().bg(rgb(0x525252)))
+                .child(div().w(px(2.0)).h_full().flex_shrink_0().bg(tokens.border_subtle))
                 .child(
                     div()
                         .id("diff-pane-right")
@@ -1739,7 +1767,7 @@ impl Workbench {
                 .items_center()
                 .justify_center()
                 .text_size(px(12.0))
-                .text_color(hsla(t.muted_fg))
+                .text_color(tokens.fg_muted)
                 .child("Loading diff…")
         };
 
@@ -1764,7 +1792,7 @@ impl Workbench {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .bg(hsla(t.editor_bg))
+            .bg(tokens.editor_bg)
             .child(
                 div()
                     .h(px(35.0))
@@ -1774,9 +1802,9 @@ impl Workbench {
                     .items_center()
                     .justify_between()
                     .flex_shrink_0()
-                    .bg(hsla(t.tabs_bg))
+                    .bg(tokens.chrome_bg)
                     .text_size(px(12.0))
-                    .text_color(hsla(t.tab_active_fg))
+                    .text_color(tokens.fg_primary)
                     .child(format!(
                         "{}{} · {}{}",
                         view.entry.file_name(),
@@ -1800,8 +1828,8 @@ impl Workbench {
                             .justify_center()
                             .cursor(CursorStyle::PointingHand)
                             .text_size(px(14.0))
-                            .text_color(hsla(t.muted_fg))
-                            .hover(|s| s.bg(hsla(t.palette_selected_bg)))
+                            .text_color(tokens.fg_muted)
+                            .hover(|s| s.bg(tokens.hover_bg))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _e, w, cx| {
@@ -1810,7 +1838,7 @@ impl Workbench {
                                     cx.notify();
                                 }),
                             )
-                            .child("×"),
+                            .child(icons::icon(icons::CLOSE, 12.0)),
                     ),
             )
             .child(
@@ -1820,12 +1848,12 @@ impl Workbench {
                     .flex()
                     .flex_row()
                     .flex_shrink_0()
-                    .bg(hsla(t.sidebar_bg))
+                    .bg(tokens.chrome_bg)
                     .border_t_1()
                     .border_b_1()
-                    .border_color(hsla(t.panel_border))
+                    .border_color(tokens.border_subtle)
                     .text_size(px(11.0))
-                    .text_color(hsla(t.muted_fg))
+                    .text_color(tokens.fg_muted)
                     .child(
                         div()
                             .flex_1()
@@ -1836,7 +1864,7 @@ impl Workbench {
                             .overflow_hidden()
                             .child(format!("Original (Read-only) — {}", view.entry.file_name())),
                     )
-                    .child(div().w(px(2.0)).h_full().flex_shrink_0().bg(rgb(0x525252)))
+                    .child(div().w(px(2.0)).h_full().flex_shrink_0().bg(tokens.border_subtle))
                     .child(
                         div()
                             .flex_1()
@@ -1853,7 +1881,7 @@ impl Workbench {
 
     /// Central Git Graph view: header, lane-graph commit list, and the selected commit's detail.
     pub(super) fn render_git_graph(&self, cx: &Context<Self>) -> Div {
-        let t = &self.theme;
+        let tokens = self.ui_tokens();
         let repo_name = self
             .git_graph_repo_root
             .as_deref()
@@ -1891,21 +1919,21 @@ impl Workbench {
                         .py(px(2.0))
                         .cursor(CursorStyle::PointingHand)
                         .bg(if is_active {
-                            hsla(t.palette_selected_bg)
+                            tokens.selected_bg
                         } else {
-                            hsla(t.palette_input_bg)
+                            tokens.input_bg
                         })
                         .border_1()
                         .border_color(if is_active {
-                            hsla(t.tab_active_top_border)
+                            tokens.accent
                         } else {
-                            hsla(t.panel_border)
+                            tokens.border_subtle
                         })
                         .text_size(px(11.0))
                         .text_color(if is_active {
-                            hsla(t.tab_active_fg)
+                            tokens.selected_fg
                         } else {
-                            hsla(t.muted_fg)
+                            tokens.fg_muted
                         })
                         .on_mouse_down(
                             MouseButton::Left,
@@ -1917,13 +1945,13 @@ impl Workbench {
                 );
             }
         } else {
-            left_header = left_header.child(div().text_color(hsla(t.muted_fg)).child(repo_name));
+            left_header = left_header.child(div().text_color(tokens.fg_muted).child(repo_name));
         }
 
         left_header = left_header.child(
             div()
                 .text_size(px(11.0))
-                .text_color(hsla(t.muted_fg))
+                .text_color(tokens.fg_muted)
                 .child(count_label),
         );
 
@@ -1935,9 +1963,9 @@ impl Workbench {
             .items_center()
             .justify_between()
             .flex_shrink_0()
-            .bg(hsla(t.tabs_bg))
+            .bg(tokens.chrome_bg)
             .text_size(px(12.0))
-            .text_color(hsla(t.tab_active_fg))
+            .text_color(tokens.fg_primary)
             .child(left_header)
             .child(
                 div()
@@ -1954,8 +1982,8 @@ impl Workbench {
                             .items_center()
                             .justify_center()
                             .cursor(CursorStyle::PointingHand)
-                            .text_color(hsla(t.muted_fg))
-                            .hover(|s| s.bg(hsla(t.palette_selected_bg)))
+                            .text_color(tokens.fg_muted)
+                            .hover(|s| s.bg(tokens.hover_bg))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _e, _w, cx| this.load_git_graph(cx)),
@@ -1972,8 +2000,8 @@ impl Workbench {
                             .justify_center()
                             .cursor(CursorStyle::PointingHand)
                             .text_size(px(14.0))
-                            .text_color(hsla(t.muted_fg))
-                            .hover(|s| s.bg(hsla(t.palette_selected_bg)))
+                            .text_color(tokens.fg_muted)
+                            .hover(|s| s.bg(tokens.hover_bg))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _e, w, cx| {
@@ -1982,7 +2010,7 @@ impl Workbench {
                                     cx.notify();
                                 }),
                             )
-                            .child("×"),
+                            .child(icons::icon(icons::CLOSE, 12.0)),
                     ),
             );
 
@@ -2004,7 +2032,7 @@ impl Workbench {
                 div()
                     .p(px(10.0))
                     .text_size(px(12.0))
-                    .text_color(hsla(t.muted_fg))
+                    .text_color(tokens.fg_muted)
                     .child(message),
             );
         } else {
@@ -2021,7 +2049,7 @@ impl Workbench {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .bg(hsla(t.editor_bg))
+            .bg(tokens.editor_bg)
             .child(header)
             .child(list);
         if let Some(commit) = self
@@ -2041,7 +2069,7 @@ impl Workbench {
         commit: &GitGraphCommit,
         lanes: usize,
     ) -> impl IntoElement {
-        let t = &self.theme;
+        let tokens = self.ui_tokens();
         let selected = self.git_graph_selected == Some(idx);
         let glyphs: Vec<char> = commit.graph_prefix.chars().collect();
 
@@ -2076,13 +2104,13 @@ impl Workbench {
             .gap(px(4.0))
             .flex_shrink_0();
         for name in commit.refs.iter().take(GIT_GRAPH_MAX_REF_BADGES) {
-            refs = refs.child(git_ref_badge(name));
+            refs = refs.child(git_ref_badge(name, &tokens));
         }
         if commit.refs.len() > GIT_GRAPH_MAX_REF_BADGES {
             refs = refs.child(
                 div()
                     .text_size(px(10.0))
-                    .text_color(hsla(t.muted_fg))
+                    .text_color(tokens.fg_muted)
                     .child(format!("+{}", commit.refs.len() - GIT_GRAPH_MAX_REF_BADGES)),
             );
         }
@@ -2100,11 +2128,11 @@ impl Workbench {
             .cursor(CursorStyle::PointingHand)
             .text_size(px(12.0))
             .bg(if selected {
-                hsla(t.palette_selected_bg)
+                tokens.selected_bg
             } else {
-                hsla(t.editor_bg)
+                tokens.editor_bg
             })
-            .hover(|s| s.bg(hsla(t.current_line_bg)))
+            .hover(|s| s.bg(tokens.hover_bg))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _e, _w, cx| this.select_git_graph_commit(idx, cx)),
@@ -2117,7 +2145,11 @@ impl Workbench {
                     .overflow_hidden()
                     .font_family(crate::editor::EditorView::mono_font_family())
                     .text_size(px(11.0))
-                    .text_color(rgb(0xdcdcaa))
+                    .text_color(if selected {
+                        tokens.selected_fg
+                    } else {
+                        tokens.accent
+                    })
                     .child(commit.short_hash.clone()),
             )
             .child(refs)
@@ -2127,7 +2159,11 @@ impl Workbench {
                     .min_w_0()
                     .overflow_hidden()
                     .whitespace_nowrap()
-                    .text_color(hsla(t.editor_fg))
+                    .text_color(if selected {
+                        tokens.selected_fg
+                    } else {
+                        tokens.fg_primary
+                    })
                     .child(commit.subject.clone()),
             )
             .child(
@@ -2137,7 +2173,11 @@ impl Workbench {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_size(px(11.0))
-                    .text_color(hsla(t.muted_fg))
+                    .text_color(if selected {
+                        tokens.selected_fg
+                    } else {
+                        tokens.fg_muted
+                    })
                     .child(commit.author.clone()),
             )
             .child(
@@ -2147,14 +2187,18 @@ impl Workbench {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_size(px(11.0))
-                    .text_color(hsla(t.muted_fg))
+                    .text_color(if selected {
+                        tokens.selected_fg
+                    } else {
+                        tokens.fg_muted
+                    })
                     .child(commit.relative_date.clone()),
             )
     }
 
     /// Lower Git Graph pane: commit header, changed-file list, and the selected file's diff.
     fn git_graph_detail(&self, cx: &Context<Self>, commit: &GitGraphCommit) -> Div {
-        let t = &self.theme;
+        let tokens = self.ui_tokens();
 
         let mut meta = div()
             .flex()
@@ -2167,21 +2211,21 @@ impl Workbench {
             .child(
                 div()
                     .font_family(crate::editor::EditorView::mono_font_family())
-                    .text_color(rgb(0xdcdcaa))
+                    .text_color(tokens.accent)
                     .child(commit.short_hash.clone()),
             )
             .child(
                 div()
-                    .text_color(hsla(t.muted_fg))
+                    .text_color(tokens.fg_muted)
                     .child(commit.author.clone()),
             )
             .child(
                 div()
-                    .text_color(hsla(t.muted_fg))
+                    .text_color(tokens.fg_muted)
                     .child(commit.relative_date.clone()),
             );
         for name in commit.refs.iter().take(GIT_GRAPH_MAX_REF_BADGES) {
-            meta = meta.child(git_ref_badge(name));
+            meta = meta.child(git_ref_badge(name, &tokens));
         }
 
         let header = div()
@@ -2191,15 +2235,15 @@ impl Workbench {
             .flex_col()
             .gap(px(2.0))
             .flex_shrink_0()
-            .bg(hsla(t.sidebar_bg))
+            .bg(tokens.chrome_bg)
             .border_t_1()
-            .border_color(hsla(t.panel_border))
+            .border_color(tokens.border_subtle)
             .child(
                 div()
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_size(px(12.0))
-                    .text_color(hsla(t.tab_active_fg))
+                    .text_color(tokens.fg_primary)
                     .child(commit.subject.clone()),
             )
             .child(meta);
@@ -2218,7 +2262,7 @@ impl Workbench {
                     .px(px(8.0))
                     .py(px(6.0))
                     .text_size(px(11.0))
-                    .text_color(hsla(t.muted_fg))
+                    .text_color(tokens.fg_muted)
                     .child("No changed files"),
             );
         }
@@ -2242,11 +2286,11 @@ impl Workbench {
                     .flex_shrink_0()
                     .cursor(CursorStyle::PointingHand)
                     .bg(if selected {
-                        hsla(t.palette_selected_bg)
+                        tokens.selected_bg
                     } else {
-                        hsla(t.sidebar_bg)
+                        tokens.chrome_bg
                     })
-                    .hover(|s| s.bg(hsla(t.current_line_bg)))
+                    .hover(|s| s.bg(tokens.hover_bg))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _e, _w, cx| {
@@ -2258,7 +2302,7 @@ impl Workbench {
                             .w(px(12.0))
                             .flex_shrink_0()
                             .text_size(px(11.0))
-                            .text_color(rgb(status_color(code)))
+                            .text_color(status_color(code, &tokens))
                             .child(code.to_string()),
                     )
                     .child(
@@ -2278,7 +2322,7 @@ impl Workbench {
                     .px(px(8.0))
                     .py(px(4.0))
                     .text_size(px(11.0))
-                    .text_color(hsla(t.muted_fg))
+                    .text_color(tokens.fg_muted)
                     .child(format!(
                         "… and {} more files",
                         self.git_graph_files.len() - GIT_GRAPH_MAX_FILES
@@ -2293,8 +2337,8 @@ impl Workbench {
             .flex_col()
             .min_h_0()
             .border_r_1()
-            .border_color(hsla(t.panel_border))
-            .bg(hsla(t.sidebar_bg))
+            .border_color(tokens.border_subtle)
+            .bg(tokens.chrome_bg)
             .child(
                 div()
                     .h(px(22.0))
@@ -2303,7 +2347,7 @@ impl Workbench {
                     .items_center()
                     .flex_shrink_0()
                     .text_size(px(10.0))
-                    .text_color(hsla(t.muted_fg))
+                    .text_color(tokens.fg_muted)
                     .child(format!("CHANGED FILES ({})", self.git_graph_files.len())),
             )
             .child(files);
@@ -2318,30 +2362,30 @@ impl Workbench {
             .overflow_y_scroll()
             .font_family(crate::editor::EditorView::mono_font_family())
             .text_size(px(12.0))
-            .text_color(hsla(t.editor_fg));
+            .text_color(tokens.fg_primary);
         if self.git_graph_detail_loading {
             diff_body = diff_body.child(
                 div()
                     .p(px(8.0))
-                    .text_color(hsla(t.muted_fg))
+                    .text_color(tokens.fg_muted)
                     .child("Loading diff…"),
             );
         } else if self.git_graph_selected_file.is_none() {
             diff_body = diff_body.child(
                 div()
                     .p(px(8.0))
-                    .text_color(hsla(t.muted_fg))
+                    .text_color(tokens.fg_muted)
                     .child("Select a changed file to view its diff."),
             );
         } else if self.git_graph_diff_rows.is_empty() {
             diff_body = diff_body.child(
                 div()
                     .p(px(8.0))
-                    .text_color(hsla(t.muted_fg))
+                    .text_color(tokens.fg_muted)
                     .child("No textual changes to show."),
             );
         } else {
-            diff_body = append_diff_rows(diff_body, &self.git_graph_diff_rows, t);
+            diff_body = append_diff_rows(diff_body, &self.git_graph_diff_rows, &tokens);
         }
 
         let diff_title = match self.git_graph_selected_file.as_deref() {
@@ -2364,11 +2408,11 @@ impl Workbench {
                     .flex_shrink_0()
                     .overflow_hidden()
                     .whitespace_nowrap()
-                    .bg(hsla(t.tabs_bg))
+                    .bg(tokens.chrome_bg)
                     .border_b_1()
-                    .border_color(hsla(t.panel_border))
+                    .border_color(tokens.border_subtle)
                     .text_size(px(11.0))
-                    .text_color(hsla(t.tab_active_fg))
+                    .text_color(tokens.fg_primary)
                     .child(diff_title),
             )
             .child(diff_body);
@@ -2380,9 +2424,9 @@ impl Workbench {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .bg(hsla(t.editor_bg))
+            .bg(tokens.editor_bg)
             .border_t_1()
-            .border_color(hsla(t.panel_border))
+            .border_color(tokens.border_subtle)
             .child(header)
             .child(
                 div()
@@ -2398,13 +2442,14 @@ impl Workbench {
     }
 
     pub(super) fn render_right_sidebar(&self, cx: &Context<Self>) -> Div {
-        let t = &self.theme;
+        let tokens = self.ui_tokens();
+        let metrics = self.ui_metrics();
         let base = div()
             .h_full()
             .flex()
             .flex_col()
-            .bg(hsla(t.sidebar_bg))
-            .text_color(hsla(t.sidebar_fg))
+            .bg(tokens.chrome_bg)
+            .text_color(tokens.fg_secondary)
             .overflow_hidden();
         let base = if self.right_maximized {
             base.flex_1().min_w_0()
@@ -2413,14 +2458,14 @@ impl Workbench {
         };
         let mut panel = base.child(
                 div()
-                    .h(px(TABS_BAR_HEIGHT))
+                    .h(px(metrics.header_height))
                     .px(px(12.0))
                     .flex()
                     .items_center()
                     .justify_between()
                     .flex_shrink_0()
                     .text_size(px(11.0))
-                    .text_color(hsla(t.sidebar_header_fg))
+                    .text_color(tokens.fg_muted)
                     .child("SOURCE CONTROL")
                     .child(
                         div()
@@ -2435,8 +2480,8 @@ impl Workbench {
                                     .py(px(2.0))
                                     .cursor(CursorStyle::PointingHand)
                                     .text_size(px(10.0))
-                                    .text_color(rgb(0x75beff))
-                                    .hover(|s| s.bg(hsla(t.palette_selected_bg)))
+                                    .text_color(tokens.accent)
+                                    .hover(|s| s.bg(tokens.hover_bg))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _e, _w, cx| {
@@ -2459,11 +2504,11 @@ impl Workbench {
                                     .cursor(CursorStyle::PointingHand)
                                     .text_size(px(10.0))
                                     .text_color(if self.git_graph_open {
-                                        gpui::Hsla::from(rgb(0x75beff))
+                                        tokens.accent
                                     } else {
-                                        hsla(t.sidebar_fg)
+                                        tokens.fg_secondary
                                     })
-                                    .hover(|s| s.bg(hsla(t.palette_selected_bg)))
+                                    .hover(|s| s.bg(tokens.hover_bg))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _e, w, cx| this.toggle_git_graph(w, cx)),
@@ -2474,7 +2519,7 @@ impl Workbench {
                                 self.git_icon_button(
                                     "git-refresh",
                                     icons::REFRESH,
-                                    hsla(t.sidebar_fg),
+                                    tokens.fg_secondary,
                                 )
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -2495,11 +2540,11 @@ impl Workbench {
                                     .cursor(CursorStyle::PointingHand)
                                     .text_size(px(12.0))
                                     .text_color(if self.right_maximized {
-                                        hsla(t.tab_active_fg)
+                                        tokens.fg_primary
                                     } else {
-                                        hsla(t.sidebar_fg)
+                                        tokens.fg_secondary
                                     })
-                                    .hover(|s| s.bg(hsla(t.palette_selected_bg)))
+                                    .hover(|s| s.bg(tokens.hover_bg))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _e, _w, cx| {
@@ -2510,7 +2555,14 @@ impl Workbench {
                                             cx.notify();
                                         }),
                                     )
-                                    .child(if self.right_maximized { "⤓" } else { "⤢" }),
+                                    .child(icons::icon(
+                                        if self.right_maximized {
+                                            icons::SCREEN_NORMAL
+                                        } else {
+                                            icons::SCREEN_FULL
+                                        },
+                                        12.0,
+                                    )),
                             ),
                     ),
             );
@@ -2522,48 +2574,64 @@ impl Workbench {
                         .px(px(14.0))
                         .py(px(8.0))
                         .text_size(px(12.0))
-                        .text_color(hsla(t.muted_fg))
+                        .text_color(tokens.fg_muted)
                         .child("Scanning repositories..."),
                 );
             }
-            return panel
+            let empty_state = div()
+                .mx(px(14.0))
+                .mt(px(16.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(8.0))
+                .child(icons::icon(icons::SOURCE_CONTROL, 28.0).text_color(tokens.fg_muted))
                 .child(
                     div()
-                        .px(px(14.0))
-                        .py(px(8.0))
-                        .text_size(px(12.0))
-                        .text_color(hsla(t.muted_fg))
-                        .child("The open folder is not a Git repository."),
+                        .text_size(px(13.0))
+                        .text_color(tokens.fg_primary)
+                        .child("Not a Git repository"),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(tokens.fg_muted)
+                        .child("This folder is not tracked by Git yet. Initialize one to see its changes here."),
                 )
                 .child(
                     div()
                         .id("git-init")
-                        .mx(px(14.0))
                         .mt(px(6.0))
+                        .w_full()
                         .h(px(28.0))
                         .flex()
                         .items_center()
                         .justify_center()
+                        .rounded(px(metrics.control_radius))
                         .cursor(CursorStyle::PointingHand)
-                        .bg(hsla(t.status_bar_bg))
-                        .text_color(hsla(t.status_bar_fg))
+                        .bg(tokens.accent)
+                        .border_1()
+                        .border_color(tokens.accent)
+                        .text_color(tokens.accent_fg)
                         .text_size(px(12.0))
-                        .hover(|s| s.opacity(0.85))
+                        .hover(|s| s.border_color(tokens.accent_fg))
                         .child("Initialize Repository")
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _e, _w, cx| this.git_init(cx)),
                         ),
-                )
+                );
+            return panel
+                .child(empty_state)
                 .children(self.git_init_feedback.as_ref().map(|(msg, is_err)| {
                     div()
                         .px(px(14.0))
                         .py(px(6.0))
                         .text_size(px(11.0))
                         .text_color(if *is_err {
-                            rgb(0xf48771)
+                            tokens.danger
                         } else {
-                            rgb(0x89d185)
+                            tokens.success
                         })
                         .child(msg.clone())
                 }));
@@ -2600,10 +2668,10 @@ impl Workbench {
                 .gap(px(4.0))
                 .flex_shrink_0()
                 .cursor(CursorStyle::PointingHand)
-                .bg(hsla(t.tabs_bg))
+                .bg(tokens.chrome_bg)
                 .border_t_1()
-                .border_color(hsla(t.panel_border))
-                .hover(|s| s.bg(hsla(t.current_line_bg)))
+                .border_color(tokens.border_subtle)
+                .hover(|s| s.bg(tokens.hover_bg))
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |this, e: &MouseDownEvent, _w, cx| {
@@ -2635,14 +2703,14 @@ impl Workbench {
                         .child(
                             div()
                                 .flex_shrink_0()
-                                .text_color(hsla(t.muted_fg))
+                                .text_color(tokens.fg_muted)
                                 .child(icons::icon(chevron, 12.0)),
                         )
                         .child(
                             div()
                                 .flex_shrink_0()
                                 .text_size(px(12.0))
-                                .text_color(hsla(t.tab_active_fg))
+                                .text_color(tokens.fg_primary)
                                 .child(repo_state.display_name.clone()),
                         )
                         .child(
@@ -2653,10 +2721,10 @@ impl Workbench {
                                 .py(px(1.0))
                                 .cursor(CursorStyle::PointingHand)
                                 .text_size(px(10.0))
-                                .text_color(hsla(t.muted_fg))
+                                .text_color(tokens.fg_muted)
                                 .hover(|s| {
-                                    s.bg(hsla(t.palette_selected_bg))
-                                        .text_color(hsla(t.tab_active_fg))
+                                    s.bg(tokens.hover_bg)
+                                        .text_color(tokens.fg_primary)
                                 })
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -2670,11 +2738,16 @@ impl Workbench {
                         .child(
                             div()
                                 .text_size(px(11.0))
-                                .text_color(hsla(t.muted_fg))
+                                .text_color(tokens.fg_muted)
                                 .child(if repo_state.loading {
-                                    "loading...".to_string()
+                                    div().child("loading...")
                                 } else {
-                                    format!("⎇ {}{sync}", status.branch)
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(icons::icon(icons::GIT_BRANCH, 11.0))
+                                        .child(format!("{}{sync}", status.branch))
                                 }),
                         ),
                 );
@@ -2685,9 +2758,9 @@ impl Workbench {
                     div()
                         .px(px(5.0))
                         .py(px(1.0))
-                        .bg(hsla(t.palette_selected_bg))
+                        .bg(tokens.selected_bg)
                         .text_size(px(10.0))
-                        .text_color(hsla(t.sidebar_fg))
+                        .text_color(tokens.selected_fg)
                         .child(total_changes.to_string()),
                 );
             }
@@ -2695,7 +2768,7 @@ impl Workbench {
                 self.git_icon_button(
                     ("git-repo-refresh", repo_idx),
                     icons::REFRESH,
-                    hsla(t.sidebar_fg),
+                    tokens.fg_secondary,
                 )
                 .on_mouse_down(
                     MouseButton::Left,
@@ -2722,11 +2795,12 @@ impl Workbench {
             let commit_content = repo_state.commit_msg.render_multiline(
                 commit_focused,
                 "Message (Ctrl+Enter to commit)",
-                t,
+                &tokens,
             );
             list = list.child(
                 div()
                     .id(("git-commit-input", repo_idx))
+                    .rounded(px(metrics.control_radius))
                     .mx(px(10.0))
                     .mt(px(6.0))
                     .mb(px(6.0))
@@ -2734,15 +2808,15 @@ impl Workbench {
                     .py(px(6.0))
                     .min_h(px(34.0))
                     .flex_shrink_0()
-                    .bg(hsla(t.palette_input_bg))
+                    .bg(tokens.input_bg)
                     .border_1()
                     .border_color(if commit_focused {
-                        hsla(t.tab_active_top_border)
+                        tokens.accent
                     } else {
-                        hsla(t.panel_border)
+                        tokens.border_subtle
                     })
                     .text_size(px(12.0))
-                    .text_color(hsla(t.editor_fg))
+                    .text_color(tokens.fg_primary)
                     .cursor(CursorStyle::IBeam)
                     .on_mouse_down(
                         MouseButton::Left,
@@ -2757,9 +2831,9 @@ impl Workbench {
             );
 
             let (commit_label, can_commit) = if !status.staged.is_empty() {
-                (format!("✓ Commit ({})", status.staged.len()), true)
+                (format!("Commit ({})", status.staged.len()), true)
             } else if !status.unstaged.is_empty() {
-                ("✓ Commit All".to_string(), true)
+                ("Commit All".to_string(), true)
             } else {
                 ("Nothing to commit".to_string(), false)
             };
@@ -2773,17 +2847,40 @@ impl Workbench {
                     .flex()
                     .items_center()
                     .justify_center()
+                    .gap(px(6.0))
                     .flex_shrink_0()
+                    .rounded(px(metrics.control_radius))
                     .cursor(if can_commit {
                         CursorStyle::PointingHand
                     } else {
                         CursorStyle::OperationNotAllowed
                     })
-                    .bg(hsla(t.status_bar_bg))
-                    .opacity(if can_commit { 1.0 } else { 0.5 })
-                    .text_color(hsla(t.status_bar_fg))
+                    .bg(if can_commit {
+                        tokens.accent
+                    } else {
+                        tokens.surface_elevated
+                    })
+                    .border_1()
+                    .border_color(if can_commit {
+                        tokens.accent
+                    } else {
+                        tokens.border_strong
+                    })
+                    .text_color(if can_commit {
+                        tokens.accent_fg
+                    } else {
+                        tokens.fg_secondary
+                    })
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_size(px(12.0))
-                    .hover(|s| s.opacity(0.85))
+                    .hover(move |s| {
+                        if can_commit {
+                            s.border_color(tokens.accent_fg)
+                        } else {
+                            s
+                        }
+                    })
+                    .children(can_commit.then(|| icons::icon(icons::CHECK, 12.0)))
                     .child(commit_label)
                     .on_mouse_down(
                         MouseButton::Left,
@@ -2801,15 +2898,15 @@ impl Workbench {
                         .flex_shrink_0()
                         .border_l_2()
                         .border_color(if *is_err {
-                            rgb(0xf48771)
+                            tokens.danger
                         } else {
-                            rgb(0x89d185)
+                            tokens.success
                         })
                         .text_size(px(11.0))
                         .text_color(if *is_err {
-                            rgb(0xf48771)
+                            tokens.danger
                         } else {
-                            rgb(0x89d185)
+                            tokens.success
                         })
                         .child(msg.clone()),
                 );
@@ -2821,7 +2918,7 @@ impl Workbench {
                         .px(px(14.0))
                         .py(px(8.0))
                         .text_size(px(12.0))
-                        .text_color(hsla(t.muted_fg))
+                        .text_color(tokens.fg_muted)
                         .child("No changes. Working tree clean."),
                 );
             }
@@ -2833,7 +2930,7 @@ impl Workbench {
                     .git_icon_button(
                         ("git-unstage-all", repo_idx),
                         icons::REMOVE,
-                        hsla(t.sidebar_fg),
+                        tokens.fg_secondary,
                     )
                     .on_mouse_down(
                         MouseButton::Left,
@@ -2859,7 +2956,7 @@ impl Workbench {
                             .px(px(12.0))
                             .py(px(4.0))
                             .text_size(px(11.0))
-                            .text_color(hsla(t.muted_fg))
+                            .text_color(tokens.fg_muted)
                             .child(format!(
                                 "… and {} more staged files",
                                 status.staged.len() - MAX_RENDERED_GIT_ENTRIES
@@ -2873,7 +2970,7 @@ impl Workbench {
                     .git_icon_button(
                         ("git-stage-all", repo_idx),
                         icons::ADD,
-                        rgb(0x89d185).into(),
+                        tokens.success.into(),
                     )
                     .on_mouse_down(
                         MouseButton::Left,
@@ -2899,7 +2996,7 @@ impl Workbench {
                             .px(px(12.0))
                             .py(px(4.0))
                             .text_size(px(11.0))
-                            .text_color(hsla(t.muted_fg))
+                            .text_color(tokens.fg_muted)
                             .child(format!(
                                 "… and {} more changed files",
                                 status.unstaged.len() - MAX_RENDERED_GIT_ENTRIES
@@ -2944,7 +3041,7 @@ impl Workbench {
         pos: Point<Pixels>,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let t = &self.theme;
+        let tokens = self.ui_tokens();
         let menu_w = 220.0_f32;
         let left = (f32::from(pos.x) - menu_w + 16.0).max(8.0);
         let top = f32::from(pos.y).max(36.0);
@@ -2959,11 +3056,11 @@ impl Workbench {
                 .cursor(CursorStyle::PointingHand)
                 .text_size(px(12.0))
                 .text_color(if danger {
-                    gpui::Hsla::from(rgb(0xf48771))
+                    tokens.danger
                 } else {
-                    hsla(t.sidebar_fg)
+                    tokens.fg_secondary
                 })
-                .hover(|s| s.bg(hsla(t.palette_selected_bg)))
+                .hover(|s| s.bg(tokens.hover_bg))
                 .child(label)
         };
 
@@ -2972,7 +3069,7 @@ impl Workbench {
                 .h(px(1.0))
                 .w_full()
                 .my(px(4.0))
-                .bg(hsla(t.panel_border))
+                .bg(tokens.border_subtle)
         };
 
         let repo_name = self
@@ -3011,9 +3108,9 @@ impl Workbench {
                     .py(px(4.0))
                     .flex()
                     .flex_col()
-                    .bg(hsla(t.palette_bg))
+                    .bg(tokens.surface_elevated)
                     .border_1()
-                    .border_color(hsla(t.palette_border))
+                    .border_color(tokens.border_strong)
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|_this, _e, _w, cx| {
@@ -3025,7 +3122,7 @@ impl Workbench {
                             .px(px(12.0))
                             .py(px(4.0))
                             .text_size(px(11.0))
-                            .text_color(hsla(t.muted_fg))
+                            .text_color(tokens.fg_muted)
                             .child(repo_name),
                     )
                     .child(sep())
@@ -3147,7 +3244,7 @@ impl Workbench {
 
 #[cfg(test)]
 mod git_graph_tests {
-    use super::{git_graph_lane_count, git_ref_color, GIT_GRAPH_MAX_LANES};
+    use super::{git_graph_lane_count, git_ref_kind, GitRefKind, GIT_GRAPH_MAX_LANES};
     use git::GitGraphCommit;
 
     fn commit_with_prefix(prefix: &str) -> GitGraphCommit {
@@ -3183,10 +3280,11 @@ mod git_graph_tests {
 
     #[test]
     fn ref_badges_are_colored_by_kind() {
-        assert_eq!(git_ref_color("HEAD -> main"), 0x75beff);
-        assert_eq!(git_ref_color("tag: v1.0"), 0xe2c08d);
-        assert_eq!(git_ref_color("origin/main"), 0xf48771);
-        assert_eq!(git_ref_color("feature/graph"), 0x89d185);
+        assert_eq!(git_ref_kind("HEAD -> main"), GitRefKind::Head);
+        assert_eq!(git_ref_kind("tag: v1.0"), GitRefKind::Tag);
+        assert_eq!(git_ref_kind("origin/main"), GitRefKind::Remote);
+        assert_eq!(git_ref_kind("upstream/main"), GitRefKind::Remote);
+        assert_eq!(git_ref_kind("feature/graph"), GitRefKind::Branch);
     }
 }
 

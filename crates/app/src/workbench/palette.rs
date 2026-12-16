@@ -17,8 +17,14 @@ use super::expand_folder_query;
 use super::layout::{LayoutConfig, LayoutPreset};
 use super::text_input::TextInputOutcome;
 use super::{spawn_new_window, PaletteMode, PendingRootAction, Workbench};
+use crate::editor::font::{font_choices, FontChoice};
 use crate::icons;
-use crate::theme::hsla;
+use crate::theme::{hsla, UiStyle};
+
+/// Family a font choice selects; `None` means System Default.
+fn font_choice_family(choice: &FontChoice) -> Option<&'static str> {
+    (!choice.family.is_empty()).then_some(choice.family)
+}
 
 impl Workbench {
     pub(super) fn invalidate_quick_open_index(&mut self, cx: &mut Context<Self>) {
@@ -157,6 +163,80 @@ impl Workbench {
         themes
     }
 
+    fn filtered_ui_styles(&self) -> Vec<UiStyle> {
+        let q = self.palette_query.as_str().trim().to_ascii_lowercase();
+        UiStyle::ALL
+            .iter()
+            .copied()
+            .filter(|s| {
+                q.is_empty()
+                    || s.name().to_ascii_lowercase().contains(&q)
+                    || s.id().contains(&q)
+                    || s.description().to_ascii_lowercase().contains(&q)
+            })
+            .collect()
+    }
+
+    /// Applies the picker choice. A confirmed style is persisted and the preview
+    /// snapshot is dropped so `close_palette` keeps it; `None` (no match) lets
+    /// `close_palette` restore the style from before the picker opened.
+    fn confirm_ui_style(
+        &mut self,
+        chosen: Option<UiStyle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match chosen {
+            Some(style) => {
+                self.ui_style_before_preview = None;
+                self.theme_before_preview = None;
+                self.close_palette(window, cx);
+                self.persist_ui_style(style);
+                // Persist the style's matching built-in theme as `workbench.colorTheme`.
+                if let Some(theme) = Theme::find_by_name(style.default_theme_name()) {
+                    self.commit_theme(theme, cx);
+                }
+                self.notice = Some(format!("UI style: {}", style.name()));
+                cx.notify();
+            }
+            None => self.close_palette(window, cx),
+        }
+    }
+
+    /// Filters font choices by name or category.
+    fn filtered_fonts(&self) -> Vec<FontChoice> {
+        let q = self.palette_query.as_str().trim().to_ascii_lowercase();
+        font_choices()
+            .iter()
+            .copied()
+            .filter(|c| {
+                q.is_empty()
+                    || c.name.to_ascii_lowercase().contains(&q)
+                    || c.category.to_ascii_lowercase().contains(&q)
+            })
+            .collect()
+    }
+
+    /// Applies the font picker choice. `None` lets `close_palette` restore the family
+    /// from before the picker opened.
+    fn confirm_font(
+        &mut self,
+        chosen: Option<FontChoice>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match chosen {
+            Some(choice) => {
+                self.font_before_preview = None;
+                self.close_palette(window, cx);
+                self.notice = Some(format!("Font: {}", choice.name));
+                self.persist_font_family(choice.family);
+                cx.notify();
+            }
+            None => self.close_palette(window, cx),
+        }
+    }
+
     fn filtered_themes(&self) -> Vec<Theme> {
         let q = self.palette_query.as_str().trim().to_ascii_lowercase();
         self.all_themes()
@@ -186,6 +266,14 @@ impl Workbench {
                 .iter()
                 .position(|t| t.name == self.theme.name)
                 .unwrap_or(0)
+        } else if mode == PaletteMode::UiStylePicker {
+            self.theme_before_preview = Some(self.theme.clone());
+            self.layout_before_preview = None;
+            self.ui_style_before_preview = Some(self.ui_style);
+            UiStyle::ALL
+                .iter()
+                .position(|s| *s == self.ui_style)
+                .unwrap_or(0)
         } else if mode == PaletteMode::LayoutPicker {
             self.theme_before_preview = None;
             self.layout_before_preview = Some((
@@ -212,6 +300,54 @@ impl Workbench {
         }
         self.scroll_palette_to_selected();
         window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    /// Opens the UI style picker. Snapshots the current style so Escape or
+    /// closing without confirming restores it; moving the selection previews.
+    pub(crate) fn open_ui_style_picker(&mut self, cx: &mut Context<Self>) {
+        self.explorer_prompt = None;
+        self.active_menu = None;
+        self.palette_open = true;
+        self.palette_mode = PaletteMode::UiStylePicker;
+        self.palette_query.clear();
+        self.palette_folder_matches.clear();
+        self.palette_query_is_dir = false;
+        self.palette_folder_gen = self.palette_folder_gen.wrapping_add(1);
+        self.theme_before_preview = Some(self.theme.clone());
+        self.layout_before_preview = None;
+        self.ui_style_before_preview = Some(self.ui_style);
+        self.palette_selected = UiStyle::ALL
+            .iter()
+            .position(|s| *s == self.ui_style)
+            .unwrap_or(0);
+        self.resolver.clear();
+        self.scroll_palette_to_selected();
+        cx.notify();
+    }
+
+    /// Opens the live font picker. Snapshots the current family so Escape or
+    /// closing without confirming restores it; moving the selection previews.
+    pub(crate) fn open_font_picker(&mut self, cx: &mut Context<Self>) {
+        self.explorer_prompt = None;
+        self.active_menu = None;
+        self.palette_open = true;
+        self.palette_mode = PaletteMode::FontPicker;
+        self.palette_query.clear();
+        self.palette_folder_matches.clear();
+        self.palette_query_is_dir = false;
+        self.palette_folder_gen = self.palette_folder_gen.wrapping_add(1);
+        self.theme_before_preview = None;
+        self.layout_before_preview = None;
+        self.ui_style_before_preview = None;
+        self.font_before_preview = Some(self.ui_font_family.clone());
+        let current = self.ui_font_family.as_deref();
+        self.palette_selected = font_choices()
+            .iter()
+            .position(|c| font_choice_family(c) == current)
+            .unwrap_or(0);
+        self.resolver.clear();
+        self.scroll_palette_to_selected();
         cx.notify();
     }
 
@@ -265,6 +401,12 @@ impl Workbench {
         if let Some(prev) = self.theme_before_preview.take() {
             self.apply_theme(prev, cx);
         }
+        if let Some(prev) = self.ui_style_before_preview.take() {
+            self.ui_style = prev;
+        }
+        if let Some(prev) = self.font_before_preview.take() {
+            self.ui_font_family = prev;
+        }
         if let Some((prev_layout, left, right, term)) = self.layout_before_preview.take() {
             self.layout = prev_layout;
             self.left_open = left;
@@ -281,6 +423,19 @@ impl Workbench {
             if let Some(theme) = self.filtered_themes().get(self.palette_selected).cloned() {
                 self.apply_theme(theme, cx);
             }
+        } else if self.palette_mode == PaletteMode::UiStylePicker {
+            if let Some(style) = self
+                .filtered_ui_styles()
+                .get(self.palette_selected)
+                .copied()
+            {
+                self.preview_ui_style(style, cx);
+            }
+        } else if self.palette_mode == PaletteMode::FontPicker {
+            if let Some(choice) = self.filtered_fonts().get(self.palette_selected).copied() {
+                self.ui_font_family = font_choice_family(&choice).map(str::to_string);
+                cx.notify();
+            }
         } else if self.palette_mode == PaletteMode::LayoutPicker {
             if let Some(&preset) = LayoutPreset::SELECTABLE.get(self.palette_selected) {
                 self.layout = LayoutConfig::from_preset(preset);
@@ -288,6 +443,15 @@ impl Workbench {
                 cx.notify();
             }
         }
+    }
+
+    /// Previews a UI style together with its matching built-in color theme.
+    fn preview_ui_style(&mut self, style: UiStyle, cx: &mut Context<Self>) {
+        self.ui_style = style;
+        if let Some(theme) = Theme::find_by_name(style.default_theme_name()) {
+            self.apply_theme(theme, cx);
+        }
+        cx.notify();
     }
 
     fn open_folder_matches(&self) -> Vec<PathBuf> {
@@ -408,8 +572,11 @@ impl Workbench {
             {
                 let matches = self.open_folder_matches();
                 if let Some(chosen) = matches.get(self.palette_selected) {
-                    self.palette_query
-                        .set_text(format!("{}{}", chosen.display(), std::path::MAIN_SEPARATOR));
+                    self.palette_query.set_text(format!(
+                        "{}{}",
+                        chosen.display(),
+                        std::path::MAIN_SEPARATOR
+                    ));
                     self.palette_selected = 0;
                     self.refresh_folder_matches(cx);
                     cx.notify();
@@ -497,6 +664,8 @@ impl Workbench {
             PaletteMode::MoveToFolder => self.filtered_move_dirs().len(),
             PaletteMode::References => self.reference_items.len().min(12),
             PaletteMode::ThemePicker => self.filtered_themes().len(),
+            PaletteMode::UiStylePicker => self.filtered_ui_styles().len(),
+            PaletteMode::FontPicker => self.filtered_fonts().len(),
             PaletteMode::LayoutPicker => LayoutPreset::SELECTABLE.len() + 1,
             PaletteMode::GitBranch => self.filtered_branches().len(),
             PaletteMode::GitCreateBranch => 0,
@@ -715,6 +884,17 @@ impl Workbench {
                     });
                 }
             }
+            PaletteMode::UiStylePicker => {
+                let chosen = self
+                    .filtered_ui_styles()
+                    .get(self.palette_selected)
+                    .copied();
+                self.confirm_ui_style(chosen, window, cx);
+            }
+            PaletteMode::FontPicker => {
+                let chosen = self.filtered_fonts().get(self.palette_selected).copied();
+                self.confirm_font(chosen, window, cx);
+            }
             PaletteMode::ThemePicker => {
                 let chosen = self.filtered_themes().get(self.palette_selected).cloned();
                 self.theme_before_preview = None;
@@ -816,6 +996,8 @@ impl Workbench {
 
     pub(super) fn render_command_palette(&self, cx: &Context<Self>) -> impl IntoElement {
         let t = &self.theme;
+        let tokens = self.ui_tokens();
+        let metrics = self.ui_metrics();
         let (prefix, placeholder) = match self.palette_mode {
             PaletteMode::Commands => ("> ", "> Type a command (Up/Down, Enter, Esc)..."),
             PaletteMode::QuickOpen => ("", "Search files by name (Ctrl+P)..."),
@@ -866,6 +1048,14 @@ impl Workbench {
             ),
             PaletteMode::References => ("Refs → ", "Select a reference (Enter to jump)..."),
             PaletteMode::ThemePicker => ("Theme → ", "Filter color themes (Enter to apply)..."),
+            PaletteMode::UiStylePicker => (
+                "UI Style → ",
+                "Filter UI styles (Up/Down previews, Enter to apply)...",
+            ),
+            PaletteMode::FontPicker => (
+                "Font → ",
+                "Filter fonts (Up/Down previews, Enter to apply)...",
+            ),
             PaletteMode::LayoutPicker => ("Layout → ", "Select a layout preset or Customize..."),
             PaletteMode::GitBranch => ("Branch → ", "Filter branches (Enter to checkout)..."),
             PaletteMode::GitCreateBranch => (
@@ -910,13 +1100,19 @@ impl Workbench {
                             .items_center()
                             .justify_between()
                             .cursor(CursorStyle::PointingHand)
+                            .rounded(px(metrics.control_radius))
                             .bg(if selected {
-                                hsla(t.palette_selected_bg)
+                                tokens.selected_bg
                             } else {
-                                hsla(t.palette_bg)
+                                tokens.surface_elevated
                             })
+                            .hover(|s| if selected { s } else { s.bg(tokens.hover_bg) })
                             .text_size(px(13.0))
-                            .text_color(hsla(t.editor_fg))
+                            .text_color(if selected {
+                                tokens.selected_fg
+                            } else {
+                                hsla(t.editor_fg)
+                            })
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _e, w, cx| {
@@ -958,13 +1154,19 @@ impl Workbench {
                             .items_center()
                             .gap(px(8.0))
                             .cursor(CursorStyle::PointingHand)
+                            .rounded(px(metrics.control_radius))
                             .bg(if selected {
-                                hsla(t.palette_selected_bg)
+                                tokens.selected_bg
                             } else {
-                                hsla(t.palette_bg)
+                                tokens.surface_elevated
                             })
+                            .hover(|s| if selected { s } else { s.bg(tokens.hover_bg) })
                             .text_size(px(13.0))
-                            .text_color(hsla(t.editor_fg))
+                            .text_color(if selected {
+                                tokens.selected_fg
+                            } else {
+                                hsla(t.editor_fg)
+                            })
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _e, w, cx| {
@@ -1041,13 +1243,19 @@ impl Workbench {
                             .items_center()
                             .justify_between()
                             .cursor(CursorStyle::PointingHand)
+                            .rounded(px(metrics.control_radius))
                             .bg(if selected {
-                                hsla(t.palette_selected_bg)
+                                tokens.selected_bg
                             } else {
-                                hsla(t.palette_bg)
+                                tokens.surface_elevated
                             })
+                            .hover(|s| if selected { s } else { s.bg(tokens.hover_bg) })
                             .text_size(px(13.0))
-                            .text_color(hsla(t.editor_fg))
+                            .text_color(if selected {
+                                tokens.selected_fg
+                            } else {
+                                hsla(t.editor_fg)
+                            })
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _e, w, cx| {
@@ -1104,13 +1312,19 @@ impl Workbench {
                             .justify_between()
                             .gap(px(8.0))
                             .cursor(CursorStyle::PointingHand)
+                            .rounded(px(metrics.control_radius))
                             .bg(if selected {
-                                hsla(t.palette_selected_bg)
+                                tokens.selected_bg
                             } else {
-                                hsla(t.palette_bg)
+                                tokens.surface_elevated
                             })
+                            .hover(|s| if selected { s } else { s.bg(tokens.hover_bg) })
                             .text_size(px(12.0))
-                            .text_color(hsla(t.editor_fg))
+                            .text_color(if selected {
+                                tokens.selected_fg
+                            } else {
+                                hsla(t.editor_fg)
+                            })
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _e, w, cx| {
@@ -1223,13 +1437,19 @@ impl Workbench {
                             .justify_between()
                             .gap(px(8.0))
                             .cursor(CursorStyle::PointingHand)
+                            .rounded(px(metrics.control_radius))
                             .bg(if selected {
-                                hsla(t.palette_selected_bg)
+                                tokens.selected_bg
                             } else {
-                                hsla(t.palette_bg)
+                                tokens.surface_elevated
                             })
+                            .hover(|s| if selected { s } else { s.bg(tokens.hover_bg) })
                             .text_size(px(13.0))
-                            .text_color(hsla(t.editor_fg))
+                            .text_color(if selected {
+                                tokens.selected_fg
+                            } else {
+                                hsla(t.editor_fg)
+                            })
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _e, w, cx| match palette_mode {
@@ -1315,13 +1535,19 @@ impl Workbench {
                             .items_center()
                             .justify_between()
                             .cursor(CursorStyle::PointingHand)
+                            .rounded(px(metrics.control_radius))
                             .bg(if selected {
-                                hsla(t.palette_selected_bg)
+                                tokens.selected_bg
                             } else {
-                                hsla(t.palette_bg)
+                                tokens.surface_elevated
                             })
+                            .hover(|s| if selected { s } else { s.bg(tokens.hover_bg) })
                             .text_size(px(12.0))
-                            .text_color(hsla(t.editor_fg))
+                            .text_color(if selected {
+                                tokens.selected_fg
+                            } else {
+                                hsla(t.editor_fg)
+                            })
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _e, w, cx| {
@@ -1358,13 +1584,19 @@ impl Workbench {
                             .items_center()
                             .justify_between()
                             .cursor(CursorStyle::PointingHand)
+                            .rounded(px(metrics.control_radius))
                             .bg(if selected {
-                                hsla(t.palette_selected_bg)
+                                tokens.selected_bg
                             } else {
-                                hsla(t.palette_bg)
+                                tokens.surface_elevated
                             })
+                            .hover(|s| if selected { s } else { s.bg(tokens.hover_bg) })
                             .text_size(px(12.0))
-                            .text_color(hsla(t.editor_fg))
+                            .text_color(if selected {
+                                tokens.selected_fg
+                            } else {
+                                hsla(t.editor_fg)
+                            })
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _e, w, cx| {
@@ -1400,13 +1632,19 @@ impl Workbench {
                             .items_center()
                             .justify_between()
                             .cursor(CursorStyle::PointingHand)
+                            .rounded(px(metrics.control_radius))
                             .bg(if selected {
-                                hsla(t.palette_selected_bg)
+                                tokens.selected_bg
                             } else {
-                                hsla(t.palette_bg)
+                                tokens.surface_elevated
                             })
+                            .hover(|s| if selected { s } else { s.bg(tokens.hover_bg) })
                             .text_size(px(12.0))
-                            .text_color(hsla(t.editor_fg))
+                            .text_color(if selected {
+                                tokens.selected_fg
+                            } else {
+                                hsla(t.editor_fg)
+                            })
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _e, w, cx| {
@@ -1442,13 +1680,19 @@ impl Workbench {
                             .items_center()
                             .justify_between()
                             .cursor(CursorStyle::PointingHand)
+                            .rounded(px(metrics.control_radius))
                             .bg(if selected {
-                                hsla(t.palette_selected_bg)
+                                tokens.selected_bg
                             } else {
-                                hsla(t.palette_bg)
+                                tokens.surface_elevated
                             })
+                            .hover(|s| if selected { s } else { s.bg(tokens.hover_bg) })
                             .text_size(px(12.0))
-                            .text_color(hsla(t.editor_fg))
+                            .text_color(if selected {
+                                tokens.selected_fg
+                            } else {
+                                hsla(t.editor_fg)
+                            })
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _e, w, cx| {
@@ -1496,13 +1740,19 @@ impl Workbench {
                             .items_center()
                             .justify_between()
                             .cursor(CursorStyle::PointingHand)
+                            .rounded(px(metrics.control_radius))
                             .bg(if selected {
-                                hsla(t.palette_selected_bg)
+                                tokens.selected_bg
                             } else {
-                                hsla(t.palette_bg)
+                                tokens.surface_elevated
                             })
+                            .hover(|s| if selected { s } else { s.bg(tokens.hover_bg) })
                             .text_size(px(13.0))
-                            .text_color(hsla(t.editor_fg))
+                            .text_color(if selected {
+                                tokens.selected_fg
+                            } else {
+                                hsla(t.editor_fg)
+                            })
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _e, w, cx| {
@@ -1530,6 +1780,183 @@ impl Workbench {
                     );
                 }
             }
+            PaletteMode::UiStylePicker => {
+                const MAX_VISIBLE_STYLES: usize = 10;
+                let active_id = self.ui_style_before_preview.unwrap_or(self.ui_style);
+                let styles = self.filtered_ui_styles();
+                let start = if self.palette_selected >= MAX_VISIBLE_STYLES {
+                    self.palette_selected + 1 - MAX_VISIBLE_STYLES
+                } else {
+                    0
+                };
+                for (idx, style) in styles
+                    .into_iter()
+                    .enumerate()
+                    .skip(start)
+                    .take(MAX_VISIBLE_STYLES)
+                {
+                    let selected = idx == self.palette_selected;
+                    let is_active = style == active_id;
+                    let swatches = style.swatch_colors();
+                    list = list.child(
+                        div()
+                            .id(("palette-ui-style", idx))
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .rounded(px(metrics.control_radius))
+                            .cursor(CursorStyle::PointingHand)
+                            .bg(if selected {
+                                tokens.selected_bg
+                            } else {
+                                tokens.surface_elevated
+                            })
+                            .hover(|s| if selected { s } else { s.bg(tokens.hover_bg) })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _e, w, cx| {
+                                    this.confirm_ui_style(Some(style), w, cx);
+                                }),
+                            )
+                            .child(div().flex().items_center().gap(px(3.0)).children(
+                                swatches.into_iter().map(|c| {
+                                    div()
+                                        .w(px(12.0))
+                                        .h(px(12.0))
+                                        .rounded(px(3.0))
+                                        .bg(c)
+                                        .border_1()
+                                        .border_color(tokens.border_subtle)
+                                }),
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .text_color(if selected {
+                                                tokens.selected_fg
+                                            } else {
+                                                tokens.fg_primary
+                                            })
+                                            .child(style.name()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(if selected {
+                                                tokens.selected_fg
+                                            } else {
+                                                tokens.fg_secondary
+                                            })
+                                            .child(style.description()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(if selected {
+                                        tokens.selected_fg
+                                    } else if is_active {
+                                        tokens.accent
+                                    } else {
+                                        tokens.fg_secondary
+                                    })
+                                    .child(if is_active { "● Active" } else { "" }),
+                            ),
+                    );
+                }
+            }
+            PaletteMode::FontPicker => {
+                const MAX_VISIBLE_FONTS: usize = 10;
+                let active_family = self
+                    .font_before_preview
+                    .as_ref()
+                    .unwrap_or(&self.ui_font_family)
+                    .clone();
+                let start = if self.palette_selected >= MAX_VISIBLE_FONTS {
+                    self.palette_selected + 1 - MAX_VISIBLE_FONTS
+                } else {
+                    0
+                };
+                for (idx, choice) in self
+                    .filtered_fonts()
+                    .into_iter()
+                    .enumerate()
+                    .skip(start)
+                    .take(MAX_VISIBLE_FONTS)
+                {
+                    let selected = idx == self.palette_selected;
+                    let family = font_choice_family(&choice);
+                    let is_active = family == active_family.as_deref();
+                    let mut name_el = div().text_size(px(13.0)).child(choice.name);
+                    if let Some(family) = family {
+                        name_el = name_el.font_family(family);
+                    }
+                    list = list.child(
+                        div()
+                            .id(("palette-font", idx))
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .cursor(CursorStyle::PointingHand)
+                            .rounded(px(metrics.control_radius))
+                            .bg(if selected {
+                                tokens.selected_bg
+                            } else {
+                                tokens.surface_elevated
+                            })
+                            .hover(|s| if selected { s } else { s.bg(tokens.hover_bg) })
+                            .text_color(if selected {
+                                tokens.selected_fg
+                            } else {
+                                tokens.fg_primary
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _e, w, cx| {
+                                    this.confirm_font(Some(choice), w, cx);
+                                }),
+                            )
+                            .child(name_el)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .text_size(px(11.0))
+                                    .child(
+                                        div()
+                                            .text_color(if selected {
+                                                tokens.selected_fg
+                                            } else {
+                                                tokens.fg_secondary
+                                            })
+                                            .child(choice.category),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(60.0))
+                                            .text_color(if selected {
+                                                tokens.selected_fg
+                                            } else {
+                                                tokens.accent
+                                            })
+                                            .child(if is_active { "● Active" } else { "" }),
+                                    ),
+                            ),
+                    );
+                }
+            }
             PaletteMode::LayoutPicker => {
                 for (idx, preset) in LayoutPreset::SELECTABLE.iter().copied().enumerate() {
                     let selected = idx == self.palette_selected;
@@ -1539,13 +1966,19 @@ impl Workbench {
                             .px(px(12.0))
                             .py(px(6.0))
                             .cursor(CursorStyle::PointingHand)
+                            .rounded(px(metrics.control_radius))
                             .bg(if selected {
-                                hsla(t.palette_selected_bg)
+                                tokens.selected_bg
                             } else {
-                                hsla(t.palette_bg)
+                                tokens.surface_elevated
                             })
+                            .hover(|s| if selected { s } else { s.bg(tokens.hover_bg) })
                             .text_size(px(13.0))
-                            .text_color(hsla(t.editor_fg))
+                            .text_color(if selected {
+                                tokens.selected_fg
+                            } else {
+                                hsla(t.editor_fg)
+                            })
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _e, w, cx| {
@@ -1563,14 +1996,16 @@ impl Workbench {
                         .id(("palette-layout", custom_idx))
                         .px(px(12.0))
                         .py(px(6.0))
+                        .rounded(px(metrics.control_radius))
                         .cursor(CursorStyle::PointingHand)
                         .bg(if self.palette_selected == custom_idx {
-                            hsla(t.palette_selected_bg)
+                            tokens.selected_bg
                         } else {
-                            hsla(t.palette_bg)
+                            tokens.surface_elevated
                         })
+                        .hover(|s| s.bg(tokens.hover_bg))
                         .text_size(px(13.0))
-                        .text_color(rgb(0x75beff))
+                        .text_color(tokens.accent)
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _e, w, cx| {
@@ -1592,13 +2027,19 @@ impl Workbench {
                             .px(px(12.0))
                             .py(px(6.0))
                             .cursor(CursorStyle::PointingHand)
+                            .rounded(px(metrics.control_radius))
                             .bg(if selected {
-                                hsla(t.palette_selected_bg)
+                                tokens.selected_bg
                             } else {
-                                hsla(t.palette_bg)
+                                tokens.surface_elevated
                             })
+                            .hover(|s| if selected { s } else { s.bg(tokens.hover_bg) })
                             .text_size(px(13.0))
-                            .text_color(hsla(t.editor_fg))
+                            .text_color(if selected {
+                                tokens.selected_fg
+                            } else {
+                                hsla(t.editor_fg)
+                            })
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _e, w, cx| {
@@ -1652,13 +2093,19 @@ impl Workbench {
                             .items_center()
                             .justify_between()
                             .cursor(CursorStyle::PointingHand)
+                            .rounded(px(metrics.control_radius))
                             .bg(if selected {
-                                hsla(t.palette_selected_bg)
+                                tokens.selected_bg
                             } else {
-                                hsla(t.palette_bg)
+                                tokens.surface_elevated
                             })
+                            .hover(|s| if selected { s } else { s.bg(tokens.hover_bg) })
                             .text_size(px(12.0))
-                            .text_color(hsla(t.editor_fg))
+                            .text_color(if selected {
+                                tokens.selected_fg
+                            } else {
+                                hsla(t.editor_fg)
+                            })
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _e, w, cx| {
@@ -1698,13 +2145,19 @@ impl Workbench {
                             .items_center()
                             .justify_between()
                             .cursor(CursorStyle::PointingHand)
+                            .rounded(px(metrics.control_radius))
                             .bg(if selected {
-                                hsla(t.palette_selected_bg)
+                                tokens.selected_bg
                             } else {
-                                hsla(t.palette_bg)
+                                tokens.surface_elevated
                             })
+                            .hover(|s| if selected { s } else { s.bg(tokens.hover_bg) })
                             .text_size(px(13.0))
-                            .text_color(hsla(t.editor_fg))
+                            .text_color(if selected {
+                                tokens.selected_fg
+                            } else {
+                                hsla(t.editor_fg)
+                            })
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _e, w, cx| {
@@ -1771,13 +2224,19 @@ impl Workbench {
                                     .items_center()
                                     .justify_between()
                                     .cursor(CursorStyle::PointingHand)
+                                    .rounded(px(metrics.control_radius))
                                     .bg(if selected {
-                                        hsla(t.palette_selected_bg)
+                                        tokens.selected_bg
                                     } else {
-                                        hsla(t.palette_bg)
+                                        tokens.surface_elevated
                                     })
+                                    .hover(|s| if selected { s } else { s.bg(tokens.hover_bg) })
                                     .text_size(px(13.0))
-                                    .text_color(hsla(t.editor_fg))
+                                    .text_color(if selected {
+                                        tokens.selected_fg
+                                    } else {
+                                        hsla(t.editor_fg)
+                                    })
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _e, _w, cx| {
@@ -1810,13 +2269,19 @@ impl Workbench {
                             .items_center()
                             .justify_between()
                             .cursor(CursorStyle::PointingHand)
+                            .rounded(px(metrics.control_radius))
                             .bg(if selected {
-                                hsla(t.palette_selected_bg)
+                                tokens.selected_bg
                             } else {
-                                hsla(t.palette_bg)
+                                tokens.surface_elevated
                             })
+                            .hover(|s| if selected { s } else { s.bg(tokens.hover_bg) })
                             .text_size(px(13.0))
-                            .text_color(hsla(t.editor_fg))
+                            .text_color(if selected {
+                                tokens.selected_fg
+                            } else {
+                                hsla(t.editor_fg)
+                            })
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _e, w, cx| {
@@ -1844,7 +2309,8 @@ impl Workbench {
             .py(px(6.0))
             .flex()
             .items_center()
-            .bg(hsla(t.palette_input_bg))
+            .rounded(px(metrics.control_radius))
+            .bg(tokens.input_bg)
             .text_size(px(13.0))
             .cursor(CursorStyle::IBeam);
         if !prefix.is_empty() && !self.palette_query.is_empty() {
@@ -1855,37 +2321,60 @@ impl Workbench {
                     .child(prefix),
             );
         }
-        input_row = input_row.child(
-            div()
-                .flex_1()
-                .overflow_hidden()
-                .child(self.palette_query.render_inline(
-                    true,
-                    placeholder,
-                    hsla(t.editor_fg),
-                    hsla(t.muted_fg),
-                    hsla(t.selection_bg),
-                    hsla(t.editor_fg),
-                )),
-        );
+        input_row = input_row.child(div().flex_1().overflow_hidden().child(
+            self.palette_query.render_inline(
+                true,
+                placeholder,
+                hsla(t.editor_fg),
+                hsla(t.muted_fg),
+                hsla(t.selection_bg),
+                hsla(t.editor_fg),
+            ),
+        ));
 
         div()
+            .id("palette-backdrop")
             .absolute()
-            .top(px(40.0))
+            .top(px(0.0))
             .left(px(0.0))
-            .right(px(0.0))
-            .flex()
-            .justify_center()
+            .size_full()
+            .bg(tokens.backdrop)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _e, w, cx| {
+                    cx.stop_propagation();
+                    this.close_palette(w, cx);
+                }),
+            )
             .child(
                 div()
-                    .w(px(560.0))
-                    .bg(hsla(t.palette_bg))
-                    .border_1()
-                    .border_color(hsla(t.palette_border))
+                    .absolute()
+                    .top(px(40.0))
+                    .left(px(0.0))
+                    .right(px(0.0))
                     .flex()
-                    .flex_col()
-                    .child(input_row)
-                    .child(list),
+                    .justify_center()
+                    .child(
+                        div()
+                            .id("palette-modal")
+                            .w(px(560.0))
+                            .bg(tokens.surface_elevated)
+                            .rounded(px(metrics.overlay_radius))
+                            .border_1()
+                            .border_color(tokens.border_strong)
+                            .shadow(crate::theme::overlay_shadow(tokens.is_light))
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|_this, _e, _w, cx| {
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(input_row)
+                            .child(list),
+                    ),
             )
     }
 }
