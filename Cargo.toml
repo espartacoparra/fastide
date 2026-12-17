@@ -40,3 +40,7 @@ debug = false
 lto = "thin"
 codegen-units = 1
 strip = true
+
+[patch.crates-io]
+# Local patch for the scrollback viewport arithmetic underflow in 0.15.2.
+vt100 = { path = "vendor/vt100" }

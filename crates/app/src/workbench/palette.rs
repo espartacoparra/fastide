@@ -13,6 +13,7 @@ use lsp_client::{server_key_for_language, CompletionItem, Diagnostic, Diagnostic
 use syntax::DocumentSymbol;
 use theme::Theme;
 
+use super::agents_panel::terminal_tab_slots;
 use super::expand_folder_query;
 use super::layout::{LayoutConfig, LayoutPreset};
 use super::text_input::TextInputOutcome;
@@ -524,13 +525,9 @@ impl Workbench {
 
     fn filtered_workspace_roots(&self) -> Vec<PathBuf> {
         let q = self.palette_query.as_str().trim().to_ascii_lowercase();
-        let Some(tree) = &self.file_tree else {
-            return Vec::new();
-        };
-        tree.roots()
-            .iter()
+        self.project_roots()
+            .into_iter()
             .filter(|r| q.is_empty() || r.to_string_lossy().to_ascii_lowercase().contains(&q))
-            .cloned()
             .collect()
     }
 
@@ -1061,6 +1058,12 @@ impl Workbench {
                     }
                     Some(PendingRootAction::OpenTerminal) | None => {
                         "Select project in which to open the terminal..."
+                    }
+                    Some(PendingRootAction::NewTerminal) => {
+                        "Select project in which to create the terminal..."
+                    }
+                    Some(PendingRootAction::LaunchTerminalAgent) => {
+                        "Select project in which to launch the terminal..."
                     }
                 },
             ),
@@ -1593,12 +1596,43 @@ impl Workbench {
             PaletteMode::PickProjectRoot => {
                 for (idx, root_path) in self.filtered_workspace_roots().into_iter().enumerate() {
                     let selected = idx == self.palette_selected;
-                    let name = root_path
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("workspace")
-                        .to_string();
-                    let full_str = root_path.display().to_string();
+                    let workspace = self
+                        .agent_manager
+                        .workspaces()
+                        .iter()
+                        .find(|ws| ws.cwd == root_path)
+                        .cloned();
+                    let name = workspace
+                        .as_ref()
+                        .map(|ws| ws.name.clone())
+                        .unwrap_or_else(|| {
+                            root_path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("workspace")
+                                .to_string()
+                        });
+                    let terminal_count = workspace
+                        .as_ref()
+                        .map(|ws| {
+                            terminal_tab_slots(
+                                &self.agent_terminals,
+                                self.agent_manager.agents(),
+                                Some(ws.id),
+                                self.terminals.len(),
+                            )
+                            .len()
+                        })
+                        .unwrap_or(0);
+                    let full_str = if terminal_count > 0 {
+                        format!(
+                            "{} · {terminal_count} terminal{}",
+                            root_path.display(),
+                            if terminal_count == 1 { "" } else { "s" }
+                        )
+                    } else {
+                        root_path.display().to_string()
+                    };
                     let target = root_path.clone();
                     list = list.child(
                         div()

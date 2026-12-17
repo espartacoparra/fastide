@@ -994,11 +994,16 @@ impl Workbench {
         staged: bool,
         is_commit: bool,
         contents: DiffFileContents,
+        scroll_to_first_change: bool,
         cx: &mut Context<Self>,
     ) -> GitDiffView {
         let editable = diff_is_editable(staged, is_commit, entry.code);
         let full_path = repo_root.join(&entry.path);
         let (left_kinds, right_kinds) = diff_line_highlights(&contents.unified_diff);
+        let left_first_change = left_kinds.keys().min().copied();
+        let right_first_change = right_kinds.keys().min().copied();
+        let left_scroll_line = left_first_change.or(right_first_change);
+        let right_scroll_line = right_first_change.or(left_first_change);
         let theme = self.theme.clone();
         let font_scale = self.editor_font_scale;
         let tab_size = self.settings.tab_size;
@@ -1043,6 +1048,15 @@ impl Workbench {
             ed.diff_line_kinds = right_kinds;
             ed
         });
+
+        if scroll_to_first_change {
+            if let Some(line) = left_scroll_line {
+                left_editor.update(cx, |ed, cx| ed.scroll_to_line(line, cx));
+            }
+            if let Some(line) = right_scroll_line {
+                right_editor.update(cx, |ed, cx| ed.scroll_to_line(line, cx));
+            }
+        }
 
         // Synchronize vertical scrolling between left and right diff panes.
         let left_sub = cx.observe(&left_editor, |wb, left, cx| {
@@ -1189,6 +1203,7 @@ impl Workbench {
                         staged,
                         false,
                         contents,
+                        true,
                         cx,
                     ));
                     cx.notify();
@@ -1283,6 +1298,7 @@ impl Workbench {
                     staged,
                     false,
                     contents,
+                    false,
                     cx,
                 ));
                 cx.notify();

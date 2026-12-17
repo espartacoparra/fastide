@@ -11,9 +11,13 @@ la linea escrita que igual lo ajuste pero que no le ponga numero al fracmento qu
 
 pendiente 
 
-hace falta poder darle secundario a los repos de git para que muestre multiples opciones, entre ellas no segir mapeando el repo
+cuando seleciono contenido en la terminal y hago scroll se deseleciona el contenido selecionado
 
-quiero que tengamos un menu en el cual podamos selecional entre variso tipos de layout, y que tambien permita armar uno personalizado organizando los modulo de la forma que prefieras 
+al input de rename le fatan los atajos de teclado 
 
-quiero que creemos varios temas basados en los temas mas populares 
+quiero que los disenos se aplique tambien al la barra superior para que le den un estilo diferantes 
+
+quiero que cuando selecione los diff de git que me muestre solo el codigo afectado y que si le doy click se ponga en modo edicion el ado actual
+
+que cuando se abra una terminal en el workspace de un proyecto se comparta con el mismo listado de terminales de los agentes
 

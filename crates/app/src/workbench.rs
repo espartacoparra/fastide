@@ -127,6 +127,8 @@ pub(super) enum PendingRootAction {
     CreateFile,
     CreateFolder,
     OpenTerminal,
+    NewTerminal,
+    LaunchTerminalAgent,
 }
 
 #[derive(Debug, Clone)]
@@ -1653,6 +1655,7 @@ impl Workbench {
                         false,
                         true,
                         contents,
+                        true,
                         cx,
                     ));
                     wb.diff_open = true;
@@ -2329,6 +2332,25 @@ impl Workbench {
         }
     }
 
+    /// Every open project: editor workspace roots plus agent workspaces that are not
+    /// already editor roots, deduplicated in display order.
+    pub(super) fn project_roots(&self) -> Vec<PathBuf> {
+        let mut roots: Vec<PathBuf> = Vec::new();
+        if let Some(tree) = &self.file_tree {
+            for root in tree.roots() {
+                if !roots.iter().any(|existing| existing == root) {
+                    roots.push(root.clone());
+                }
+            }
+        }
+        for workspace in self.agent_manager.workspaces() {
+            if !roots.iter().any(|existing| existing == &workspace.cwd) {
+                roots.push(workspace.cwd.clone());
+            }
+        }
+        roots
+    }
+
     pub(super) fn prompt_project_root(
         &mut self,
         action: PendingRootAction,
@@ -2339,7 +2361,7 @@ impl Workbench {
         self.open_palette(PaletteMode::PickProjectRoot, window, cx);
     }
 
-    fn execute_root_action(
+    pub(super) fn execute_root_action(
         &mut self,
         action: PendingRootAction,
         root: PathBuf,
@@ -2368,7 +2390,13 @@ impl Workbench {
                 );
             }
             PendingRootAction::OpenTerminal => {
-                self.spawn_terminal_in_dir(Some(&root), window, cx);
+                self.show_terminal_for_project(&root, window, cx);
+            }
+            PendingRootAction::NewTerminal => {
+                self.spawn_new_terminal_in_project(&root, window, cx);
+            }
+            PendingRootAction::LaunchTerminalAgent => {
+                self.launch_terminal_agent_in_project(&root, window, cx);
             }
         }
     }
@@ -2635,10 +2663,12 @@ impl Workbench {
                 MouseButton::Left,
                 cx.listener(move |this, _e, w, cx| {
                     this.explorer_context_menu = None;
+                    let mut rename_value = TextInputState::from_text(ren_name.clone());
+                    rename_value.select_all();
                     this.start_explorer_prompt(
                         ExplorerPrompt::Rename {
                             target: ren_p.clone(),
-                            value: TextInputState::from_text(ren_name.clone()),
+                            value: rename_value,
                         },
                         w,
                         cx,
@@ -3575,11 +3605,12 @@ impl Workbench {
         let t = &self.theme;
         let tokens = self.ui_tokens();
         let metrics = self.ui_metrics();
+        let look = topbar_look(self.ui_style, &tokens);
         let is_active = window.is_window_active();
         let is_maximized = window.is_maximized();
-        let bar_bg = tokens.chrome_bg;
+        let bar_bg = look.bg;
         let item_fg = if is_active {
-            tokens.fg_primary
+            look.fg
         } else {
             tokens.fg_secondary
         };
@@ -3623,28 +3654,74 @@ impl Workbench {
             .text_size(px(12.0))
             .text_color(item_fg)
             .border_b_1()
-            .border_color(if self.has_strong_chrome() {
-                tokens.accent
-            } else {
-                tokens.border_subtle
-            })
-            .child(
+            .border_color(look.border);
+        if look.border_thick {
+            bar = bar.border_b_2();
+        }
+
+        let logo = || img(Arc::clone(&self.app_logo)).w(px(18.0)).h(px(18.0));
+        let mut brand_inner = div().flex().items_center().gap(px(6.0));
+        if look.show_logo {
+            brand_inner = brand_inner.child(logo());
+        }
+        if !look.brand_label.is_empty() {
+            brand_inner = brand_inner.child(
                 div()
-                    .pl(px(10.0))
-                    .pr(px(6.0))
-                    .h_full()
+                    .text_size(px(11.5))
+                    .text_color(look.brand_fg)
+                    .child(look.brand_label),
+            );
+        }
+        let mut brand = div()
+            .pl(px(10.0))
+            .pr(px(6.0))
+            .h_full()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .window_control_area(WindowControlArea::Drag)
+            .on_mouse_down(MouseButton::Left, |e, window, _| {
+                if e.click_count >= 2 {
+                    window.zoom_window();
+                } else {
+                    window.start_window_move();
+                }
+            });
+        if look.traffic_dots {
+            brand = brand.child(
+                div()
                     .flex()
                     .items_center()
-                    .window_control_area(WindowControlArea::Drag)
-                    .on_mouse_down(MouseButton::Left, |e, window, _| {
-                        if e.click_count >= 2 {
-                            window.zoom_window();
-                        } else {
-                            window.start_window_move();
-                        }
-                    })
-                    .child(img(Arc::clone(&self.app_logo)).w(px(18.0)).h(px(18.0))),
+                    .gap(px(5.0))
+                    .children([0xff5f57u32, 0xfebc2e, 0x28c840].map(|c| {
+                        div()
+                            .w(px(9.0))
+                            .h(px(9.0))
+                            .rounded(px(5.0))
+                            .bg(rgb(c))
+                    })),
             );
+        }
+        if let Some(bg) = look.brand_bg {
+            brand = brand.child(
+                div()
+                    .h(px(22.0))
+                    .px(px(8.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .rounded(px(if look.menu_radius > 8.0 {
+                        metrics.control_radius
+                    } else {
+                        look.menu_radius
+                    }))
+                    .bg(bg)
+                    .child(brand_inner),
+            );
+        } else {
+            brand = brand.child(brand_inner);
+        }
+        bar = bar.child(brand);
 
         for id in MenuId::ALL {
             let active = self.active_menu == Some(id);
@@ -3652,9 +3729,9 @@ impl Workbench {
                 .id((id.label(), usize::MAX))
                 .relative()
                 .h(px(24.0))
-                .px(px(8.0))
+                .px(px(look.menu_pad_x))
                 .mx(px(1.0))
-                .rounded(px(4.0))
+                .rounded(px(look.menu_radius))
                 .flex()
                 .items_center()
                 .cursor(CursorStyle::PointingHand)
@@ -3722,12 +3799,12 @@ impl Workbench {
                         .items_center()
                         .justify_center()
                         .gap(px(8.0))
-                        .rounded(px(metrics.control_radius))
-                        .bg(tokens.input_bg)
+                        .rounded(px(look.menu_radius.max(metrics.control_radius)))
+                        .bg(look.command_bg)
                         .border_1()
-                        .border_color(tokens.border_subtle)
+                        .border_color(look.command_border)
                         .text_size(px(12.0))
-                        .text_color(title_fg)
+                        .text_color(if is_active { look.command_fg } else { title_fg })
                         .cursor(CursorStyle::PointingHand)
                         .hover(move |s| s.border_color(tokens.border_strong))
                         .on_mouse_down(
@@ -3750,15 +3827,17 @@ impl Workbench {
                                 .flex_shrink_0()
                                 .px(px(5.0))
                                 .rounded(px(3.0))
-                                .bg(tokens.surface_elevated)
+                                .bg(look.kbd_bg)
                                 .border_1()
-                                .border_color(tokens.border_subtle)
+                                .border_color(look.command_border)
                                 .text_size(px(10.0))
-                                .text_color(tokens.fg_primary)
+                                .text_color(look.command_fg)
                                 .child("Ctrl+P"),
                         ),
                 ),
         );
+
+        bar = bar.child(self.render_topbar_live_info(&look, cx));
 
         match &self.update_status {
             UpdateStatus::Available(info) => {
@@ -3878,6 +3957,41 @@ impl Workbench {
                     )
                     .child(icons::icon(icons::CHROME_CLOSE, 14.0)),
             );
+
+        if look.cyber_stripe {
+            bar = bar.child(
+                div()
+                    .absolute()
+                    .left(px(0.0))
+                    .bottom(px(0.0))
+                    .w(px(220.0))
+                    .h(px(2.0))
+                    .flex()
+                    .flex_row()
+                    .child(div().flex_1().h_full().bg(tokens.accent))
+                    .child(div().flex_1().h_full().bg(tokens.danger))
+                    .child(div().flex_1().h_full().bg(tokens.canvas_bg)),
+            );
+        }
+        if look.hazard_stripe {
+            bar = bar.child(
+                div()
+                    .absolute()
+                    .left(px(0.0))
+                    .bottom(px(0.0))
+                    .w_full()
+                    .h(px(2.0))
+                    .flex()
+                    .flex_row()
+                    .children((0..64).map(move |i| {
+                        div().flex_1().h_full().bg(if i % 2 == 0 {
+                            tokens.accent
+                        } else {
+                            tokens.canvas_bg
+                        })
+                    })),
+            );
+        }
 
         bar
     }
@@ -4701,11 +4815,10 @@ impl Workbench {
                                     .and_then(|s| s.to_str())
                                     .unwrap_or_default()
                                     .to_string();
+                                let mut value = TextInputState::from_text(current);
+                                value.select_all();
                                 this.start_explorer_prompt(
-                                    ExplorerPrompt::Rename {
-                                        target,
-                                        value: TextInputState::from_text(current),
-                                    },
+                                    ExplorerPrompt::Rename { target, value },
                                     w,
                                     cx,
                                 );
@@ -5641,6 +5754,163 @@ impl Workbench {
             }))
     }
 
+    /// Live project telemetry in the titlebar: branch and pending changes, LSP diagnostics,
+    /// live agents/terminals, and the active theme mode. Styled to match each UI style.
+    fn render_topbar_live_info(
+        &self,
+        look: &TopBarLook,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let tokens = self.ui_tokens();
+        let metrics = self.ui_metrics();
+
+        let status_repo = self
+            .tabs
+            .get(self.active_tab)
+            .and_then(|e| e.read(cx).file_path().cloned())
+            .and_then(|p| self.git_repo_index_for_path(&p))
+            .and_then(|idx| self.git_repos.get(idx))
+            .or_else(|| self.git_repos.get(self.active_git_repo))
+            .or_else(|| self.git_repos.first());
+
+        let (branch, changes) = match status_repo {
+            Some(repo) if !repo.status.branch.is_empty() => (
+                repo.status.branch.clone(),
+                repo.status.staged.len() + repo.status.unstaged.len(),
+            ),
+            _ => ("no-git".to_string(), 0),
+        };
+
+        let (mut errors, mut warnings) = (0usize, 0usize);
+        for client in self.lsp_clients.values() {
+            let (e, w) = client.total_counts();
+            errors += e;
+            warnings += w;
+        }
+
+        let agents = self
+            .agent_manager
+            .agents()
+            .iter()
+            .filter(|agent| {
+                self.agent_terminals
+                    .get(&agent.id)
+                    .is_some_and(|slot| *slot < self.terminals.len())
+            })
+            .count();
+        let terminals = self.terminals.len();
+        let mode = if tokens.is_light { "Light" } else { "Dark" };
+
+        let themed = matches!(
+            self.ui_style,
+            UiStyle::CyberpunkNetrunner
+                | UiStyle::GhostInTheShell
+                | UiStyle::MarathonRunner
+                | UiStyle::FalloutPipBoy
+                | UiStyle::EvangelionNerv
+                | UiStyle::OrbitalFuture
+        );
+
+        let mut items: Vec<(Option<&'static str>, String, gpui::Hsla)> = Vec::new();
+        if themed {
+            let upper = branch.to_ascii_uppercase();
+            let branch_text = match self.ui_style {
+                UiStyle::CyberpunkNetrunner => format!("BRANCH::{upper}"),
+                UiStyle::GhostInTheShell => format!("NET::{upper}"),
+                UiStyle::MarathonRunner => format!("RUN::{upper}"),
+                UiStyle::FalloutPipBoy => format!("BRANCH:{upper}"),
+                UiStyle::EvangelionNerv => format!("MAGI::{upper}"),
+                UiStyle::OrbitalFuture => format!("ORBIT::{upper}"),
+                _ => upper,
+            };
+            items.push((None, branch_text, look.fg));
+            if changes > 0 {
+                items.push((None, format!("Δ{changes}"), look.fg));
+            }
+            items.push((None, format!("ERR:{errors}"), if errors > 0 { tokens.danger } else { look.fg }));
+            items.push((None, format!("WARN:{warnings}"), if warnings > 0 { tokens.warning } else { look.fg }));
+            if agents > 0 {
+                items.push((None, format!("AGENT:{agents}"), look.fg));
+            }
+            if terminals > 0 {
+                items.push((None, format!("TERM:{terminals}"), look.fg));
+            }
+            let mode_text = match self.ui_style {
+                UiStyle::CyberpunkNetrunner => format!("MODE::{}", mode.to_ascii_uppercase()),
+                UiStyle::GhostInTheShell => format!("MODE::{}", mode.to_ascii_uppercase()),
+                UiStyle::MarathonRunner => format!("DISPLAY:{}", mode.to_ascii_uppercase()),
+                UiStyle::FalloutPipBoy => format!("CRT:{mode}"),
+                UiStyle::EvangelionNerv => format!("SYNC:{}", mode.to_ascii_uppercase()),
+                UiStyle::OrbitalFuture => format!("MODE·{mode}"),
+                _ => mode.to_string(),
+            };
+            items.push((None, mode_text, look.command_fg));
+        } else {
+            let branch_text = if changes > 0 {
+                format!("{branch} · {changes}")
+            } else {
+                branch
+            };
+            items.push((Some(icons::GIT_BRANCH), branch_text, look.fg));
+            items.push((
+                Some(icons::ERROR),
+                errors.to_string(),
+                if errors > 0 { tokens.danger } else { look.fg },
+            ));
+            items.push((
+                Some(icons::WARNING),
+                warnings.to_string(),
+                if warnings > 0 { tokens.warning } else { look.fg },
+            ));
+            if agents > 0 {
+                items.push((Some(icons::AGENTS), agents.to_string(), look.fg));
+            }
+            if terminals > 0 {
+                items.push((Some(icons::TERMINAL), terminals.to_string(), look.fg));
+            }
+            items.push((None, mode.to_string(), look.command_fg));
+        }
+
+        let radius = if themed {
+            look.menu_radius
+        } else {
+            metrics.control_radius
+        };
+
+        let mut strip = div()
+            .id("titlebar-live-info")
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .mr(px(6.0))
+            .flex_shrink_0()
+            .h(px(22.0))
+            .overflow_hidden();
+
+        for (idx, (icon, text, color)) in items.into_iter().enumerate() {
+            let mut pill = div()
+                .id(("titlebar-info-item", idx))
+                .h(px(20.0))
+                .px(px(if themed { 5.0 } else { 6.0 }))
+                .rounded(px(radius.max(0.0)))
+                .flex()
+                .items_center()
+                .gap(px(3.0))
+                .text_size(px(10.5))
+                .text_color(color)
+                .bg(look.command_bg)
+                .border_1()
+                .border_color(look.command_border);
+            if let Some(icon) = icon {
+                pill = pill.child(icons::icon(icon, 11.0));
+            }
+            pill = pill.child(text);
+            strip = strip.child(pill);
+        }
+
+        strip
+    }
+
     /// Clickable UI Style badge in the titlebar; opens the style picker.
     fn render_titlebar_ui_style_badge(&self, cx: &Context<Self>) -> impl IntoElement {
         let tokens = self.ui_tokens();
@@ -6204,6 +6474,223 @@ fn resize_handle(
         (hit.h(px(thickness)).w_full(), div().h(px(1.0)).w_full())
     };
     hit.child(line.bg(hairline).group_hover(id, move |s| s.bg(accent)))
+}
+
+/// Per-style top menu/title bar appearance. Each UI style gets a distinct
+/// header treatment inspired by its design reference.
+#[derive(Clone, Copy)]
+struct TopBarLook {
+    bg: gpui::Hsla,
+    fg: gpui::Hsla,
+    border: gpui::Hsla,
+    border_thick: bool,
+    menu_radius: f32,
+    menu_pad_x: f32,
+    brand_label: &'static str,
+    brand_bg: Option<gpui::Hsla>,
+    brand_fg: gpui::Hsla,
+    show_logo: bool,
+    traffic_dots: bool,
+    command_bg: gpui::Hsla,
+    command_border: gpui::Hsla,
+    command_fg: gpui::Hsla,
+    kbd_bg: gpui::Hsla,
+    cyber_stripe: bool,
+    hazard_stripe: bool,
+}
+
+fn topbar_look(style: UiStyle, tokens: &UiTokens) -> TopBarLook {
+    let base = TopBarLook {
+        bg: tokens.chrome_bg,
+        fg: tokens.fg_primary,
+        border: tokens.border_subtle,
+        border_thick: false,
+        menu_radius: 4.0,
+        menu_pad_x: 8.0,
+        brand_label: "fastIde",
+        brand_bg: None,
+        brand_fg: tokens.fg_primary,
+        show_logo: true,
+        traffic_dots: false,
+        command_bg: tokens.input_bg,
+        command_border: tokens.border_subtle,
+        command_fg: tokens.fg_secondary,
+        kbd_bg: tokens.surface_elevated,
+        cyber_stripe: false,
+        hazard_stripe: false,
+    };
+    match style {
+        UiStyle::LayeredAtelier => base,
+        UiStyle::FloatingPanes => TopBarLook {
+            bg: tokens.canvas_bg,
+            border: tokens.canvas_bg,
+            menu_radius: 12.0,
+            brand_bg: Some(tokens.surface_elevated),
+            brand_fg: tokens.fg_primary,
+            command_bg: tokens.surface_elevated,
+            command_border: tokens.border_subtle,
+            command_fg: tokens.fg_secondary,
+            ..base
+        },
+        UiStyle::QuietFocus => TopBarLook {
+            bg: tokens.editor_bg,
+            fg: tokens.fg_secondary,
+            border: tokens.border_subtle,
+            menu_radius: 3.0,
+            brand_label: "",
+            show_logo: false,
+            command_bg: tokens.editor_bg,
+            command_border: tokens.border_subtle,
+            command_fg: tokens.fg_muted,
+            kbd_bg: tokens.editor_bg,
+            ..base
+        },
+        UiStyle::FrostStudio => TopBarLook {
+            bg: tokens.chrome_bg,
+            border: tokens.border_subtle,
+            menu_radius: 10.0,
+            brand_bg: Some(tokens.surface_elevated),
+            brand_fg: tokens.fg_primary,
+            traffic_dots: true,
+            command_bg: tokens.surface_elevated,
+            command_border: tokens.border_subtle,
+            command_fg: tokens.fg_secondary,
+            ..base
+        },
+        UiStyle::AgenticDeck => TopBarLook {
+            bg: tokens.surface_elevated,
+            border: tokens.border_subtle,
+            menu_radius: 12.0,
+            brand_bg: Some(tokens.accent),
+            brand_fg: tokens.accent_fg,
+            command_bg: tokens.input_bg,
+            command_border: tokens.accent,
+            command_fg: tokens.fg_primary,
+            ..base
+        },
+        UiStyle::CommandFirst => TopBarLook {
+            bg: tokens.surface_elevated,
+            border: tokens.border_strong,
+            menu_radius: 12.0,
+            brand_bg: None,
+            brand_fg: tokens.accent,
+            command_bg: tokens.input_bg,
+            command_border: tokens.accent,
+            command_fg: tokens.fg_primary,
+            kbd_bg: tokens.surface_elevated,
+            ..base
+        },
+        UiStyle::TwinTower => TopBarLook {
+            bg: tokens.chrome_bg,
+            border: tokens.border_subtle,
+            menu_radius: 12.0,
+            brand_bg: Some(tokens.input_bg),
+            brand_fg: tokens.fg_primary,
+            command_bg: tokens.input_bg,
+            command_border: tokens.border_subtle,
+            ..base
+        },
+        UiStyle::ModularStudio => TopBarLook {
+            bg: tokens.surface_elevated,
+            border: tokens.border_subtle,
+            menu_radius: 10.0,
+            brand_bg: Some(tokens.accent),
+            brand_fg: tokens.accent_fg,
+            brand_label: "fastIde · Studio",
+            command_bg: tokens.input_bg,
+            command_border: tokens.accent.alpha(0.5),
+            command_fg: tokens.fg_primary,
+            kbd_bg: tokens.surface_elevated,
+            ..base
+        },
+        UiStyle::CyberpunkNetrunner => TopBarLook {
+            bg: tokens.chrome_bg,
+            border: tokens.border_strong,
+            menu_radius: 0.0,
+            brand_label: "FASTIDE // 2077",
+            brand_fg: tokens.accent,
+            show_logo: false,
+            command_bg: tokens.input_bg,
+            command_border: tokens.accent,
+            command_fg: tokens.accent,
+            kbd_bg: tokens.canvas_bg,
+            cyber_stripe: true,
+            ..base
+        },
+        UiStyle::OrbitalFuture => TopBarLook {
+            bg: tokens.surface_elevated,
+            border: tokens.accent.alpha(0.5),
+            menu_radius: 10.0,
+            brand_bg: Some(tokens.canvas_bg),
+            brand_fg: tokens.accent,
+            brand_label: "fastIde · Orbital",
+            command_bg: tokens.input_bg,
+            command_border: tokens.accent,
+            command_fg: tokens.fg_primary,
+            kbd_bg: tokens.canvas_bg,
+            ..base
+        },
+        UiStyle::GhostInTheShell => TopBarLook {
+            bg: tokens.chrome_bg,
+            border: tokens.accent.alpha(0.45),
+            menu_radius: 0.0,
+            brand_label: "SEC-9 // FASTIDE_NET",
+            brand_fg: tokens.accent,
+            show_logo: false,
+            command_bg: tokens.input_bg,
+            command_border: tokens.accent,
+            command_fg: tokens.accent,
+            kbd_bg: tokens.canvas_bg,
+            ..base
+        },
+        UiStyle::MarathonRunner => TopBarLook {
+            bg: tokens.canvas_bg,
+            fg: tokens.fg_primary,
+            border: tokens.border_strong,
+            border_thick: true,
+            menu_radius: 0.0,
+            menu_pad_x: 10.0,
+            brand_bg: Some(tokens.accent),
+            brand_fg: tokens.accent_fg,
+            brand_label: "FASTIDE // RUN",
+            show_logo: false,
+            command_bg: tokens.canvas_bg,
+            command_border: tokens.fg_primary,
+            command_fg: tokens.fg_primary,
+            kbd_bg: tokens.surface_elevated,
+            ..base
+        },
+        UiStyle::FalloutPipBoy => TopBarLook {
+            bg: tokens.chrome_bg,
+            border: tokens.accent,
+            border_thick: true,
+            menu_radius: 0.0,
+            brand_label: "ROBCO // FASTIDE",
+            brand_fg: tokens.accent,
+            show_logo: false,
+            command_bg: tokens.input_bg,
+            command_border: tokens.accent,
+            command_fg: tokens.accent,
+            kbd_bg: tokens.canvas_bg,
+            ..base
+        },
+        UiStyle::EvangelionNerv => TopBarLook {
+            bg: tokens.chrome_bg,
+            border: tokens.accent,
+            border_thick: true,
+            menu_radius: 0.0,
+            brand_bg: Some(tokens.accent),
+            brand_fg: tokens.accent_fg,
+            brand_label: "NERV // MAGI",
+            show_logo: false,
+            command_bg: tokens.input_bg,
+            command_border: tokens.accent,
+            command_fg: tokens.accent,
+            kbd_bg: tokens.canvas_bg,
+            hazard_stripe: true,
+            ..base
+        },
+    }
 }
 
 /// Per-tab colors and borders for one `TabStyle`.

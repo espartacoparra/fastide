@@ -22,6 +22,8 @@ pub const GUTTER_PAD_RIGHT_PX: f32 = 14.0;
 pub const TEXT_PAD_LEFT_PX: f32 = 10.0;
 pub const TOP_PADDING_PX: f32 = 6.0;
 const SCROLLBAR_WIDTH_PX: f32 = 10.0;
+pub const HORIZONTAL_SCROLLBAR_HEIGHT_PX: f32 = 8.0;
+pub const MIN_HORIZONTAL_THUMB_WIDTH_PX: f32 = 36.0;
 const CARET_WIDTH_PX: f32 = 2.0;
 
 #[derive(Clone)]
@@ -39,6 +41,7 @@ pub struct EditorLayout {
     pub text_origin_x: Pixels,
     pub line_height: Pixels,
     pub total_lines: usize,
+    pub content_width: Pixels,
     pub visible_lines: Vec<VisibleLine>,
 }
 
@@ -104,6 +107,7 @@ pub struct PrepaintState {
     blame_inline: Option<(usize, ShapedLine)>,
     error_lens_enabled: bool,
     scroll_y: Pixels,
+    scroll_x: Pixels,
     is_focused: bool,
 }
 
@@ -343,6 +347,7 @@ impl Element for EditorElement {
 
         let mut visible_lines = Vec::with_capacity(raw_lines.len());
         let mut gutter_lines = Vec::with_capacity(raw_lines.len());
+        let mut content_width = px(0.0);
         let mut diag_inline: HashMap<usize, (DiagnosticSeverity, ShapedLine)> = HashMap::new();
         let inline_font_size = px(FONT_SIZE_PX * font_scale * 0.90);
         let blame_inline = blame_text.map(|msg| {
@@ -453,6 +458,9 @@ impl Element for EditorElement {
                     window
                         .text_system()
                         .shape_line(chunk_text, font_size, &chunk_runs, None);
+                content_width = content_width.max(
+                    shaped.width() + px(TEXT_PAD_LEFT_PX + 16.0),
+                );
 
                 visible_lines.push(VisibleLine {
                     line_index: line_idx,
@@ -491,6 +499,7 @@ impl Element for EditorElement {
             text_origin_x,
             line_height,
             total_lines,
+            content_width,
             visible_lines,
         };
 
@@ -510,6 +519,7 @@ impl Element for EditorElement {
             blame_inline,
             error_lens_enabled,
             scroll_y,
+            scroll_x,
             is_focused,
         }
     }
@@ -769,6 +779,29 @@ impl Element for EditorElement {
                 size(px(SCROLLBAR_WIDTH_PX), thumb_height),
             );
             window.paint_quad(fill(thumb_bounds, hsla(theme.scrollbar_thumb)));
+        }
+
+        // Horizontal scrollbar track and thumb (non-wrapped long lines).
+        let viewport_width = (bounds.size.width - gutter_width).max(px(0.0));
+        let total_content_width = layout.content_width.max(viewport_width);
+        if total_content_width > viewport_width + px(1.0)
+            && viewport_width > px(0.0)
+            && bounds.size.height > px(HORIZONTAL_SCROLLBAR_HEIGHT_PX)
+        {
+            let track_height = px(HORIZONTAL_SCROLLBAR_HEIGHT_PX);
+            let track_x = bounds.origin.x + gutter_width;
+            let track_y = bounds.origin.y + bounds.size.height - track_height;
+            let track = Bounds::new(point(track_x, track_y), size(viewport_width, track_height));
+            let track_color = hsla(theme.scrollbar_thumb).opacity(0.22);
+            window.paint_quad(fill(track, track_color));
+            let thumb_width = (viewport_width * (viewport_width / total_content_width))
+                .max(px(MIN_HORIZONTAL_THUMB_WIDTH_PX))
+                .min(viewport_width);
+            let max_scroll = (total_content_width - viewport_width).max(px(1.0));
+            let scroll_frac = (prepaint.scroll_x / max_scroll).clamp(0.0, 1.0);
+            let thumb_x = track_x + (viewport_width - thumb_width) * scroll_frac;
+            let thumb = Bounds::new(point(thumb_x, track_y), size(thumb_width, track_height));
+            window.paint_quad(fill(thumb, hsla(theme.scrollbar_thumb)));
         }
 
         let _ = &prepaint.diag_lines;

@@ -16,6 +16,8 @@ pub(super) struct TextInputState {
     pub text: String,
     pub cursor: usize,
     pub selection_anchor: Option<usize>,
+    undo_stack: Vec<(String, usize)>,
+    redo_stack: Vec<(String, usize)>,
 }
 
 impl TextInputState {
@@ -30,6 +32,8 @@ impl TextInputState {
             text,
             cursor,
             selection_anchor: None,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
         }
     }
 
@@ -37,6 +41,8 @@ impl TextInputState {
         self.text = value.into();
         self.cursor = self.text.len();
         self.selection_anchor = None;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
     }
 
     pub(super) fn as_str(&self) -> &str {
@@ -48,10 +54,50 @@ impl TextInputState {
     }
 
     pub(super) fn clear(&mut self) {
+        if !self.text.is_empty() {
+            self.record_undo();
+        }
         self.text.clear();
         self.text.shrink_to_fit();
         self.cursor = 0;
         self.selection_anchor = None;
+    }
+
+    fn snapshot(&self) -> (String, usize) {
+        (self.text.clone(), self.cursor)
+    }
+
+    fn record_undo(&mut self) {
+        const MAX_UNDO: usize = 100;
+        self.undo_stack.push(self.snapshot());
+        if self.undo_stack.len() > MAX_UNDO {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
+
+    pub(super) fn undo(&mut self) -> bool {
+        let Some((text, cursor)) = self.undo_stack.pop() else {
+            return false;
+        };
+        let current = self.snapshot();
+        self.redo_stack.push(current);
+        self.text = text;
+        self.cursor = self.clamp_boundary(cursor);
+        self.selection_anchor = None;
+        true
+    }
+
+    pub(super) fn redo(&mut self) -> bool {
+        let Some((text, cursor)) = self.redo_stack.pop() else {
+            return false;
+        };
+        let current = self.snapshot();
+        self.undo_stack.push(current);
+        self.text = text;
+        self.cursor = self.clamp_boundary(cursor);
+        self.selection_anchor = None;
+        true
     }
 
     pub(super) fn selection_range(&self) -> Option<(usize, usize)> {
@@ -85,6 +131,9 @@ impl TextInputState {
     }
 
     pub(super) fn insert_str(&mut self, s: &str) {
+        if !s.is_empty() || self.selection_range().is_some() {
+            self.record_undo();
+        }
         self.delete_selection();
         let pos = self.clamp_boundary(self.cursor);
         self.text.insert_str(pos, s);
@@ -93,13 +142,15 @@ impl TextInputState {
     }
 
     pub(super) fn backspace(&mut self) -> bool {
-        if self.delete_selection() {
-            return true;
+        if self.selection_range().is_some() {
+            self.record_undo();
+            return self.delete_selection();
         }
         let pos = self.clamp_boundary(self.cursor);
         if pos == 0 {
             return false;
         }
+        self.record_undo();
         let prev = self.prev_char_boundary(pos);
         self.text.replace_range(prev..pos, "");
         self.cursor = prev;
@@ -107,13 +158,15 @@ impl TextInputState {
     }
 
     pub(super) fn delete(&mut self) -> bool {
-        if self.delete_selection() {
-            return true;
+        if self.selection_range().is_some() {
+            self.record_undo();
+            return self.delete_selection();
         }
         let pos = self.clamp_boundary(self.cursor);
         if pos >= self.text.len() {
             return false;
         }
+        self.record_undo();
         let next = self.next_char_boundary(pos);
         self.text.replace_range(pos..next, "");
         self.cursor = pos;
@@ -121,13 +174,15 @@ impl TextInputState {
     }
 
     pub(super) fn delete_word_left(&mut self) -> bool {
-        if self.delete_selection() {
-            return true;
+        if self.selection_range().is_some() {
+            self.record_undo();
+            return self.delete_selection();
         }
         let pos = self.clamp_boundary(self.cursor);
         if pos == 0 {
             return false;
         }
+        self.record_undo();
         let prev = self.word_boundary_left(pos);
         self.text.replace_range(prev..pos, "");
         self.cursor = prev;
@@ -135,13 +190,15 @@ impl TextInputState {
     }
 
     pub(super) fn delete_word_right(&mut self) -> bool {
-        if self.delete_selection() {
-            return true;
+        if self.selection_range().is_some() {
+            self.record_undo();
+            return self.delete_selection();
         }
         let pos = self.clamp_boundary(self.cursor);
         if pos >= self.text.len() {
             return false;
         }
+        self.record_undo();
         let next = self.word_boundary_right(pos);
         self.text.replace_range(pos..next, "");
         self.cursor = pos;
@@ -213,6 +270,7 @@ impl TextInputState {
         if !self.copy_selected(cx) {
             return false;
         }
+        self.record_undo();
         self.delete_selection()
     }
 
@@ -280,6 +338,33 @@ impl TextInputState {
                         TextInputOutcome::Handled
                     };
                 }
+                "w" => {
+                    return if self.delete_word_left() {
+                        TextInputOutcome::Changed
+                    } else {
+                        TextInputOutcome::Handled
+                    };
+                }
+                "z" | "y" => {
+                    let changed = if key.eq_ignore_ascii_case("y") || shift {
+                        self.redo()
+                    } else {
+                        self.undo()
+                    };
+                    return if changed {
+                        TextInputOutcome::Changed
+                    } else {
+                        TextInputOutcome::Handled
+                    };
+                }
+                "home" => {
+                    self.move_home(shift);
+                    return TextInputOutcome::Handled;
+                }
+                "end" => {
+                    self.move_end(shift);
+                    return TextInputOutcome::Handled;
+                }
                 "left" => {
                     self.move_word_left(shift);
                     return TextInputOutcome::Handled;
@@ -307,6 +392,20 @@ impl TextInputState {
         }
 
         if alt {
+            if key.eq_ignore_ascii_case("backspace") {
+                return if self.delete_word_left() {
+                    TextInputOutcome::Changed
+                } else {
+                    TextInputOutcome::Handled
+                };
+            }
+            if key.eq_ignore_ascii_case("delete") {
+                return if self.delete_word_right() {
+                    TextInputOutcome::Changed
+                } else {
+                    TextInputOutcome::Handled
+                };
+            }
             return TextInputOutcome::Ignored;
         }
 
@@ -595,5 +694,31 @@ mod tests {
     #[test]
     fn single_line_paste_sanitizes_newlines() {
         assert_eq!(sanitize_single_line_paste("foo\r\nbar\nbaz"), "foobarbaz");
+    }
+
+    #[test]
+    fn undo_and_redo_restore_text_and_cursor() {
+        let mut input = TextInputState::new();
+        input.insert_str("hello");
+        input.insert_str(" world");
+        assert_eq!(input.as_str(), "hello world");
+
+        assert!(input.undo());
+        assert_eq!(input.as_str(), "hello");
+        assert_eq!(input.cursor, 5);
+        assert!(input.undo());
+        assert_eq!(input.as_str(), "");
+        assert!(!input.undo());
+
+        assert!(input.redo());
+        assert_eq!(input.as_str(), "hello");
+        assert!(input.redo());
+        assert_eq!(input.as_str(), "hello world");
+        assert!(!input.redo());
+
+        input.backspace();
+        assert_eq!(input.as_str(), "hello worl");
+        assert!(input.undo());
+        assert_eq!(input.as_str(), "hello world");
     }
 }

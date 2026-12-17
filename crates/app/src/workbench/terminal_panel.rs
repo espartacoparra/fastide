@@ -20,8 +20,9 @@ use workspace::{AgentHarness, AgentSessionMeta, AgentStatus};
 
 use super::agents_panel::{
     shift_agent_terminals_after_removal, status_mark, terminal_tab_slots, truncate_middle,
+    workspace_display_name,
 };
-use super::{InputFocus, Workbench, ACTIVITY_BAR_WIDTH};
+use super::{InputFocus, PendingRootAction, Workbench, ACTIVITY_BAR_WIDTH};
 use crate::editor::EditorView;
 use crate::icons;
 use crate::theme::{hsla, UiStyle};
@@ -207,21 +208,34 @@ impl Element for TerminalElement {
 
         if let Some(sel) = self.selection {
             let ((start_row, start_col), (end_row, end_col)) = sel.ordered();
-            let max_row = rows.saturating_sub(1);
-            let max_col = cols.saturating_sub(1);
-            let r0 = start_row.min(max_row);
-            let r1 = end_row.min(max_row);
-            for r in r0..=r1 {
-                let c0 = if r == r0 { start_col.min(max_col) } else { 0 };
-                let c1 = if r == r1 { end_col.min(max_col) } else { max_col };
-                if c0 <= c1 {
-                    let x = bounds.origin.x + px(c0 as f32 * cell_w);
-                    let y = bounds.origin.y + px(r as f32 * cell_h);
-                    let w = px((c1 - c0 + 1) as f32 * cell_w);
-                    bg_quads.push((
-                        Bounds::new(point(x, y), size(w, px(cell_h))),
-                        self.selection_bg,
-                    ));
+            let top = self.screen.viewport_top as isize;
+            let start_v = start_row as isize - top;
+            let end_v = end_row as isize - top;
+            let max_col = cols.saturating_sub(1).min(0xffff) as u16;
+            let r0 = start_v.max(0);
+            let r1 = end_v.min(rows as isize - 1);
+            if r0 <= r1 {
+                for r in r0..=r1 {
+                    let abs_row = (r + top) as u16;
+                    let c0 = if abs_row == start_row {
+                        start_col.min(max_col)
+                    } else {
+                        0
+                    };
+                    let c1 = if abs_row == end_row {
+                        end_col.min(max_col)
+                    } else {
+                        max_col
+                    };
+                    if c0 <= c1 {
+                        let x = bounds.origin.x + px(c0 as f32 * cell_w);
+                        let y = bounds.origin.y + px(r as f32 * cell_h);
+                        let w = px((c1 - c0 + 1) as f32 * cell_w);
+                        bg_quads.push((
+                            Bounds::new(point(x, y), size(w, px(cell_h))),
+                            self.selection_bg,
+                        ));
+                    }
                 }
             }
         }
@@ -462,6 +476,13 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Within a project workspace, a new terminal joins the workspace's shared
+        // agent/terminal tab list instead of becoming an invisible standalone slot.
+        if self.spawn_workspace_shell_terminal(cwd, window, cx) {
+            self.terminal_open = true;
+            self.focus_terminal(window, cx);
+            return;
+        }
         let (rows, cols) = self.terminal_grid(window);
         match TerminalSession::spawn(cwd, rows, cols) {
             Ok(session) => {
@@ -477,23 +498,138 @@ impl Workbench {
         self.focus_terminal(window, cx);
     }
 
-    pub(super) fn spawn_terminal_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.file_tree.as_ref().is_some_and(|t| t.roots().len() > 1) {
-            self.prompt_project_root(super::PendingRootAction::OpenTerminal, window, cx);
-            return;
-        }
-        let cwd = self.workspace_dir().map(std::path::Path::to_path_buf);
-        self.spawn_terminal_in_dir(cwd.as_deref(), window, cx);
+    /// Agent workspace that owns `root` (exact match preferred, otherwise the deepest
+    /// containing workspace). Used to route a chosen project to its shared terminal list.
+    fn workspace_for_project(&self, root: &std::path::Path) -> Option<u64> {
+        self.agent_manager
+            .workspaces()
+            .iter()
+            .filter(|ws| root == ws.cwd || root.starts_with(&ws.cwd))
+            .max_by_key(|ws| ws.cwd.as_os_str().len())
+            .map(|ws| ws.id)
     }
 
-    /// `+` in the terminal header: opens a Terminal inside the active agent workspace, or a plain
+    fn ensure_project_workspace(&mut self, root: &std::path::Path) -> u64 {
+        if let Some(id) = self.workspace_for_project(root) {
+            return id;
+        }
+        self.agent_manager
+            .ensure_workspace(workspace_display_name(root), root.to_path_buf())
+    }
+
+    fn activate_project_workspace(&mut self, root: &std::path::Path, cx: &mut Context<Self>) -> u64 {
+        let id = self.ensure_project_workspace(root);
+        self.select_agent_workspace(id, cx);
+        id
+    }
+
+    /// Opens the terminal panel for `root`, showing its existing agents/terminals when the
+    /// workspace already has live sessions, or creating a shell when it does not.
+    pub(super) fn show_terminal_for_project(
+        &mut self,
+        root: &std::path::Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let workspace_id = self.activate_project_workspace(root, cx);
+        let live_slots = terminal_tab_slots(
+            &self.agent_terminals,
+            self.agent_manager.agents(),
+            Some(workspace_id),
+            self.terminals.len(),
+        );
+        if live_slots.is_empty() {
+            self.spawn_new_terminal_in_project(root, window, cx);
+            return;
+        }
+        let preferred = self
+            .agent_manager
+            .active_agent_id()
+            .and_then(|agent_id| self.agent_terminals.get(&agent_id).copied())
+            .filter(|slot| live_slots.contains(slot));
+        self.active_terminal = preferred.unwrap_or(live_slots[0]);
+        self.terminal_open = true;
+        self.focus_terminal(window, cx);
+        self.sync_terminal_sizes(window);
+        cx.notify();
+    }
+
+    /// Spawns a new shell terminal inside the agent workspace that owns `root`, selecting that
+    /// workspace so its existing agents/terminals stay visible in the shared tab list.
+    pub(super) fn spawn_new_terminal_in_project(
+        &mut self,
+        root: &std::path::Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cwd = root.to_path_buf();
+        let workspace_id = self.activate_project_workspace(root, cx);
+        let has_workspace = self
+            .agent_manager
+            .workspaces()
+            .iter()
+            .any(|ws| ws.id == workspace_id);
+        if has_workspace && self.spawn_workspace_shell_terminal(Some(&cwd), window, cx) {
+            self.terminal_open = true;
+            self.focus_terminal(window, cx);
+            self.sync_terminal_sizes(window);
+            cx.notify();
+            return;
+        }
+        self.spawn_terminal_in_dir(Some(&cwd), window, cx);
+    }
+
+    /// `+` in the terminal header: names and launches a shell in the chosen project's workspace.
+    pub(super) fn launch_terminal_agent_in_project(
+        &mut self,
+        root: &std::path::Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.activate_project_workspace(root, cx);
+        self.begin_agent_launch(AgentHarness::Shell, window, cx);
+    }
+
+    fn prompt_or_execute_terminal_action(
+        &mut self,
+        action: PendingRootAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let roots = self.project_roots();
+        if roots.len() > 1 {
+            self.prompt_project_root(action, window, cx);
+            return;
+        }
+        let root = roots
+            .into_iter()
+            .next()
+            .or_else(|| self.workspace_dir().map(std::path::Path::to_path_buf));
+        match root {
+            Some(root) => self.execute_root_action(action, root, window, cx),
+            None => match action {
+                PendingRootAction::LaunchTerminalAgent
+                    if self.agent_manager.active_workspace_id().is_some() =>
+                {
+                    self.begin_agent_launch(AgentHarness::Shell, window, cx);
+                }
+                _ => self.spawn_terminal_in_dir(None, window, cx),
+            },
+        }
+    }
+
+    pub(super) fn spawn_terminal_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.prompt_or_execute_terminal_action(PendingRootAction::NewTerminal, window, cx);
+    }
+
+    /// `+` in the terminal header: opens a Terminal inside the chosen agent workspace, or a plain
     /// terminal when no workspace is active.
     pub(super) fn open_terminal_from_header(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.agent_manager.active_workspace_id().is_some() {
-            self.begin_agent_launch(AgentHarness::Shell, window, cx);
-        } else {
-            self.spawn_terminal_tab(window, cx);
-        }
+        self.prompt_or_execute_terminal_action(
+            PendingRootAction::LaunchTerminalAgent,
+            window,
+            cx,
+        );
     }
 
     pub(super) fn focus_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -503,12 +639,7 @@ impl Workbench {
     }
 
     pub(super) fn show_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.terminals.is_empty() {
-            self.spawn_terminal_tab(window, cx);
-        } else {
-            self.terminal_open = true;
-            self.focus_terminal(window, cx);
-        }
+        self.prompt_or_execute_terminal_action(PendingRootAction::OpenTerminal, window, cx);
     }
 
     pub(super) fn hide_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -663,23 +794,24 @@ impl Workbench {
             let local_select = btn == MouseButtonCode::Left
                 && should_use_local_selection(event.modifiers.shift, term.mouse_tracking_enabled());
             if local_select {
+                let abs_row = term.absolute_row(row);
                 let sel = if event.click_count >= 3 {
                     TerminalSelection {
-                        anchor: (row, 0),
-                        head: (row, layout.cols.saturating_sub(1)),
+                        anchor: (abs_row, 0),
+                        head: (abs_row, layout.cols.saturating_sub(1)),
                         dragging: false,
                     }
                 } else if event.click_count == 2 {
                     let (start_col, end_col) = term.word_bounds_at(row, col);
                     TerminalSelection {
-                        anchor: (row, start_col),
-                        head: (row, end_col),
+                        anchor: (abs_row, start_col),
+                        head: (abs_row, end_col),
                         dragging: false,
                     }
                 } else {
                     TerminalSelection {
-                        anchor: (row, col),
-                        head: (row, col),
+                        anchor: (abs_row, col),
+                        head: (abs_row, col),
                         dragging: true,
                     }
                 };
@@ -711,7 +843,7 @@ impl Workbench {
         if let Some(term) = self.terminals.get_mut(self.active_terminal) {
             if let Some(mut sel) = term.selection() {
                 if sel.dragging {
-                    sel.head = (row, col);
+                    sel.head = (term.absolute_row(row), col);
                     sel.dragging = false;
                     if sel.anchor == sel.head {
                         term.clear_selection();
@@ -745,8 +877,9 @@ impl Workbench {
         if let Some(term) = self.terminals.get_mut(self.active_terminal) {
             if let Some(mut sel) = term.selection() {
                 if sel.dragging {
-                    if sel.head != (row, col) {
-                        sel.head = (row, col);
+                    let target = (term.absolute_row(row), col);
+                    if sel.head != target {
+                        sel.head = target;
                         term.set_selection(Some(sel));
                         cx.notify();
                     }

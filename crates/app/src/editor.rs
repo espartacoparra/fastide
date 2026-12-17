@@ -6,16 +6,19 @@ use git::{
     gutter_markers_from_baseline, BlameLine, GutterBaseline, GutterMark, MAX_LIVE_DIFF_BYTES,
 };
 use gpui::{
-    actions, div, px, Bounds, ClipboardItem, Context, EntityInputHandler, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollDelta, ScrollEvent, Styled,
-    UTF16Selection, Window,
+    actions, div, px, size, Bounds, ClipboardItem, Context, EntityInputHandler, FocusHandle,
+    Focusable, InteractiveElement, IntoElement, KeyBinding, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollDelta, ScrollEvent,
+    Styled, UTF16Selection, Window,
 };
 use lsp_client::Diagnostic;
 use syntax::Language;
 use text_core::{Buffer, Motion, Selection, SelectionSet};
 
-use crate::editor_element::{EditorElement, EditorLayout, LINE_HEIGHT_PX, TOP_PADDING_PX};
+use crate::editor_element::{
+    EditorElement, EditorLayout, HORIZONTAL_SCROLLBAR_HEIGHT_PX, LINE_HEIGHT_PX,
+    MIN_HORIZONTAL_THUMB_WIDTH_PX, TOP_PADDING_PX,
+};
 use crate::theme::hsla;
 use theme::Theme;
 
@@ -158,6 +161,8 @@ pub struct EditorView {
     inline_selected: usize,
     hover_text: Option<String>,
     is_selecting: bool,
+    /// Pixel offset from the left edge of the horizontal scrollbar thumb while dragging it.
+    h_scroll_drag: Option<f32>,
     status_message: Option<String>,
 }
 
@@ -212,6 +217,7 @@ impl EditorView {
             inline_selected: 0,
             hover_text: None,
             is_selecting: false,
+            h_scroll_drag: None,
             status_message,
         }
     }
@@ -264,6 +270,7 @@ impl EditorView {
             inline_selected: 0,
             hover_text: None,
             is_selecting: false,
+            h_scroll_drag: None,
             status_message: None,
         }
     }
@@ -284,6 +291,88 @@ impl EditorView {
             self.scroll_animating = false;
             cx.notify();
         }
+    }
+
+    /// Positions the viewport so 0-based `line` is visible near the top, keeping a few
+    /// lines of context above it. Used when opening a diff at its first changed line.
+    pub fn scroll_to_line(&mut self, line: usize, cx: &mut Context<Self>) {
+        const CONTEXT_LINES: usize = 3;
+        let line_h = LINE_HEIGHT_PX * self.font_scale;
+        let target_line = line.saturating_sub(CONTEXT_LINES);
+        let target = px((TOP_PADDING_PX + line_h * target_line as f32).max(0.0));
+        let clamped = if let Some(layout) = &self.last_layout {
+            self.clamp_scroll_value(target, layout.bounds.size.height)
+        } else {
+            target
+        };
+        self.scroll_y = clamped;
+        self.scroll_target_y = clamped;
+        self.scroll_animating = false;
+        cx.notify();
+    }
+
+    /// Track and thumb bounds for the horizontal scrollbar, when the widest visible line
+    /// exceeds the text viewport.
+    fn horizontal_scrollbar_geometry(&self) -> Option<(Bounds<Pixels>, Bounds<Pixels>)> {
+        let layout = self.last_layout.as_ref()?;
+        let bounds = layout.bounds;
+        let viewport_width = (bounds.size.width - layout.gutter_width).max(px(0.0));
+        let content_width = layout.content_width.max(viewport_width);
+        if viewport_width <= px(0.0) || content_width <= viewport_width + px(1.0) {
+            return None;
+        }
+        let track_height = px(HORIZONTAL_SCROLLBAR_HEIGHT_PX);
+        if bounds.size.height <= track_height {
+            return None;
+        }
+        let track_x = bounds.origin.x + layout.gutter_width;
+        let track_y = bounds.origin.y + bounds.size.height - track_height;
+        let thumb_width = (viewport_width * (viewport_width / content_width))
+            .max(px(MIN_HORIZONTAL_THUMB_WIDTH_PX))
+            .min(viewport_width);
+        let max_scroll = (content_width - viewport_width).max(px(1.0));
+        let scroll_frac = (self.scroll_x / max_scroll).clamp(0.0, 1.0);
+        let thumb_x = track_x + (viewport_width - thumb_width) * scroll_frac;
+        Some((
+            Bounds::new(
+                Point::new(track_x, track_y),
+                size(viewport_width, track_height),
+            ),
+            Bounds::new(
+                Point::new(thumb_x, track_y),
+                size(thumb_width, track_height),
+            ),
+        ))
+    }
+
+    /// Updates `scroll_x` while dragging the horizontal scrollbar thumb.
+    fn drag_horizontal_scrollbar(
+        &mut self,
+        mouse_x: f32,
+        grab_offset: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(layout) = self.last_layout.as_ref() else {
+            return;
+        };
+        let viewport_width = (layout.bounds.size.width - layout.gutter_width).max(px(0.0));
+        let content_width = layout.content_width.max(viewport_width);
+        if content_width <= viewport_width + px(1.0) {
+            return;
+        }
+        let track_x = layout.bounds.origin.x + layout.gutter_width;
+        let thumb_width = (viewport_width * (viewport_width / content_width))
+            .max(px(MIN_HORIZONTAL_THUMB_WIDTH_PX))
+            .min(viewport_width);
+        let travel = (viewport_width - thumb_width).max(px(0.0));
+        if travel <= px(0.0) {
+            return;
+        }
+        let desired_left = mouse_x - grab_offset;
+        let frac = ((desired_left - f32::from(track_x)) / f32::from(travel)).clamp(0.0, 1.0);
+        let max_scroll = content_width - viewport_width;
+        self.scroll_x = max_scroll * frac;
+        cx.notify();
     }
 
     pub fn buffer_len(&self) -> usize {
@@ -1286,6 +1375,18 @@ impl EditorView {
         self.clamp_scroll_value(self.scroll_y, viewport_height)
     }
 
+    fn clamp_scroll_x(&self, value: Pixels) -> Pixels {
+        let max_scroll = self
+            .last_layout
+            .as_ref()
+            .map(|layout| {
+                let viewport = (layout.bounds.size.width - layout.gutter_width).max(px(0.0));
+                (layout.content_width.max(viewport) - viewport).max(px(0.0))
+            })
+            .unwrap_or(px(0.0));
+        value.clamp(px(0.0), max_scroll)
+    }
+
     fn start_smooth_scroll(&mut self, cx: &mut Context<Self>) {
         if self.scroll_animating {
             cx.notify();
@@ -1845,6 +1946,25 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus_handle, cx);
+        if let Some((track, thumb)) = self.horizontal_scrollbar_geometry() {
+            let in_track = event.position.y >= track.origin.y
+                && event.position.y <= track.origin.y + track.size.height
+                && event.position.x >= track.origin.x
+                && event.position.x <= track.origin.x + track.size.width;
+            if in_track {
+                let grab_offset =
+                    if event.position.x >= thumb.origin.x
+                        && event.position.x <= thumb.origin.x + thumb.size.width
+                    {
+                        f32::from(event.position.x - thumb.origin.x)
+                    } else {
+                        f32::from(thumb.size.width) * 0.5
+                    };
+                self.h_scroll_drag = Some(grab_offset);
+                self.drag_horizontal_scrollbar(f32::from(event.position.x), grab_offset, cx);
+                return;
+            }
+        }
         let Some(layout) = &self.last_layout else {
             return;
         };
@@ -1885,6 +2005,14 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(grab_offset) = self.h_scroll_drag {
+            if event.pressed_button != Some(MouseButton::Left) {
+                self.h_scroll_drag = None;
+                return;
+            }
+            self.drag_horizontal_scrollbar(f32::from(event.position.x), grab_offset, cx);
+            return;
+        }
         if !self.is_selecting {
             return;
         }
@@ -1908,16 +2036,19 @@ impl EditorView {
         _cx: &mut Context<Self>,
     ) {
         self.is_selecting = false;
+        self.h_scroll_drag = None;
     }
 
     fn on_scroll(&mut self, event: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let line_h = LINE_HEIGHT_PX * self.font_scale;
         match event.delta {
             ScrollDelta::Lines(lines) => {
-                // Smoothly interpolate discrete mouse-wheel notches so jumps
-                // between sections stay visually easy to follow.
-                let dy = px(lines.y * line_h * 2.5);
-                let dx = px(lines.x * 24.0);
+                // Shift+wheel scrolls horizontally, matching common editor behavior.
+                let shift_horizontal = event.modifiers.shift && lines.x == 0.0;
+                let dx_lines = if shift_horizontal { lines.y } else { lines.x };
+                let dy_lines = if shift_horizontal { 0.0 } else { lines.y };
+                let dy = px(dy_lines * line_h * 2.5);
+                let dx = px(dx_lines * 24.0);
                 let base_y = if self.scroll_animating {
                     self.scroll_target_y
                 } else {
@@ -1929,14 +2060,21 @@ impl EditorView {
                 } else {
                     target_y.max(px(0.0))
                 };
-                self.scroll_x = (self.scroll_x - dx).max(px(0.0));
-                self.start_smooth_scroll(cx);
+                self.scroll_x = self.clamp_scroll_x(self.scroll_x - dx);
+                if dy != px(0.0) {
+                    self.start_smooth_scroll(cx);
+                } else {
+                    cx.notify();
+                }
             }
             ScrollDelta::Pixels(pixels) => {
                 // Precision trackpads already deliver smooth per-frame deltas.
                 self.scroll_animating = false;
-                self.scroll_y -= pixels.y;
-                self.scroll_x = (self.scroll_x - pixels.x).max(px(0.0));
+                let shift_horizontal = event.modifiers.shift && pixels.x == px(0.0);
+                let dx = if shift_horizontal { pixels.y } else { pixels.x };
+                let dy = if shift_horizontal { px(0.0) } else { pixels.y };
+                self.scroll_y -= dy;
+                self.scroll_x = self.clamp_scroll_x(self.scroll_x - dx);
                 if let Some(layout) = &self.last_layout {
                     self.scroll_y = self.clamped_scroll_y(layout.bounds.size.height);
                 } else {
@@ -2101,6 +2239,7 @@ impl Render for EditorView {
         let mut viewport = div()
             .relative()
             .flex_1()
+            .min_w_0()
             .size_full()
             .overflow_hidden()
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))

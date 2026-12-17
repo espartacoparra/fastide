@@ -317,10 +317,12 @@ impl Workbench {
         else {
             return;
         };
+        let mut value = TextInputState::from_text(name);
+        value.select_all();
         self.palette_open = false;
         self.explorer_prompt = Some(ExplorerPrompt::RenameAgentWorkspace {
             workspace_id,
-            value: TextInputState::from_text(name),
+            value,
         });
         window.focus(&self.focus_handle, cx);
         cx.notify();
@@ -437,6 +439,47 @@ impl Workbench {
         self.terminal_error = None;
         self.terminal_open = true;
         Some(slot)
+    }
+
+    /// Spawns a plain shell terminal bound to the agent workspace that owns `dir`, so it
+    /// shares the same terminal list as that workspace's agents. Returns `false` when no
+    /// workspace matches `dir` (callers then fall back to a standalone terminal).
+    pub(super) fn spawn_workspace_shell_terminal(
+        &mut self,
+        dir: Option<&Path>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let target = dir
+            .map(Path::to_path_buf)
+            .or_else(|| self.workspace_dir().map(Path::to_path_buf));
+        let Some(target) = target else {
+            return false;
+        };
+        let Some(workspace_id) = self
+            .agent_manager
+            .workspaces()
+            .iter()
+            .filter(|ws| target == ws.cwd || target.starts_with(&ws.cwd))
+            .max_by_key(|ws| ws.cwd.as_os_str().len())
+            .map(|ws| ws.id)
+        else {
+            return false;
+        };
+        let cwd = target;
+        let agent_id = self
+            .agent_manager
+            .add_agent(workspace_id, AgentHarness::Shell, cwd.clone());
+        if agent_id == 0 {
+            return false;
+        }
+        let Some(slot) = self.spawn_agent_session(agent_id, AgentHarness::Shell, &cwd, window) else {
+            self.agent_manager.remove_agent(agent_id);
+            return false;
+        };
+        self.active_terminal = slot;
+        self.save_session(cx);
+        true
     }
 
     /// Focuses an open terminal tab and brings the terminal area forward.

@@ -94,7 +94,9 @@ pub struct MouseModifiers {
     pub ctrl: bool,
 }
 
-/// Cell-grid text selection in a terminal viewport (0-based `(row, col)` inclusive).
+/// Cell-grid text selection in absolute content coordinates (0-based `(row, col)`
+/// inclusive). Row 0 is the oldest retained scrollback line, so the selection stays
+/// anchored to its text while the scrollback view moves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TerminalSelection {
     pub anchor: (u16, u16),
@@ -183,6 +185,8 @@ pub struct TermScreen {
     pub rows: Vec<Vec<TermSpan>>,
     pub cursor: (u16, u16),
     pub scrollback: usize,
+    /// Absolute content row displayed as the top visible row.
+    pub viewport_top: usize,
 }
 
 /// VSCode "Dark+" integrated terminal ANSI palette.
@@ -705,14 +709,66 @@ impl TerminalSession {
         self.selection = None;
     }
 
+    /// Translates a visible viewport row into an absolute content row.
+    pub fn absolute_row(&self, visible_row: u16) -> u16 {
+        let Ok(mut parser) = self.parser.lock() else {
+            return visible_row;
+        };
+        let (screen_rows, _) = parser.screen().size();
+        let offset = parser.screen().scrollback();
+        parser.set_scrollback(usize::MAX);
+        let scrollback_len = parser.screen().scrollback();
+        parser.set_scrollback(offset);
+        let top = scrollback_len.saturating_sub(offset);
+        let max_row = scrollback_len + screen_rows as usize;
+        let abs = top + visible_row as usize;
+        abs.min(max_row.saturating_sub(1)) as u16
+    }
+
     /// Extracts the plain text covered by the current local selection, if any.
     pub fn selected_text(&self) -> Option<String> {
         let sel = self.selection?;
-        let parser = self.parser.lock().ok()?;
-        let screen = parser.screen();
-        let (_, cols) = screen.size();
-        let rows: Vec<String> = screen.rows(0, cols).collect();
-        let text = extract_selection_from_rows(&rows, sel);
+        let Ok(mut parser) = self.parser.lock() else {
+            return None;
+        };
+        let (screen_rows, cols) = parser.screen().size();
+        let previous_offset = parser.screen().scrollback();
+        parser.set_scrollback(usize::MAX);
+        let scrollback_len = parser.screen().scrollback();
+
+        let ((start_row, start_col), (end_row, end_col)) = sel.ordered();
+        let max_row = (scrollback_len + screen_rows as usize).saturating_sub(1);
+        let r0 = start_row as usize;
+        let r1 = (end_row as usize).min(max_row);
+        if r0 > r1 {
+            parser.set_scrollback(previous_offset);
+            return None;
+        }
+
+        let mut rows = Vec::with_capacity(r1 - r0 + 1);
+        for abs in r0..=r1 {
+            if abs < scrollback_len {
+                parser.set_scrollback(scrollback_len - abs);
+                rows.push(parser.screen().rows(0, cols).next().unwrap_or_default());
+            } else {
+                parser.set_scrollback(0);
+                rows.push(
+                    parser
+                        .screen()
+                        .rows(0, cols)
+                        .nth(abs - scrollback_len)
+                        .unwrap_or_default(),
+                );
+            }
+        }
+        parser.set_scrollback(previous_offset);
+
+        let relative = TerminalSelection {
+            anchor: (0, start_col),
+            head: ((r1 - r0) as u16, end_col),
+            dragging: false,
+        };
+        let text = extract_selection_from_rows(&rows, relative);
         if text.is_empty() {
             None
         } else {
@@ -844,8 +900,9 @@ impl TerminalSession {
     }
 
     /// Scrolls the scrollback view; positive `delta` moves towards older output.
+    /// The local selection uses absolute content rows, so it stays attached to its
+    /// text and survives arbitrary scrolling without clamping or clearing.
     pub fn scroll_by(&mut self, delta: isize) {
-        self.selection = None;
         let next = (self.scroll_offset as isize + delta).max(0) as usize;
         if let Ok(mut p) = self.parser.lock() {
             p.set_scrollback(next);
@@ -894,9 +951,14 @@ impl TerminalSession {
     /// Styled snapshot of the visible screen. With `show_cursor`, the cursor
     /// cell is rendered inverted.
     pub fn screen(&self, show_cursor: bool) -> TermScreen {
-        let Ok(parser) = self.parser.lock() else {
+        let Ok(mut parser) = self.parser.lock() else {
             return TermScreen::default();
         };
+        let offset = parser.screen().scrollback();
+        parser.set_scrollback(usize::MAX);
+        let scrollback_len = parser.screen().scrollback();
+        parser.set_scrollback(offset);
+        let viewport_top = scrollback_len.saturating_sub(offset);
         let screen = parser.screen();
         let (rows, cols) = screen.size();
         let cursor = screen.cursor_position();
@@ -1004,6 +1066,7 @@ impl TerminalSession {
             rows: out_rows,
             cursor,
             scrollback: screen.scrollback(),
+            viewport_top,
         }
     }
 }
@@ -1280,6 +1343,37 @@ mod tests {
             extract_selection_from_rows(&rows, rev),
             "world\nsecond line\nthird"
         );
+    }
+
+    #[test]
+    fn selection_survives_scrolling_and_extracts_offscreen_text() {
+        let script = "for i in $(seq -w 1 40); do echo line-$i; done; sleep 30";
+        let mut session =
+            TerminalSession::spawn_program("/bin/sh", &["-c", script], None, 12, 80).unwrap();
+        assert!(wait_for(&session, "line-40"));
+
+        // Select "line-05" in the scrollback view (5th oldest line, 0-based row 4).
+        let sel = TerminalSelection {
+            anchor: (4, 0),
+            head: (4, 6),
+            dragging: true,
+        };
+        session.set_selection(Some(sel));
+        assert_eq!(session.selected_text().as_deref(), Some("line-05"));
+
+        // Scrolling far away keeps the same text selected, even fully offscreen.
+        session.scroll_by(30);
+        assert_eq!(session.selection(), Some(sel));
+        assert_eq!(session.selected_text().as_deref(), Some("line-05"));
+
+        session.scroll_by(-30);
+        assert_eq!(session.selection(), Some(sel));
+        assert_eq!(session.selected_text().as_deref(), Some("line-05"));
+
+        // Scrollback row mapping follows the visible viewport.
+        let top = session.screen(false);
+        assert_eq!(top.viewport_top, session.screen(false).viewport_top);
+        assert_eq!(session.absolute_row(0) as usize, top.viewport_top);
     }
 
     #[test]
