@@ -132,10 +132,10 @@ impl UiStyle {
             UiStyle::FloatingPanes => LayoutPreset::VsCode,
             UiStyle::QuietFocus => LayoutPreset::FocusCenter,
             UiStyle::FrostStudio => LayoutPreset::VsCode,
-            UiStyle::AgenticDeck => LayoutPreset::RightCockpit,
+            UiStyle::AgenticDeck => LayoutPreset::RightHand,
             UiStyle::CommandFirst => LayoutPreset::CommandFirst,
             UiStyle::TwinTower => LayoutPreset::TwinTower,
-            UiStyle::ModularStudio => LayoutPreset::RightCockpit,
+            UiStyle::ModularStudio => LayoutPreset::RightHand,
             UiStyle::CyberpunkNetrunner
             | UiStyle::OrbitalFuture
             | UiStyle::GhostInTheShell

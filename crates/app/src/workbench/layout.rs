@@ -78,26 +78,21 @@ pub(crate) enum LayoutPreset {
 }
 
 impl LayoutPreset {
-    pub(super) const SELECTABLE: [LayoutPreset; 10] = [
+    pub(super) const SELECTABLE: [LayoutPreset; 7] = [
         LayoutPreset::Classic,
         LayoutPreset::VsCode,
-        LayoutPreset::Focus,
         LayoutPreset::RightHand,
-        LayoutPreset::Minimal,
         LayoutPreset::CommandFirst,
         LayoutPreset::TwinTower,
         LayoutPreset::FocusCenter,
-        LayoutPreset::RightCockpit,
-        LayoutPreset::BottomDeck,
+        LayoutPreset::Minimal,
     ];
 
     pub(super) fn label(self) -> &'static str {
         match self {
             LayoutPreset::Classic => "Classic (Explorer Left · Git Right · Terminal Bottom)",
             LayoutPreset::VsCode => "VS Code (Explorer Left · Terminal Bottom)",
-            LayoutPreset::Focus => "Focus (Explorer Left · Minimal Chrome)",
             LayoutPreset::RightHand => "Right-Handed (Git Left · Explorer Right · Terminal Bottom)",
-            LayoutPreset::Minimal => "Minimal (Editor Only)",
             LayoutPreset::CommandFirst => {
                 "Command-First Inverted (Top Terminal Ribbon · Explorer Right · Floating Pill)"
             }
@@ -107,12 +102,12 @@ impl LayoutPreset {
             LayoutPreset::FocusCenter => {
                 "Focus Center (Centered Editor Column · Floating Status Pill)"
             }
+            LayoutPreset::Minimal => "Minimal (Full-Width Editor Only · Floating Status Pill)",
+            LayoutPreset::Focus => "Focus (Centered Editor Column · Floating Status Pill)",
             LayoutPreset::RightCockpit => {
-                "Right Cockpit (Left-Flush Editor · Explorer Right · Terminal Bottom)"
+                "Right-Handed (Git Left · Explorer Right · Terminal Bottom)"
             }
-            LayoutPreset::BottomDeck => {
-                "Bottom Command Deck (Full-Width Editor · Explorer Left · Terminal Bottom)"
-            }
+            LayoutPreset::BottomDeck => "VS Code (Explorer Left · Terminal Bottom)",
             LayoutPreset::Custom => "Custom",
         }
     }
@@ -121,14 +116,14 @@ impl LayoutPreset {
         match self {
             LayoutPreset::Classic => "Classic",
             LayoutPreset::VsCode => "VS Code",
-            LayoutPreset::Focus => "Focus",
+            LayoutPreset::Focus => "Focus Center",
             LayoutPreset::RightHand => "Right-Handed",
             LayoutPreset::Minimal => "Minimal",
             LayoutPreset::CommandFirst => "Command-First",
             LayoutPreset::TwinTower => "Twin-Tower",
             LayoutPreset::FocusCenter => "Focus Center",
-            LayoutPreset::RightCockpit => "Right Cockpit",
-            LayoutPreset::BottomDeck => "Bottom Deck",
+            LayoutPreset::RightCockpit => "Right-Handed",
+            LayoutPreset::BottomDeck => "VS Code",
             LayoutPreset::Custom => "Custom",
         }
     }
@@ -173,17 +168,6 @@ impl LayoutConfig {
                 git: PanelSlot::Hidden,
                 terminal: TerminalSlot::Bottom,
                 activity_bar: true,
-                status_bar: true,
-                centered_editor: false,
-                floating_status_pill: false,
-                floating_split_dock: false,
-            },
-            LayoutPreset::Focus => Self {
-                preset,
-                explorer: PanelSlot::Left,
-                git: PanelSlot::Hidden,
-                terminal: TerminalSlot::Hidden,
-                activity_bar: false,
                 status_bar: true,
                 centered_editor: false,
                 floating_status_pill: false,
@@ -244,28 +228,9 @@ impl LayoutConfig {
                 floating_status_pill: true,
                 floating_split_dock: false,
             },
-            LayoutPreset::RightCockpit => Self {
-                preset,
-                explorer: PanelSlot::Right,
-                git: PanelSlot::Hidden,
-                terminal: TerminalSlot::Bottom,
-                activity_bar: false,
-                status_bar: true,
-                centered_editor: false,
-                floating_status_pill: false,
-                floating_split_dock: false,
-            },
-            LayoutPreset::BottomDeck => Self {
-                preset,
-                explorer: PanelSlot::Left,
-                git: PanelSlot::Hidden,
-                terminal: TerminalSlot::Bottom,
-                activity_bar: false,
-                status_bar: true,
-                centered_editor: false,
-                floating_status_pill: false,
-                floating_split_dock: false,
-            },
+            LayoutPreset::Focus => Self::from_preset(LayoutPreset::FocusCenter),
+            LayoutPreset::RightCockpit => Self::from_preset(LayoutPreset::RightHand),
+            LayoutPreset::BottomDeck => Self::from_preset(LayoutPreset::VsCode),
             LayoutPreset::Custom => Self::from_preset(LayoutPreset::Classic),
         }
     }
@@ -287,6 +252,8 @@ impl Workbench {
     }
 
     pub(super) fn sync_layout_visibility(&mut self) {
+        let prev_left = self.left_open;
+        let prev_right = self.right_open;
         self.left_open =
             self.layout.explorer == PanelSlot::Left || self.layout.git == PanelSlot::Left;
         self.right_open = self.layout.explorer == PanelSlot::Right
@@ -294,6 +261,14 @@ impl Workbench {
             || self.layout.terminal == TerminalSlot::Right;
         if self.layout.terminal == TerminalSlot::Hidden {
             self.terminal_open = false;
+        }
+        // Invalidate cached terminal bounds so the next spawn or sync recomputes
+        // dimensions for the new layout instead of reusing a stale narrow width.
+        if prev_left != self.left_open
+            || prev_right != self.right_open
+            || self.layout.terminal != TerminalSlot::Bottom
+        {
+            self.terminal_layout.set(None);
         }
     }
 
@@ -665,6 +640,37 @@ mod tests {
         let fc = LayoutConfig::from_preset(LayoutPreset::FocusCenter);
         assert!(fc.centered_editor);
         assert!(fc.floating_status_pill);
+    }
+
+    #[test]
+    fn selectable_presets_are_distinct() {
+        let configs: Vec<_> = LayoutPreset::SELECTABLE
+            .iter()
+            .copied()
+            .map(|p| {
+                let c = LayoutConfig::from_preset(p);
+                (
+                    c.explorer,
+                    c.git,
+                    c.terminal,
+                    c.activity_bar,
+                    c.status_bar,
+                    c.centered_editor,
+                    c.floating_status_pill,
+                    c.floating_split_dock,
+                )
+            })
+            .collect();
+        for i in 0..configs.len() {
+            for j in (i + 1)..configs.len() {
+                assert_ne!(
+                    configs[i], configs[j],
+                    "presets {:?} and {:?} produce identical layouts",
+                    LayoutPreset::SELECTABLE[i],
+                    LayoutPreset::SELECTABLE[j]
+                );
+            }
+        }
     }
 
     #[test]

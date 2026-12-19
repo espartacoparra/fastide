@@ -18,7 +18,7 @@ use super::expand_folder_query;
 use super::layout::{LayoutConfig, LayoutPreset};
 use super::text_input::TextInputOutcome;
 use super::{spawn_new_window, PaletteMode, PendingRootAction, Workbench};
-use crate::editor::font::{font_choices, FontChoice};
+use crate::editor::font::{installed_font_choices, split_font_spec, FontChoice};
 use crate::icons;
 use crate::theme::{hsla, UiStyle};
 
@@ -210,12 +210,11 @@ impl Workbench {
         }
     }
 
-    /// Filters font choices by name or category.
+    /// Filters installed font choices by name or category.
     fn filtered_fonts(&self) -> Vec<FontChoice> {
         let q = self.palette_query.as_str().trim().to_ascii_lowercase();
-        font_choices()
-            .iter()
-            .copied()
+        installed_font_choices(&self.available_font_families)
+            .into_iter()
             .filter(|c| {
                 q.is_empty()
                     || c.name.to_ascii_lowercase().contains(&q)
@@ -238,6 +237,7 @@ impl Workbench {
                 self.close_palette(window, cx);
                 self.notice = Some(format!("Font: {}", choice.name));
                 self.persist_font_family(choice.family);
+                self.apply_font_family_to_editors(cx);
                 cx.notify();
             }
             None => self.close_palette(window, cx),
@@ -359,7 +359,7 @@ impl Workbench {
         self.ui_style_before_preview = None;
         self.font_before_preview = Some(self.ui_font_family.clone());
         let current = self.ui_font_family.as_deref();
-        self.palette_selected = font_choices()
+        self.palette_selected = installed_font_choices(&self.available_font_families)
             .iter()
             .position(|c| font_choice_family(c) == current)
             .unwrap_or(0);
@@ -423,6 +423,7 @@ impl Workbench {
         }
         if let Some(prev) = self.font_before_preview.take() {
             self.ui_font_family = prev;
+            self.apply_font_family_to_editors(cx);
         }
         if let Some((prev_layout, left, right, term)) = self.layout_before_preview.take() {
             self.layout = prev_layout;
@@ -451,6 +452,7 @@ impl Workbench {
         } else if self.palette_mode == PaletteMode::FontPicker {
             if let Some(choice) = self.filtered_fonts().get(self.palette_selected).copied() {
                 self.ui_font_family = font_choice_family(&choice).map(str::to_string);
+                self.apply_font_family_to_editors(cx);
                 cx.notify();
             }
         } else if self.palette_mode == PaletteMode::LayoutPicker {
@@ -1955,8 +1957,14 @@ impl Workbench {
                     let family = font_choice_family(&choice);
                     let is_active = family == active_family.as_deref();
                     let mut name_el = div().text_size(px(13.0)).child(choice.name);
-                    if let Some(family) = family {
-                        name_el = name_el.font_family(family);
+                    if let Some(spec) = family {
+                        let (base_family, italic) = split_font_spec(spec);
+                        if !base_family.is_empty() {
+                            name_el = name_el.font_family(base_family);
+                        }
+                        if italic {
+                            name_el = name_el.italic();
+                        }
                     }
                     list = list.child(
                         div()

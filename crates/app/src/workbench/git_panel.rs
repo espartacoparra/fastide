@@ -1006,6 +1006,7 @@ impl Workbench {
         let right_scroll_line = right_first_change.or(left_first_change);
         let theme = self.theme.clone();
         let font_scale = self.editor_font_scale;
+        let font_family = self.ui_font_family.clone();
         let tab_size = self.settings.tab_size;
         let insert_spaces = self.settings.insert_spaces;
         let trim_ws = self.settings.trim_trailing_whitespace;
@@ -1027,10 +1028,12 @@ impl Workbench {
 
         let left_path = Some(full_path.clone());
         let left_theme = theme.clone();
+        let left_font_family = font_family.clone();
         let left_editor = cx.new(|cx| {
             let mut ed = EditorView::new_with_content(&contents.original, left_path, true, cx);
             ed.theme = left_theme;
             ed.font_scale = font_scale;
+            ed.font_family = left_font_family;
             ed.tab_size = tab_size;
             ed.insert_spaces = insert_spaces;
             ed.diff_line_kinds = left_kinds;
@@ -1042,6 +1045,7 @@ impl Workbench {
             let mut ed = EditorView::new_with_content(&right_text, right_path, !editable, cx);
             ed.theme = theme;
             ed.font_scale = font_scale;
+            ed.font_family = font_family;
             ed.tab_size = tab_size;
             ed.insert_spaces = insert_spaces;
             ed.trim_trailing_whitespace_on_save = trim_ws;

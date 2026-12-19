@@ -483,6 +483,8 @@ pub struct Workbench {
     pub(crate) ui_style_before_preview: Option<UiStyle>,
     /// Live font family (`None` = System Default), applied to the workbench root.
     pub(crate) ui_font_family: Option<String>,
+    /// System font family names discovered via GPUI at startup.
+    pub(crate) available_font_families: Vec<String>,
     /// Family snapshot taken when the font picker opens; restored on cancel.
     pub(crate) font_before_preview: Option<Option<String>>,
     app_logo: Arc<Image>,
@@ -970,6 +972,7 @@ impl Workbench {
             ui_style: UiStyle::from_id(&settings.ui_style),
             ui_style_before_preview: None,
             ui_font_family: settings.font_family.clone(),
+            available_font_families: cx.text_system().all_font_names(),
             font_before_preview: None,
             app_logo,
             settings: settings.clone(),
@@ -1103,6 +1106,7 @@ impl Workbench {
             }
             wb.refresh_quick_open_index(cx);
         }
+        wb.sync_layout_visibility();
         wb.restore_agent_sessions(window, cx);
         wb.refresh_active_editor_decorations(cx);
         wb.sync_title(window, cx);
@@ -1411,15 +1415,52 @@ impl Workbench {
     fn apply_settings_to_editor(&self, editor: &Entity<EditorView>, cx: &mut Context<Self>) {
         let s = self.settings.clone();
         let theme = self.theme.clone();
+        let font_family = self.ui_font_family.clone();
         editor.update(cx, |e, cx| {
             e.word_wrap = s.word_wrap;
             e.tab_size = s.tab_size;
             e.insert_spaces = s.insert_spaces;
             e.trim_trailing_whitespace_on_save = s.trim_trailing_whitespace;
             e.theme = theme;
+            e.font_family = font_family;
             e.error_lens_enabled = s.error_lens_enabled;
             cx.notify();
         });
+    }
+
+    /// Propagates the active `ui_font_family` to every open editor, split pane, and diff editor.
+    pub(super) fn apply_font_family_to_editors(&self, cx: &mut Context<Self>) {
+        let family = self.ui_font_family.clone();
+        for editor in &self.tabs {
+            let f = family.clone();
+            editor.update(cx, |e, cx| {
+                e.font_family = f;
+                cx.notify();
+            });
+        }
+        if let Some(split) = &self.split_editor {
+            let f = family.clone();
+            split.update(cx, |e, cx| {
+                e.font_family = f;
+                cx.notify();
+            });
+        }
+        if let Some(diff) = &self.git_diff {
+            if let Some(left) = &diff.left_editor {
+                let f = family.clone();
+                left.update(cx, |e, cx| {
+                    e.font_family = f;
+                    cx.notify();
+                });
+            }
+            if let Some(right) = &diff.right_editor {
+                let f = family.clone();
+                right.update(cx, |e, cx| {
+                    e.font_family = f;
+                    cx.notify();
+                });
+            }
+        }
     }
 
     fn import_theme_from_input(&mut self, raw: &str, cx: &mut Context<Self>) {
@@ -2007,6 +2048,7 @@ impl Workbench {
         let editor = cx.new(|cx| {
             let mut e = EditorView::new(Some(path), window, cx);
             e.font_scale = self.editor_font_scale;
+            e.font_family = self.ui_font_family.clone();
             e
         });
         self.tabs.push(editor.clone());
@@ -2024,7 +2066,12 @@ impl Workbench {
 
     fn open_new_untitled(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.release_inactive_tab_caches(self.active_tab, cx);
-        let editor = cx.new(|cx| EditorView::new(None, window, cx));
+        let editor = cx.new(|cx| {
+            let mut e = EditorView::new(None, window, cx);
+            e.font_scale = self.editor_font_scale;
+            e.font_family = self.ui_font_family.clone();
+            e
+        });
         self.tabs.push(editor.clone());
         self.track_editor(editor, cx);
         self.active_tab = self.tabs.len() - 1;
@@ -2279,7 +2326,12 @@ impl Workbench {
         self.quick_open_files.clear();
         self.refresh_quick_open_index(cx);
 
-        let editor = cx.new(|cx| EditorView::new(None, window, cx));
+        let editor = cx.new(|cx| {
+            let mut e = EditorView::new(None, window, cx);
+            e.font_scale = self.editor_font_scale;
+            e.font_family = self.ui_font_family.clone();
+            e
+        });
         self.tabs.push(editor.clone());
         self.track_editor(editor, cx);
         self.active_tab = 0;
@@ -4198,12 +4250,77 @@ impl Workbench {
         list
     }
 
+    pub(super) fn is_explorer_side_open(&self) -> bool {
+        match self.layout.explorer {
+            PanelSlot::Left => self.left_open,
+            PanelSlot::Right => self.right_open,
+            PanelSlot::Hidden => false,
+        }
+    }
+
+    fn is_git_side_open(&self) -> bool {
+        match self.layout.git {
+            PanelSlot::Left => self.left_open,
+            PanelSlot::Right => self.right_open,
+            PanelSlot::Hidden => false,
+        }
+    }
+
+    pub(super) fn set_explorer_side_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        let prev_left = self.left_open;
+        let prev_right = self.right_open;
+        match self.layout.explorer {
+            PanelSlot::Left => self.left_open = open,
+            PanelSlot::Right => self.right_open = open,
+            PanelSlot::Hidden if open => {
+                self.layout.explorer = PanelSlot::Left;
+                self.layout.preset = layout::LayoutPreset::Custom;
+                self.left_open = true;
+                self.save_session(cx);
+            }
+            PanelSlot::Hidden => {}
+        }
+        if prev_left != self.left_open || prev_right != self.right_open {
+            self.terminal_layout.set(None);
+        }
+    }
+
+    pub(super) fn toggle_git_side(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let now_open = match self.layout.git {
+            PanelSlot::Left => {
+                self.left_open = !self.left_open;
+                self.left_open
+            }
+            PanelSlot::Right => {
+                self.right_open = !self.right_open;
+                self.right_open
+            }
+            PanelSlot::Hidden => {
+                self.layout.git = PanelSlot::Right;
+                self.layout.preset = layout::LayoutPreset::Custom;
+                self.right_open = true;
+                self.save_session(cx);
+                true
+            }
+        };
+        self.terminal_layout.set(None);
+        if now_open {
+            if self.left_panel == LeftPanel::Agents && self.terminal_maximized {
+                self.terminal_maximized = false;
+                self.sync_terminal_sizes(w);
+            }
+            self.refresh_git(cx);
+        }
+        cx.notify();
+    }
+
     fn render_activity_bar(&self, cx: &Context<Self>) -> impl IntoElement {
         let tokens = self.ui_tokens();
-        let explorer_active = self.left_open && self.left_panel == LeftPanel::Explorer;
-        let search_active = self.left_open && self.left_panel == LeftPanel::Search;
-        let agents_active = self.left_open && self.left_panel == LeftPanel::Agents;
-        let scm_active = self.right_open;
+        let explorer_side_open = self.is_explorer_side_open();
+        let explorer_active = explorer_side_open && self.left_panel == LeftPanel::Explorer;
+        let search_active = explorer_side_open && self.left_panel == LeftPanel::Search;
+        let agents_active = explorer_side_open && self.left_panel == LeftPanel::Agents;
+        let scm_active = self.is_git_side_open();
 
         div()
             .w(px(ACTIVITY_BAR_WIDTH))
@@ -4236,17 +4353,7 @@ impl Workbench {
                 "ab-scm",
                 icons::SOURCE_CONTROL,
                 scm_active,
-                cx.listener(|this, _e, w, cx| {
-                    this.right_open = !this.right_open;
-                    if this.right_open {
-                        if this.left_panel == LeftPanel::Agents && this.terminal_maximized {
-                            this.terminal_maximized = false;
-                            this.sync_terminal_sizes(w);
-                        }
-                        this.refresh_git(cx);
-                    }
-                    cx.notify();
-                }),
+                cx.listener(|this, _e, w, cx| this.toggle_git_side(w, cx)),
             ))
             .child(div().flex_1())
             .child(self.activity_button(
@@ -4314,11 +4421,11 @@ impl Workbench {
     fn render_left_sidebar(&self, cx: &Context<Self>) -> AnyElement {
         let panel = self.render_left_sidebar_panel(cx);
         // Docked styles without the vertical Activity Bar keep every sidebar view reachable via a segmented switcher.
-        if self.ui_metrics().show_activity_bar {
+        if self.ui_metrics().show_activity_bar && self.layout.activity_bar {
             return panel;
         }
         div()
-            .w(px(self.left_width))
+            .w_full()
             .h_full()
             .flex_shrink_0()
             .flex()
@@ -4344,9 +4451,9 @@ impl Workbench {
         };
 
         let mut content = div()
-            .w(px(self.left_width))
+            .w_full()
             .h_full()
-            .flex_shrink_0()
+            .min_w_0()
             .flex()
             .flex_col()
             .bg(tokens.chrome_bg)
@@ -5944,10 +6051,13 @@ impl Workbench {
             .child(self.ui_style.name())
     }
 
-    /// Activates the Explorer sidebar, closing it when it is already the active view.
+    /// Activates the Explorer sidebar, closing it when it is already active in Activity Bar mode.
     fn activate_explorer_panel(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.left_open && self.left_panel == LeftPanel::Explorer {
-            self.left_open = false;
+        let has_activity_bar = self.ui_metrics().show_activity_bar && self.layout.activity_bar;
+        if self.is_explorer_side_open() && self.left_panel == LeftPanel::Explorer {
+            if has_activity_bar {
+                self.set_explorer_side_open(false, cx);
+            }
         } else {
             if self.left_panel == LeftPanel::Agents && self.terminal_maximized {
                 self.terminal_maximized = false;
@@ -5955,43 +6065,57 @@ impl Workbench {
                 self.focus_active_editor(w, cx);
             }
             self.left_panel = LeftPanel::Explorer;
-            self.left_open = true;
+            self.terminal_layout.set(None);
+            self.set_explorer_side_open(true, cx);
         }
         cx.notify();
     }
 
     /// Activates the Search sidebar and focuses its query input.
     fn activate_search_panel(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.left_open && self.left_panel == LeftPanel::Search {
-            self.left_open = false;
+        let has_activity_bar = self.ui_metrics().show_activity_bar && self.layout.activity_bar;
+        if self.is_explorer_side_open() && self.left_panel == LeftPanel::Search {
+            if has_activity_bar {
+                self.set_explorer_side_open(false, cx);
+            } else {
+                self.input_focus = InputFocus::GlobalSearch;
+                w.focus(&self.focus_handle, cx);
+            }
         } else {
             if self.left_panel == LeftPanel::Agents && self.terminal_maximized {
                 self.terminal_maximized = false;
                 self.sync_terminal_sizes(w);
             }
             self.left_panel = LeftPanel::Search;
-            self.left_open = true;
+            self.terminal_layout.set(None);
+            self.set_explorer_side_open(true, cx);
             self.input_focus = InputFocus::GlobalSearch;
             w.focus(&self.focus_handle, cx);
         }
         cx.notify();
     }
 
-    /// Activates the Agents sidebar, closing it when it is already the active view.
+    /// Activates the Agents sidebar, closing it when it is already active in Activity Bar mode.
     fn activate_agents_panel(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.left_open
+        let has_activity_bar = self.ui_metrics().show_activity_bar && self.layout.activity_bar;
+        if self.is_explorer_side_open()
             && self.left_panel == LeftPanel::Agents
             && !self.diff_open
             && !self.git_graph_open
         {
-            self.left_open = false;
-            if self.terminal_maximized {
-                self.terminal_maximized = false;
-                self.sync_terminal_sizes(w);
-                self.focus_active_editor(w, cx);
+            if has_activity_bar {
+                self.set_explorer_side_open(false, cx);
+                if self.terminal_maximized {
+                    self.terminal_maximized = false;
+                    self.sync_terminal_sizes(w);
+                    self.focus_active_editor(w, cx);
+                }
             }
             cx.notify();
         } else {
+            if self.layout.explorer == PanelSlot::Hidden {
+                self.set_explorer_side_open(true, cx);
+            }
             self.show_agents_panel(cx);
         }
     }
@@ -6044,9 +6168,10 @@ impl Workbench {
     fn render_sidebar_segments(&self, cx: &Context<Self>) -> impl IntoElement {
         let tokens = self.ui_tokens();
         let metrics = self.ui_metrics();
-        let explorer_active = self.left_open && self.left_panel == LeftPanel::Explorer;
-        let search_active = self.left_open && self.left_panel == LeftPanel::Search;
-        let agents_active = self.left_open
+        let explorer_side_open = self.is_explorer_side_open();
+        let explorer_active = explorer_side_open && self.left_panel == LeftPanel::Explorer;
+        let search_active = explorer_side_open && self.left_panel == LeftPanel::Search;
+        let agents_active = explorer_side_open
             && self.left_panel == LeftPanel::Agents
             && !self.diff_open
             && !self.git_graph_open;
@@ -6273,7 +6398,7 @@ impl Workbench {
                     } else {
                         tokens.input_bg
                     })
-                    .text_color(if self.left_open {
+                    .text_color(if self.is_explorer_side_open() {
                         tokens.selected_fg
                     } else {
                         tokens.fg_primary
@@ -6282,7 +6407,8 @@ impl Workbench {
                         MouseButton::Left,
                         cx.listener(|this, _e, _w, cx| {
                             cx.stop_propagation();
-                            this.left_open = !this.left_open;
+                            let open = !this.is_explorer_side_open();
+                            this.set_explorer_side_open(open, cx);
                             cx.notify();
                         }),
                     )
@@ -7062,7 +7188,7 @@ impl Render for Workbench {
             center = center.child(self.render_empty_state(cx));
         }
 
-        let in_agents_view = self.left_open
+        let in_agents_view = self.is_explorer_side_open()
             && self.left_panel == LeftPanel::Agents
             && !self.diff_open
             && !self.git_graph_open;
@@ -7118,10 +7244,12 @@ impl Render for Workbench {
             body = body.child(self.render_activity_bar(cx));
         }
 
-        let hide_center = (self.left_open && self.left_maximized)
+        let left_has_panel =
+            self.layout.explorer == PanelSlot::Left || self.layout.git == PanelSlot::Left;
+        let hide_center = (self.left_open && left_has_panel && self.left_maximized)
             || (self.right_open && self.right_maximized);
 
-        if self.left_open && !(self.right_open && self.right_maximized) {
+        if self.left_open && left_has_panel && !(self.right_open && self.right_maximized) {
             let left_slot = if self.layout.git == PanelSlot::Left
                 && self.layout.explorer != PanelSlot::Left
             {
@@ -7183,8 +7311,32 @@ impl Render for Workbench {
 
         if self.right_open && !(self.left_open && self.left_maximized) {
             let right_slot = if self.layout.explorer == PanelSlot::Right
-                && self.layout.git != PanelSlot::Right
+                && self.layout.git == PanelSlot::Right
             {
+                let container = div()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex_1()
+                            .overflow_hidden()
+                            .child(self.render_left_sidebar(cx)),
+                    )
+                    .child(div().h(px(2.0)).w_full().bg(hsla(t.panel_border)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .overflow_hidden()
+                            .child(self.render_right_sidebar(cx)),
+                    );
+                if self.right_maximized {
+                    container.flex_1().min_w_0()
+                } else {
+                    container.w(px(self.right_width)).flex_shrink_0()
+                }
+            } else if self.layout.explorer == PanelSlot::Right {
                 let container = div()
                     .h_full()
                     .overflow_hidden()
@@ -7197,7 +7349,6 @@ impl Render for Workbench {
             } else if self.layout.terminal == TerminalSlot::Right
                 && self.terminal_open
                 && self.layout.git != PanelSlot::Right
-                && self.layout.explorer != PanelSlot::Right
             {
                 let container = div()
                     .h_full()
@@ -7268,10 +7419,17 @@ impl Render for Workbench {
             shell = shell.child(self.render_floating_split_dock(cx));
         }
 
+        let (ui_font_base, ui_font_italic) = self
+            .ui_font_family
+            .as_deref()
+            .map(crate::editor::font::split_font_spec)
+            .map(|(f, it)| ((!f.is_empty()).then(|| f.to_string()), it))
+            .unwrap_or((None, false));
         let mut root = div()
             .id("workbench-root")
             .relative()
-            .when_some(self.ui_font_family.clone(), |el, family| el.font_family(family))
+            .when_some(ui_font_base, |el, family| el.font_family(family))
+            .when(ui_font_italic, |el| el.italic())
             .track_focus(&self.focus_handle)
             .size_full()
             .flex()

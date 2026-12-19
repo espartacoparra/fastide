@@ -162,15 +162,12 @@ impl Workbench {
             }
             "workbench.action.zoomReset" => self.set_editor_zoom(1.0, cx),
             "workbench.action.toggleSidebarVisibility" => {
-                self.left_open = !self.left_open;
+                let open = !self.is_explorer_side_open();
+                self.set_explorer_side_open(open, cx);
                 cx.notify();
             }
             "workbench.action.toggleAuxiliaryBar" => {
-                self.right_open = !self.right_open;
-                if self.right_open {
-                    self.refresh_git(cx);
-                }
-                cx.notify();
+                self.toggle_git_side(window, cx);
             }
             "workbench.action.terminal.toggleTerminal" => {
                 self.toggle_terminal(window, cx);
@@ -261,9 +258,11 @@ impl Workbench {
                         .get(self.active_tab)
                         .and_then(|e| e.read(cx).file_path().cloned());
                     let scale = self.editor_font_scale;
+                    let font_family = self.ui_font_family.clone();
                     let split = cx.new(|cx| {
                         let mut e = EditorView::new(path, window, cx);
                         e.font_scale = scale;
+                        e.font_family = font_family;
                         e
                     });
                     let fh = split.read(cx).focus_handle(cx);

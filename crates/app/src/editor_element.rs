@@ -147,9 +147,8 @@ impl Element for EditorElement {
     ) -> Self::PrepaintState {
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
 
-        let font = EditorView::mono_font();
-
         let (
+            font_family,
             font_scale,
             word_wrap,
             total_lines,
@@ -172,6 +171,7 @@ impl Element for EditorElement {
             raw_lines,
         ) = {
             let view = self.editor.read(cx);
+            let font_family = view.font_family.clone();
             let font_scale = view.font_scale;
             let word_wrap = view.word_wrap;
             let line_h_px = LINE_HEIGHT_PX * font_scale;
@@ -291,6 +291,7 @@ impl Element for EditorElement {
             };
             let is_focused = view.focus_handle.is_focused(window);
             (
+                font_family,
                 font_scale,
                 word_wrap,
                 total_lines,
@@ -314,6 +315,7 @@ impl Element for EditorElement {
             )
         };
 
+        let font = EditorView::mono_font_for(font_family.as_deref());
         let line_height = px(LINE_HEIGHT_PX * font_scale);
         let font_size = px(FONT_SIZE_PX * font_scale);
 

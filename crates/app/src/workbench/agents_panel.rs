@@ -254,7 +254,7 @@ impl Workbench {
             self.close_git_graph();
         }
         self.left_panel = LeftPanel::Agents;
-        self.left_open = true;
+        self.set_explorer_side_open(true, cx);
         cx.notify();
     }
 
@@ -290,7 +290,7 @@ impl Workbench {
     pub(super) fn create_agent_workspace(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
         let label = workspace_display_name(&dir);
         let created = add_agent_workspace_for_dir(&mut self.agent_manager, dir);
-        self.left_open = true;
+        self.set_explorer_side_open(true, cx);
         self.left_panel = LeftPanel::Agents;
         self.notice = Some(if created {
             format!("Created agent workspace {label}")

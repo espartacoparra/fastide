@@ -419,21 +419,44 @@ impl Workbench {
         }
         let char_w = Self::terminal_char_width(window);
         let viewport = window.viewport_size();
-        let mut center_w = f32::from(viewport.width) - ACTIVITY_BAR_WIDTH;
-        if self.left_open {
+        let in_agents_view = self.is_explorer_side_open()
+            && self.left_panel == super::LeftPanel::Agents
+            && !self.diff_open
+            && !self.git_graph_open;
+        let has_activity_bar = self.ui_metrics().show_activity_bar && self.layout.activity_bar;
+        let mut center_w = f32::from(viewport.width)
+            - if has_activity_bar {
+                ACTIVITY_BAR_WIDTH
+            } else {
+                0.0
+            };
+        let left_has_panel = self.layout.explorer == super::layout::PanelSlot::Left
+            || self.layout.git == super::layout::PanelSlot::Left;
+        if self.left_open && left_has_panel {
             center_w -= self.left_width + RESIZE_HANDLE_PX;
         }
         if self.right_open {
             center_w -= self.right_width + RESIZE_HANDLE_PX;
         }
+        let term_w = if !in_agents_view
+            && self.layout.terminal == super::layout::TerminalSlot::Right
+            && self.layout.git != super::layout::PanelSlot::Right
+            && self.layout.explorer != super::layout::PanelSlot::Right
+        {
+            self.right_width
+        } else {
+            center_w
+        };
         let inset = self.terminal_body_inset();
-        let cols = ((center_w - TERM_PADDING_PX * 2.0 - inset * 2.0) / char_w)
+        let cols = ((term_w - TERM_PADDING_PX * 2.0 - inset * 2.0) / char_w)
             .floor()
             .max(20.0) as u16;
-        let body_h = self.effective_terminal_height(window)
-            - self.terminal_header_px()
-            - TERM_PADDING_PX * 2.0
-            - inset * 2.0;
+        let panel_h = if in_agents_view || self.terminal_maximized {
+            (f32::from(viewport.height) - self.ui_metrics().titlebar_height - 24.0).max(120.0)
+        } else {
+            self.effective_terminal_height(window)
+        };
+        let body_h = panel_h - self.terminal_header_px() - TERM_PADDING_PX * 2.0 - inset * 2.0;
         let rows = (body_h / TERM_LINE_PX).floor().max(1.0) as u16;
         (rows, cols)
     }
