@@ -494,4 +494,50 @@ mod tests {
             ResolveOutcome::Matched("workbench.action.terminal.new".to_string())
         );
     }
+
+    #[test]
+    fn ctrl_shift_b_and_w_resolve_terminal_and_workspace_switchers() {
+        let km = Keymap::from_preset(Preset::Vscode);
+        let mut resolver = KeymapResolver::new();
+        let empty = ContextMap::new();
+        let in_terminal = ctx_with(&[("terminalFocus", true)], &[]);
+
+        for ctx in [&empty, &in_terminal] {
+            let ctrl_shift_b = KeyChord::parse("ctrl+shift+b").unwrap();
+            assert_eq!(
+                resolver.resolve(&km, ctrl_shift_b, ctx),
+                ResolveOutcome::Matched("workbench.action.terminal.switch".to_string())
+            );
+            let ctrl_shift_w = KeyChord::parse("ctrl+shift+w").unwrap();
+            assert_eq!(
+                resolver.resolve(&km, ctrl_shift_w, ctx),
+                ResolveOutcome::Matched("workbench.action.workspace.switch".to_string())
+            );
+        }
+
+        // Existing Ctrl+B (!terminalFocus) and Ctrl+W (closeActiveEditor) remain intact.
+        assert_eq!(
+            resolver.resolve(&km, KeyChord::parse("ctrl+b").unwrap(), &empty),
+            ResolveOutcome::Matched("workbench.action.toggleSidebarVisibility".to_string())
+        );
+        assert_eq!(
+            resolver.resolve(&km, KeyChord::parse("ctrl+b").unwrap(), &in_terminal),
+            ResolveOutcome::NoMatch
+        );
+        assert_eq!(
+            resolver.resolve(&km, KeyChord::parse("ctrl+w").unwrap(), &empty),
+            ResolveOutcome::Matched("workbench.action.closeActiveEditor".to_string())
+        );
+
+        // macOS preset maps Cmd+Shift+B and Cmd+Shift+W.
+        let mac_km = Keymap::from_preset(Preset::Macos);
+        assert_eq!(
+            resolver.resolve(&mac_km, KeyChord::parse("cmd+shift+b").unwrap(), &in_terminal),
+            ResolveOutcome::Matched("workbench.action.terminal.switch".to_string())
+        );
+        assert_eq!(
+            resolver.resolve(&mac_km, KeyChord::parse("cmd+shift+w").unwrap(), &in_terminal),
+            ResolveOutcome::Matched("workbench.action.workspace.switch".to_string())
+        );
+    }
 }

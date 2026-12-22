@@ -72,6 +72,8 @@ pub(crate) fn preset_bindings(preset: Preset) -> Vec<RawBinding> {
         // Ctrl+T launches a terminal (workspace picker -> name modal).
         ("{m}+t", "workbench.action.terminal.launch", None),
         ("{m}+shift+t", "workbench.action.terminal.new", None),
+        ("{m}+shift+b", "workbench.action.terminal.switch", None),
+        ("{m}+shift+w", "workbench.action.workspace.switch", None),
         // Ctrl+J launches an agent (workspace picker -> agent picker -> name modal).
         ("ctrl+j", "agents.launch", None),
         ("ctrl+ñ", "workbench.action.terminal.toggleTerminal", None),

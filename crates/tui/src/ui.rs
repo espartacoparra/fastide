@@ -2378,6 +2378,8 @@ fn draw_palette(frame: &mut Frame, app: &TuiApp, area: Rect) {
         PaletteMode::GitMenu => " Git Options ",
         PaletteMode::GitBranches => " Switch Branch ",
         PaletteMode::FileHistory => " Git File History ",
+        PaletteMode::SwitchTerminal => " Switch Terminal / Agent ",
+        PaletteMode::SwitchWorkspace => " Switch Workspace ",
     };
 
     let block = Block::default()

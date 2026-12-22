@@ -186,6 +186,12 @@ impl Workbench {
             "workbench.action.terminal.launch" => {
                 self.launch_terminal_flow(window, cx);
             }
+            "workbench.action.terminal.switch" => {
+                self.open_palette(PaletteMode::SwitchTerminal, window, cx);
+            }
+            "workbench.action.workspace.switch" => {
+                self.open_palette(PaletteMode::SwitchWorkspace, window, cx);
+            }
             "workbench.action.terminal.kill" => {
                 self.kill_terminal(self.active_terminal, window, cx);
             }

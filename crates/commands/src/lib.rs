@@ -209,6 +209,16 @@ pub const BUILTIN_COMMANDS: &[CommandMeta] = &[
         "Launch Terminal (Pick Workspace)",
     ),
     CommandMeta::new(
+        "workbench.action.terminal.switch",
+        "Terminal",
+        "Switch Terminal or Agent",
+    ),
+    CommandMeta::new(
+        "workbench.action.workspace.switch",
+        "Workspaces",
+        "Switch Workspace",
+    ),
+    CommandMeta::new(
         "workbench.action.terminal.kill",
         "Terminal",
         "Kill the Active Terminal Instance",
@@ -605,6 +615,28 @@ mod tests {
             .search("font family")
             .iter()
             .any(|m| m.id == "workbench.action.selectFont"));
+    }
+
+    #[test]
+    fn switch_terminal_and_workspace_commands_are_registered() {
+        let reg = CommandRegistry::with_builtins();
+        let term = reg
+            .get("workbench.action.terminal.switch")
+            .expect("SwitchTerminal command registered");
+        assert_eq!(term.display_label(), "Terminal: Switch Terminal or Agent");
+        assert!(reg
+            .search("switch terminal")
+            .iter()
+            .any(|m| m.id == "workbench.action.terminal.switch"));
+
+        let ws = reg
+            .get("workbench.action.workspace.switch")
+            .expect("SwitchWorkspace command registered");
+        assert_eq!(ws.display_label(), "Workspaces: Switch Workspace");
+        assert!(reg
+            .search("switch workspace")
+            .iter()
+            .any(|m| m.id == "workbench.action.workspace.switch"));
     }
 
     #[test]

@@ -298,6 +298,20 @@ impl Workbench {
                 .iter()
                 .position(|p| *p == self.layout.preset)
                 .unwrap_or(0)
+        } else if mode == PaletteMode::SwitchTerminal {
+            self.theme_before_preview = None;
+            self.layout_before_preview = None;
+            self.filtered_switch_terminals()
+                .iter()
+                .position(|entry| entry.is_active)
+                .unwrap_or(0)
+        } else if mode == PaletteMode::SwitchWorkspace {
+            self.theme_before_preview = None;
+            self.layout_before_preview = None;
+            self.filtered_switch_workspaces()
+                .iter()
+                .position(|entry| entry.is_active)
+                .unwrap_or(0)
         } else {
             self.theme_before_preview = None;
             self.layout_before_preview = None;
@@ -682,6 +696,68 @@ impl Workbench {
             .collect()
     }
 
+    fn filtered_switch_terminals(&self) -> Vec<SwitchTerminalEntry> {
+        let standalone_titles: Vec<(usize, String)> = self
+            .terminals
+            .iter()
+            .enumerate()
+            .map(|(slot, term)| (slot, term.title().to_string()))
+            .collect();
+        build_switch_terminal_entries(
+            &self.agent_manager,
+            &self.agent_terminals,
+            &standalone_titles,
+            self.active_terminal,
+            self.terminal_open,
+            self.palette_query.as_str(),
+        )
+    }
+
+    fn filtered_switch_workspaces(&self) -> Vec<SwitchWorkspaceEntry> {
+        build_switch_workspace_entries(&self.agent_manager, self.palette_query.as_str())
+    }
+
+    fn activate_switched_terminal(
+        &mut self,
+        target: SwitchTerminalTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            SwitchTerminalTarget::Agent(agent_id) => {
+                self.focus_agent(agent_id, window, cx);
+            }
+            SwitchTerminalTarget::StandaloneSlot(slot) => {
+                if slot < self.terminals.len() {
+                    self.active_terminal = slot;
+                    self.terminal_open = true;
+                    self.focus_terminal(window, cx);
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    fn activate_switched_workspace(
+        &mut self,
+        workspace_id: u64,
+        was_in_terminal: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_agent_workspace(workspace_id, cx);
+        if let Some(agent_id) = self.agent_manager.active_agent_id() {
+            let has_live_slot = self
+                .agent_terminals
+                .get(&agent_id)
+                .copied()
+                .is_some_and(|slot| slot < self.terminals.len());
+            if has_live_slot && (was_in_terminal || self.terminal_open) {
+                self.focus_agent(agent_id, window, cx);
+            }
+        }
+    }
+
     fn palette_item_count(&self) -> usize {
         match self.palette_mode {
             PaletteMode::Commands => self
@@ -701,6 +777,8 @@ impl Workbench {
             PaletteMode::RemoveFolder => self.filtered_workspace_roots().len(),
             PaletteMode::PickProjectRoot => self.filtered_workspace_roots().len(),
             PaletteMode::PickAgentHarness => self.filtered_agent_harnesses().len(),
+            PaletteMode::SwitchTerminal => self.filtered_switch_terminals().len(),
+            PaletteMode::SwitchWorkspace => self.filtered_switch_workspaces().len(),
             PaletteMode::MoveToFolder => self.filtered_move_dirs().len(),
             PaletteMode::References => self.reference_items.len().min(12),
             PaletteMode::ThemePicker => self.filtered_themes().len(),
@@ -1039,6 +1117,27 @@ impl Workbench {
                     self.close_palette(window, cx);
                 }
             }
+            PaletteMode::SwitchTerminal => {
+                let target = self
+                    .filtered_switch_terminals()
+                    .get(self.palette_selected)
+                    .map(|entry| entry.target);
+                self.close_palette(window, cx);
+                if let Some(target) = target {
+                    self.activate_switched_terminal(target, window, cx);
+                }
+            }
+            PaletteMode::SwitchWorkspace => {
+                let was_in_terminal = self.input_focus == super::InputFocus::Terminal;
+                let ws_id = self
+                    .filtered_switch_workspaces()
+                    .get(self.palette_selected)
+                    .map(|entry| entry.workspace_id);
+                self.close_palette(window, cx);
+                if let Some(ws_id) = ws_id {
+                    self.activate_switched_workspace(ws_id, was_in_terminal, window, cx);
+                }
+            }
             PaletteMode::Completion => {
                 let chosen = self
                     .filtered_completions()
@@ -1111,6 +1210,14 @@ impl Workbench {
             PaletteMode::PickAgentHarness => (
                 "Agent → ",
                 "Select which agent to launch (Enter to name and start)...",
+            ),
+            PaletteMode::SwitchTerminal => (
+                "Terminal / Agent → ",
+                "Switch terminal or agent (Ctrl+Shift+B)...",
+            ),
+            PaletteMode::SwitchWorkspace => (
+                "Workspace → ",
+                "Switch workspace (Ctrl+Shift+W)...",
             ),
             PaletteMode::MoveToFolder => {
                 ("Move To → ", "Filter destination folder (Enter to move)...")
@@ -2540,6 +2647,148 @@ impl Workbench {
                     );
                 }
             }
+            PaletteMode::SwitchTerminal => {
+                let entries = self.filtered_switch_terminals();
+                if entries.is_empty() {
+                    list = list.child(
+                        div()
+                            .px(px(12.0))
+                            .py(px(10.0))
+                            .text_size(px(12.0))
+                            .text_color(hsla(t.muted_fg))
+                            .child("No open terminals or agents"),
+                    );
+                }
+                for (idx, entry) in entries.into_iter().enumerate() {
+                    let selected = idx == self.palette_selected;
+                    let target = entry.target;
+                    let mut meta_parts: Vec<String> = Vec::new();
+                    meta_parts.push(entry.harness_label.to_string());
+                    if let Some(ws) = &entry.workspace_name {
+                        meta_parts.push(ws.clone());
+                    }
+                    if let Some(status) = entry.status_label {
+                        meta_parts.push(status.to_string());
+                    }
+                    if entry.is_active {
+                        meta_parts.push("active".to_string());
+                    }
+                    let detail = meta_parts.join(" · ");
+                    list = list.child(
+                        div()
+                            .id(("palette-switch-term", idx))
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .cursor(CursorStyle::PointingHand)
+                            .rounded(px(metrics.control_radius))
+                            .bg(if selected {
+                                tokens.selected_bg
+                            } else {
+                                tokens.surface_elevated
+                            })
+                            .hover(|s| if selected { s } else { s.bg(tokens.hover_bg) })
+                            .text_size(px(13.0))
+                            .text_color(if selected {
+                                tokens.selected_fg
+                            } else {
+                                hsla(t.editor_fg)
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _e, w, cx| {
+                                    this.close_palette(w, cx);
+                                    this.activate_switched_terminal(target, w, cx);
+                                }),
+                            )
+                            .child(entry.name)
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(hsla(t.muted_fg))
+                                    .child(detail),
+                            ),
+                    );
+                }
+            }
+            PaletteMode::SwitchWorkspace => {
+                let entries = self.filtered_switch_workspaces();
+                if entries.is_empty() {
+                    list = list.child(
+                        div()
+                            .px(px(12.0))
+                            .py(px(10.0))
+                            .text_size(px(12.0))
+                            .text_color(hsla(t.muted_fg))
+                            .child("No workspaces"),
+                    );
+                }
+                for (idx, entry) in entries.into_iter().enumerate() {
+                    let selected = idx == self.palette_selected;
+                    let ws_id = entry.workspace_id;
+                    let sessions_label = if entry.session_count == 1 {
+                        "1 session".to_string()
+                    } else {
+                        format!("{} sessions", entry.session_count)
+                    };
+                    let mut detail_parts = vec![
+                        sessions_label,
+                        entry.cwd.to_string_lossy().into_owned(),
+                    ];
+                    if entry.is_active {
+                        detail_parts.push("active".to_string());
+                    }
+                    let detail = detail_parts.join(" · ");
+                    list = list.child(
+                        div()
+                            .id(("palette-switch-ws", idx))
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .cursor(CursorStyle::PointingHand)
+                            .rounded(px(metrics.control_radius))
+                            .bg(if selected {
+                                tokens.selected_bg
+                            } else {
+                                tokens.surface_elevated
+                            })
+                            .hover(|s| if selected { s } else { s.bg(tokens.hover_bg) })
+                            .text_size(px(13.0))
+                            .text_color(if selected {
+                                tokens.selected_fg
+                            } else {
+                                hsla(t.editor_fg)
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _e, w, cx| {
+                                    let was_in_terminal =
+                                        this.input_focus == super::InputFocus::Terminal;
+                                    this.close_palette(w, cx);
+                                    this.activate_switched_workspace(
+                                        ws_id,
+                                        was_in_terminal,
+                                        w,
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .child(entry.name)
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(hsla(t.muted_fg))
+                                    .child(detail),
+                            ),
+                    );
+                }
+            }
         }
 
         let mut input_row = div()
@@ -2616,6 +2865,141 @@ impl Workbench {
                     ),
             )
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SwitchTerminalTarget {
+    Agent(u64),
+    StandaloneSlot(usize),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SwitchTerminalEntry {
+    target: SwitchTerminalTarget,
+    name: String,
+    workspace_name: Option<String>,
+    harness_label: &'static str,
+    status_label: Option<&'static str>,
+    is_active: bool,
+    is_active_workspace: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SwitchWorkspaceEntry {
+    workspace_id: u64,
+    name: String,
+    cwd: PathBuf,
+    session_count: usize,
+    is_active: bool,
+}
+
+fn build_switch_terminal_entries(
+    agent_manager: &workspace::AgentManagerState,
+    agent_terminals: &std::collections::HashMap<u64, usize>,
+    standalone_titles: &[(usize, String)],
+    active_terminal: usize,
+    terminal_open: bool,
+    query: &str,
+) -> Vec<SwitchTerminalEntry> {
+    let q = query.trim().to_ascii_lowercase();
+    let active_ws_id = agent_manager.active_workspace_id();
+    let active_agent_id = agent_manager.active_agent_id();
+
+    let mut entries: Vec<SwitchTerminalEntry> = Vec::new();
+    for agent in agent_manager.agents() {
+        let workspace_name = agent_manager
+            .workspaces()
+            .iter()
+            .find(|ws| ws.id == agent.workspace_id)
+            .map(|ws| ws.name.clone());
+        let harness_label = agent.harness.label();
+        let status_label = Some(match agent.status {
+            workspace::AgentStatus::Working => "working",
+            workspace::AgentStatus::Blocked => "blocked",
+            workspace::AgentStatus::Idle => "idle",
+            workspace::AgentStatus::Done => "done",
+            workspace::AgentStatus::Failed => "failed",
+        });
+        let is_active = active_agent_id == Some(agent.id);
+        let is_active_workspace = active_ws_id == Some(agent.workspace_id);
+        entries.push(SwitchTerminalEntry {
+            target: SwitchTerminalTarget::Agent(agent.id),
+            name: agent.name.clone(),
+            workspace_name,
+            harness_label,
+            status_label,
+            is_active,
+            is_active_workspace,
+        });
+    }
+
+    // Active workspace's sessions come first, preserving relative order.
+    entries.sort_by_key(|e| !e.is_active_workspace);
+
+    for (slot, title) in standalone_titles {
+        if agent_terminals.values().any(|&mapped| mapped == *slot) {
+            continue;
+        }
+        let name = if title.trim().is_empty() {
+            format!("Terminal #{}", slot + 1)
+        } else {
+            title.clone()
+        };
+        entries.push(SwitchTerminalEntry {
+            target: SwitchTerminalTarget::StandaloneSlot(*slot),
+            name,
+            workspace_name: None,
+            harness_label: "Terminal",
+            status_label: None,
+            is_active: terminal_open && active_terminal == *slot,
+            is_active_workspace: false,
+        });
+    }
+
+    if q.is_empty() {
+        return entries;
+    }
+
+    entries
+        .into_iter()
+        .filter(|e| {
+            e.name.to_ascii_lowercase().contains(&q)
+                || e.harness_label.to_ascii_lowercase().contains(&q)
+                || e.workspace_name
+                    .as_deref()
+                    .is_some_and(|w| w.to_ascii_lowercase().contains(&q))
+                || e.status_label
+                    .is_some_and(|s| s.to_ascii_lowercase().contains(&q))
+        })
+        .collect()
+}
+
+fn build_switch_workspace_entries(
+    agent_manager: &workspace::AgentManagerState,
+    query: &str,
+) -> Vec<SwitchWorkspaceEntry> {
+    let q = query.trim().to_ascii_lowercase();
+    let active_ws_id = agent_manager.active_workspace_id();
+    agent_manager
+        .workspaces()
+        .iter()
+        .filter(|ws| {
+            q.is_empty()
+                || ws.name.to_ascii_lowercase().contains(&q)
+                || ws.cwd.to_string_lossy().to_ascii_lowercase().contains(&q)
+        })
+        .map(|ws| SwitchWorkspaceEntry {
+            workspace_id: ws.id,
+            name: ws.name.clone(),
+            cwd: ws.cwd.clone(),
+            session_count: agent_manager
+                .agents()
+                .iter()
+                .filter(|a| a.workspace_id == ws.id)
+                .count(),
+            is_active: active_ws_id == Some(ws.id),
+        })
+        .collect()
 }
 
 /// Splits a workspace-relative path into `(file_name, Option<dir_path>)` so
@@ -2742,5 +3126,65 @@ mod tests {
             ("main.rs", Some(r"crates\app\src"))
         );
         assert_eq!(split_quick_open_display("Cargo.toml"), ("Cargo.toml", None));
+    }
+
+    #[test]
+    fn switch_terminal_entries_prioritize_active_workspace_and_dedupe_agent_slots() {
+        let mut mgr = workspace::AgentManagerState::new();
+        let ws_a = mgr.create_workspace("alpha", PathBuf::from("/tmp/alpha"));
+        let ws_b = mgr.create_workspace("beta", PathBuf::from("/tmp/beta"));
+        let a1 = mgr.add_agent(ws_a, workspace::AgentHarness::Shell, PathBuf::from("/tmp/alpha"));
+        mgr.rename_agent(a1, "api");
+        let b1 = mgr.add_agent(ws_b, workspace::AgentHarness::Claude, PathBuf::from("/tmp/beta"));
+        mgr.rename_agent(b1, "bot");
+        mgr.select_workspace(ws_a);
+        mgr.select_agent(a1);
+
+        let mut agent_terminals = std::collections::HashMap::new();
+        agent_terminals.insert(a1, 0);
+        agent_terminals.insert(b1, 1);
+        let standalone = vec![
+            (0, "api".to_string()),
+            (1, "bot".to_string()),
+            (2, "scratch".to_string()),
+        ];
+
+        let all = build_switch_terminal_entries(&mgr, &agent_terminals, &standalone, 0, true, "");
+        assert_eq!(all.len(), 3);
+        // Active workspace (alpha) first, then beta, then standalone slot 2 (slots 0 & 1 deduped).
+        assert_eq!(all[0].target, SwitchTerminalTarget::Agent(a1));
+        assert!(all[0].is_active);
+        assert_eq!(all[1].target, SwitchTerminalTarget::Agent(b1));
+        assert_eq!(all[2].target, SwitchTerminalTarget::StandaloneSlot(2));
+        assert_eq!(all[2].name, "scratch");
+
+        // Filter by workspace name or harness.
+        let filtered =
+            build_switch_terminal_entries(&mgr, &agent_terminals, &standalone, 0, true, "claude");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].target, SwitchTerminalTarget::Agent(b1));
+    }
+
+    #[test]
+    fn switch_workspace_entries_lists_and_filters_workspaces() {
+        let mut mgr = workspace::AgentManagerState::new();
+        let ws_a = mgr.create_workspace("alpha", PathBuf::from("/work/alpha"));
+        let ws_b = mgr.create_workspace("beta", PathBuf::from("/work/beta"));
+        mgr.add_agent(ws_a, workspace::AgentHarness::Shell, PathBuf::from("/work/alpha"));
+        mgr.add_agent(ws_a, workspace::AgentHarness::Pi, PathBuf::from("/work/alpha"));
+        mgr.select_workspace(ws_b);
+
+        let all = build_switch_workspace_entries(&mgr, "");
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].name, "alpha");
+        assert_eq!(all[0].session_count, 2);
+        assert!(!all[0].is_active);
+        assert_eq!(all[1].name, "beta");
+        assert_eq!(all[1].session_count, 0);
+        assert!(all[1].is_active);
+
+        let filtered = build_switch_workspace_entries(&mgr, "alp");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].workspace_id, ws_a);
     }
 }

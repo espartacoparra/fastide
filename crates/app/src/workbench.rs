@@ -98,6 +98,8 @@ enum PaletteMode {
     RemoveFolder,
     PickProjectRoot,
     PickAgentHarness,
+    SwitchTerminal,
+    SwitchWorkspace,
     MoveToFolder,
     SaveAs,
     References,
@@ -8082,6 +8084,13 @@ mod tests {
         // Both Ctrl+Shift+T and Ctrl+Shift+L bypass the PTY so they work while a terminal is focused.
         assert!(terminal_skips_shell(true, true, false, "t", None));
         assert!(terminal_skips_shell(true, true, false, "l", None));
+        // Ctrl+Shift+B (terminal/agent switcher) and Ctrl+Shift+W (workspace switcher) also bypass PTY.
+        assert!(terminal_skips_shell(true, true, false, "b", None));
+        assert!(terminal_skips_shell(true, true, false, "w", None));
+        // Plain Ctrl+B and Ctrl+Shift+C/V still stay in the terminal PTY.
+        assert!(!terminal_skips_shell(true, false, false, "b", None));
+        assert!(!terminal_skips_shell(true, true, false, "c", None));
+        assert!(!terminal_skips_shell(true, true, false, "v", None));
     }
 
     #[test]

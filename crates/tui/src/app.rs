@@ -416,6 +416,8 @@ pub enum PaletteMode {
     GitMenu,
     GitBranches,
     FileHistory,
+    SwitchTerminal,
+    SwitchWorkspace,
 }
 
 #[derive(Debug, Clone)]
@@ -686,6 +688,16 @@ pub const COMMANDS: &[CommandEntry] = &[
         shortcut: "F4",
     },
     CommandEntry {
+        id: "workbench.action.terminal.switch",
+        label: "Terminal: Switch Terminal or Agent",
+        shortcut: "Ctrl+Shift+B",
+    },
+    CommandEntry {
+        id: "workbench.action.workspace.switch",
+        label: "Workspaces: Switch Workspace",
+        shortcut: "Ctrl+Shift+W",
+    },
+    CommandEntry {
         id: "view.layoutPreset",
         label: "View: Select Layout Preset...",
         shortcut: "Alt+P",
@@ -928,6 +940,7 @@ pub struct TuiApp {
 
     // Command palette & modals
     pub palette_mode: PaletteMode,
+    palette_return_focus: Option<FocusPane>,
     pub palette_query: TextInputState,
     pub palette_selected: usize,
     pub palette_files: Vec<PathBuf>,
@@ -1111,6 +1124,7 @@ impl TuiApp {
             agents_selected: 0,
             agents_scroll: 0,
             palette_mode: PaletteMode::Commands,
+            palette_return_focus: None,
             palette_query: TextInputState::new(),
             palette_selected: 0,
             palette_files: Vec::new(),
@@ -4559,7 +4573,7 @@ impl TuiApp {
         let is_workbench_shortcut = matches!(
             (ctrl, shift, alt, key.code),
             (false, false, false, KeyCode::F(1) | KeyCode::F(6))
-                | (true, true, false, KeyCode::Char('P' | 'p'))
+                | (true, true, false, KeyCode::Char('P' | 'p' | 'B' | 'b' | 'W' | 'w'))
                 | (true, false, false, KeyCode::Char('p' | 's' | 'q'))
                 | (false, false, true, KeyCode::Char('e' | 'g' | 's' | 't' | 'p' | 'l' | 'o' | 'a'))
         );
@@ -4653,6 +4667,9 @@ impl TuiApp {
     // ────────────────────────── Palette & Commands ──────────────────────────
 
     pub fn open_palette(&mut self, mode: PaletteMode) {
+        if self.focus != FocusPane::Palette {
+            self.palette_return_focus = Some(self.focus);
+        }
         self.palette_mode = mode;
         self.palette_query.clear();
         self.palette_selected = 0;
@@ -4716,6 +4733,24 @@ impl TuiApp {
                     {
                         self.palette_selected = idx;
                     }
+                }
+            }
+            PaletteMode::SwitchTerminal => {
+                if let Some(idx) = self
+                    .filtered_switch_terminal_targets()
+                    .iter()
+                    .position(|(_, _, _, is_active)| *is_active)
+                {
+                    self.palette_selected = idx;
+                }
+            }
+            PaletteMode::SwitchWorkspace => {
+                if let Some(idx) = self
+                    .filtered_switch_workspace_targets()
+                    .iter()
+                    .position(|(_, _, _, is_active)| *is_active)
+                {
+                    self.palette_selected = idx;
                 }
             }
             _ => {}
@@ -4789,7 +4824,7 @@ impl TuiApp {
         self.palette_problems.shrink_to_fit();
         self.palette_git_branches.clear();
         self.palette_git_branches.shrink_to_fit();
-        self.focus = FocusPane::Editor;
+        self.focus = self.palette_return_focus.take().unwrap_or(FocusPane::Editor);
         memory::reclaim_memory();
     }
 
@@ -5163,7 +5198,123 @@ impl TuiApp {
                     )
                 })
                 .collect(),
+            PaletteMode::SwitchTerminal => {
+                let items = self.filtered_switch_terminal_targets();
+                if items.is_empty() {
+                    vec![("No open terminals or agents".to_string(), String::new())]
+                } else {
+                    items
+                        .into_iter()
+                        .map(|(_, label, detail, _)| (label, detail))
+                        .collect()
+                }
+            }
+            PaletteMode::SwitchWorkspace => {
+                let items = self.filtered_switch_workspace_targets();
+                if items.is_empty() {
+                    vec![("No workspaces".to_string(), String::new())]
+                } else {
+                    items
+                        .into_iter()
+                        .map(|(_, label, detail, _)| (label, detail))
+                        .collect()
+                }
+            }
         }
+    }
+
+    /// Filtered list of `(Option<agent_id>, label, detail, is_active)` for `SwitchTerminal`.
+    /// `None` represents the standalone main shell terminal.
+    fn filtered_switch_terminal_targets(&self) -> Vec<(Option<u64>, String, String, bool)> {
+        let q = self.palette_query.as_str().trim().to_ascii_lowercase();
+        let active_ws_id = self.agent_manager.active_workspace_id();
+        let mut raw: Vec<(bool, Option<u64>, String, String, bool)> = Vec::new();
+
+        for agent in self.agent_manager.agents() {
+            let ws_name = self
+                .agent_manager
+                .workspaces()
+                .iter()
+                .find(|w| w.id == agent.workspace_id)
+                .map(|w| w.name.clone());
+            let status = match agent.status {
+                workspace::AgentStatus::Working => "working",
+                workspace::AgentStatus::Blocked => "blocked",
+                workspace::AgentStatus::Idle => "idle",
+                workspace::AgentStatus::Done => "done",
+                workspace::AgentStatus::Failed => "failed",
+            };
+            let is_active = self.active_agent_terminal == Some(agent.id)
+                || (self.active_agent_terminal.is_none()
+                    && self.agent_manager.active_agent_id() == Some(agent.id));
+            let mut parts = vec![agent.harness.label().to_string()];
+            if let Some(ws) = &ws_name {
+                parts.push(ws.clone());
+            }
+            parts.push(status.to_string());
+            if is_active {
+                parts.push("active".to_string());
+            }
+            let detail = parts.join(" · ");
+            let is_active_ws = active_ws_id == Some(agent.workspace_id);
+            raw.push((is_active_ws, Some(agent.id), agent.name.clone(), detail, is_active));
+        }
+
+        // Prioritize sessions in the active workspace first.
+        raw.sort_by_key(|(is_active_ws, _, _, _, _)| !*is_active_ws);
+
+        if self.terminal.is_some() {
+            let is_active = self.terminal_open && self.active_agent_terminal.is_none();
+            let detail = if is_active {
+                "Shell · active".to_string()
+            } else {
+                "Shell".to_string()
+            };
+            raw.push((false, None, "Shell".to_string(), detail, is_active));
+        }
+
+        raw.into_iter()
+            .filter(|(_, _, label, detail, _)| {
+                q.is_empty()
+                    || label.to_ascii_lowercase().contains(&q)
+                    || detail.to_ascii_lowercase().contains(&q)
+            })
+            .map(|(_, target, label, detail, is_active)| (target, label, detail, is_active))
+            .collect()
+    }
+
+    /// Filtered list of `(workspace_id, label, detail, is_active)` for `SwitchWorkspace`.
+    fn filtered_switch_workspace_targets(&self) -> Vec<(u64, String, String, bool)> {
+        let q = self.palette_query.as_str().trim().to_ascii_lowercase();
+        let active_ws_id = self.agent_manager.active_workspace_id();
+        self.agent_manager
+            .workspaces()
+            .iter()
+            .filter(|ws| {
+                q.is_empty()
+                    || ws.name.to_ascii_lowercase().contains(&q)
+                    || ws.cwd.to_string_lossy().to_ascii_lowercase().contains(&q)
+            })
+            .map(|ws| {
+                let count = self
+                    .agent_manager
+                    .agents()
+                    .iter()
+                    .filter(|a| a.workspace_id == ws.id)
+                    .count();
+                let sessions = if count == 1 {
+                    "1 session".to_string()
+                } else {
+                    format!("{count} sessions")
+                };
+                let is_active = active_ws_id == Some(ws.id);
+                let mut parts = vec![sessions, ws.cwd.display().to_string()];
+                if is_active {
+                    parts.push("active".to_string());
+                }
+                (ws.id, ws.name.clone(), parts.join(" · "), is_active)
+            })
+            .collect()
     }
 
     fn git_menu_actions(&self) -> Vec<(&'static str, String, &'static str)> {
@@ -5676,6 +5827,40 @@ impl TuiApp {
                     ));
                 }
             }
+            PaletteMode::SwitchTerminal => {
+                let target = self
+                    .filtered_switch_terminal_targets()
+                    .get(sel)
+                    .map(|(target, _, _, _)| *target);
+                self.close_palette();
+                if let Some(target) = target {
+                    match target {
+                        Some(agent_id) => self.focus_agent(agent_id),
+                        None => {
+                            self.active_agent_terminal = None;
+                            self.reveal_terminal_pane();
+                        }
+                    }
+                }
+            }
+            PaletteMode::SwitchWorkspace => {
+                let was_in_terminal = self.palette_return_focus == Some(FocusPane::Terminal);
+                let ws_id = self
+                    .filtered_switch_workspace_targets()
+                    .get(sel)
+                    .map(|(id, _, _, _)| *id);
+                self.close_palette();
+                if let Some(ws_id) = ws_id {
+                    if self.agent_manager.select_workspace(ws_id) {
+                        self.sync_active_agent_terminal();
+                        if (was_in_terminal || self.terminal_open)
+                            && self.active_agent_terminal.is_some()
+                        {
+                            self.reveal_terminal_pane();
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -5712,6 +5897,8 @@ impl TuiApp {
             "workbench.view.agents" => self.focus_agents_sidebar(),
             "view.cyclePane" => self.cycle_focus_pane(),
             "view.terminal" | "workbench.action.terminal.toggleTerminal" => self.toggle_terminal(),
+            "workbench.action.terminal.switch" => self.open_palette(PaletteMode::SwitchTerminal),
+            "workbench.action.workspace.switch" => self.open_palette(PaletteMode::SwitchWorkspace),
             "view.layoutPreset" => self.open_palette(PaletteMode::LayoutPicker),
             "view.layout" => self.open_palette(PaletteMode::LayoutConfig),
             "view.theme" | "workbench.action.selectTheme" => {
@@ -7774,6 +7961,7 @@ mod update_tests {
             ],
             cursor: (0, 0),
             scrollback: 0,
+            viewport_top: 0,
         };
         // Forward single-line selection
         assert_eq!(extract_terminal_selection(&screen, (0, 6), (0, 10)), "world");
@@ -7782,5 +7970,70 @@ mod update_tests {
             extract_terminal_selection(&screen, (1, 5), (0, 6)),
             "world\nsecond"
         );
+    }
+
+    #[test]
+    fn ctrl_shift_b_and_w_bypass_terminal_and_switch_sessions_and_workspaces() {
+        let mut app = TuiApp::new_with_session_path(Vec::new(), None);
+        let ws_a = app
+            .agent_manager
+            .create_workspace("alpha", PathBuf::from("/tmp/alpha"));
+        let ws_b = app
+            .agent_manager
+            .create_workspace("beta", PathBuf::from("/tmp/beta"));
+        let a1 = app.agent_manager.add_agent(
+            ws_a,
+            workspace::AgentHarness::Shell,
+            PathBuf::from("/tmp/alpha"),
+        );
+        app.agent_manager.rename_agent(a1, "api");
+        let b1 = app.agent_manager.add_agent(
+            ws_b,
+            workspace::AgentHarness::Claude,
+            PathBuf::from("/tmp/beta"),
+        );
+        app.agent_manager.rename_agent(b1, "bot");
+        app.agent_manager.select_workspace(ws_a);
+        app.agent_manager.select_agent(a1);
+        app.terminal_open = true;
+        app.focus = FocusPane::Terminal;
+
+        // Ctrl+Shift+B bypasses PTY and opens SwitchTerminal.
+        let ctrl_shift_b = KeyEvent::new(
+            KeyCode::Char('B'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        );
+        app.handle_key(ctrl_shift_b);
+        assert_eq!(app.focus, FocusPane::Palette);
+        assert_eq!(app.palette_mode, PaletteMode::SwitchTerminal);
+        assert_eq!(app.filtered_palette_items().len(), 2);
+
+        // Escape restores Terminal focus.
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.focus, FocusPane::Terminal);
+
+        // Open SwitchTerminal again, filter for "bot", confirm -> selects b1 & ws_b.
+        app.handle_key(ctrl_shift_b);
+        for ch in "bot".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.agent_manager.active_agent_id(), Some(b1));
+        assert_eq!(app.agent_manager.active_workspace_id(), Some(ws_b));
+
+        // Ctrl+Shift+W bypasses PTY and opens SwitchWorkspace, filtering "alpha" switches to ws_a.
+        app.focus = FocusPane::Terminal;
+        let ctrl_shift_w = KeyEvent::new(
+            KeyCode::Char('W'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        );
+        app.handle_key(ctrl_shift_w);
+        assert_eq!(app.focus, FocusPane::Palette);
+        assert_eq!(app.palette_mode, PaletteMode::SwitchWorkspace);
+        for ch in "alpha".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.agent_manager.active_workspace_id(), Some(ws_a));
     }
 }
