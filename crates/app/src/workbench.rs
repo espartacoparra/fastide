@@ -7795,7 +7795,18 @@ fn terminal_skips_shell(
         && !alt
         && matches!(
             key_lc,
-            "p" | "s" | "n" | "q" | "," | "tab" | "pageup" | "pagedown" | "=" | "+" | "-" | "0"
+            "p" | "j"
+                | "s"
+                | "n"
+                | "q"
+                | ","
+                | "tab"
+                | "pageup"
+                | "pagedown"
+                | "="
+                | "+"
+                | "-"
+                | "0"
         );
     let is_fn_workbench = !control && !alt && !shift && key_lc == "f1";
     is_toggle_term || is_ctrl_shift_workbench || is_ctrl_workbench || is_fn_workbench
@@ -7957,6 +7968,7 @@ mod tests {
         assert!(!terminal_skips_shell(true, false, false, "b", None));
         // Existing workbench shortcuts continue to bypass the shell.
         assert!(terminal_skips_shell(true, false, false, "p", None));
+        assert!(terminal_skips_shell(true, false, false, "j", None));
         assert!(terminal_skips_shell(true, false, false, ":", Some(":")));
         assert!(terminal_skips_shell(false, false, false, "f1", None));
     }
