@@ -2603,6 +2603,7 @@ impl Workbench {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _e, _w, cx| {
+                                            cx.stop_propagation();
                                             this.restore_all_git_repos(cx);
                                         }),
                                     )

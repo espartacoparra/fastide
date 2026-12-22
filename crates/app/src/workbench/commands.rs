@@ -208,7 +208,7 @@ impl Workbench {
                 cx.notify();
             }
             "workbench.view.agents" => {
-                self.show_agents_panel(cx);
+                self.toggle_agents_panel(window, cx);
             }
             "agents.launch" => {
                 self.launch_agent_flow(window, cx);

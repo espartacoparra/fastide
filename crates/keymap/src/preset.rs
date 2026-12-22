@@ -71,6 +71,7 @@ pub(crate) fn preset_bindings(preset: Preset) -> Vec<RawBinding> {
         ("ctrl+`", "workbench.action.terminal.toggleTerminal", None),
         // Ctrl+T launches a terminal (workspace picker -> name modal).
         ("{m}+t", "workbench.action.terminal.launch", None),
+        ("{m}+shift+t", "workbench.action.terminal.new", None),
         // Ctrl+J launches an agent (workspace picker -> agent picker -> name modal).
         ("ctrl+j", "agents.launch", None),
         ("ctrl+ñ", "workbench.action.terminal.toggleTerminal", None),
@@ -101,7 +102,6 @@ pub(crate) fn preset_bindings(preset: Preset) -> Vec<RawBinding> {
             Some("editorTextFocus"),
         ),
         ("{m}+w", "workbench.action.closeActiveEditor", None),
-        ("{m}+shift+t", "workbench.action.reopenClosedEditor", None),
         ("{m}+\\", "workbench.action.splitEditor", None),
         ("ctrl+tab", "workbench.action.nextEditor", None),
         ("ctrl+shift+tab", "workbench.action.previousEditor", None),

@@ -245,8 +245,10 @@ impl UiStyle {
                 ..DOCKED
             },
             UiStyle::QuietFocus => UiMetrics {
+                control_radius: 4.0,
+                overlay_radius: 8.0,
                 tab_style: TabStyle::Underline,
-                titlebar_height: 28.0,
+                titlebar_height: 34.0,
                 ..DOCKED
             },
             UiStyle::FrostStudio => UiMetrics {
@@ -281,13 +283,17 @@ impl UiStyle {
                 ..DOCKED
             },
             UiStyle::CyberpunkNetrunner => UiMetrics {
+                control_radius: 0.0,
+                overlay_radius: 2.0,
                 show_activity_bar: true,
+                mono_chrome: true,
                 tab_style: TabStyle::Angular,
                 status_bar_height: 24.0,
                 ..DOCKED
             },
             UiStyle::OrbitalFuture => UiMetrics {
                 show_activity_bar: true,
+                mono_chrome: true,
                 pane_gap: 10.0,
                 outer_padding: 10.0,
                 pane_radius: 12.0,
@@ -296,18 +302,27 @@ impl UiStyle {
                 ..DOCKED
             },
             UiStyle::GhostInTheShell => UiMetrics {
+                control_radius: 0.0,
+                overlay_radius: 2.0,
                 show_activity_bar: true,
+                mono_chrome: true,
                 tab_style: TabStyle::Indexed,
                 status_bar_height: 24.0,
                 ..DOCKED
             },
             UiStyle::MarathonRunner => UiMetrics {
+                control_radius: 0.0,
+                overlay_radius: 0.0,
                 show_activity_bar: true,
+                mono_chrome: true,
                 tab_style: TabStyle::Angular,
                 ..DOCKED
             },
             UiStyle::FalloutPipBoy => UiMetrics {
+                control_radius: 0.0,
+                overlay_radius: 2.0,
                 show_activity_bar: true,
+                mono_chrome: true,
                 pane_gap: 6.0,
                 outer_padding: 8.0,
                 tab_style: TabStyle::Angular,
@@ -315,8 +330,11 @@ impl UiStyle {
                 ..DOCKED
             },
             UiStyle::EvangelionNerv => UiMetrics {
+                control_radius: 0.0,
+                overlay_radius: 2.0,
                 show_activity_bar: true,
                 show_hazard_stripe: true,
+                mono_chrome: true,
                 tab_style: TabStyle::Angular,
                 status_bar_height: 24.0,
                 ..DOCKED
@@ -346,6 +364,7 @@ pub struct UiMetrics {
     pub show_activity_bar: bool,
     pub show_floating_editor_dock: bool,
     pub show_hazard_stripe: bool,
+    pub mono_chrome: bool,
     pub tab_style: TabStyle,
     pub titlebar_height: f32,
     pub tab_bar_height: f32,
@@ -363,8 +382,9 @@ const DOCKED: UiMetrics = UiMetrics {
     show_activity_bar: false,
     show_floating_editor_dock: false,
     show_hazard_stripe: false,
+    mono_chrome: false,
     tab_style: TabStyle::TopAccent,
-    titlebar_height: 30.0,
+    titlebar_height: 38.0,
     tab_bar_height: 34.0,
     status_bar_height: 22.0,
     header_height: 28.0,
@@ -486,6 +506,8 @@ struct Signature {
     tint_amount: f32,
     /// Inverted selection: accent fill with dark text.
     inverted: bool,
+    /// Neutral monochrome grid borders (e.g. Marathon Swiss industrial) instead of accent-tinted lines.
+    neutral_borders: bool,
 }
 
 fn signature_palette(style: UiStyle) -> Signature {
@@ -495,30 +517,35 @@ fn signature_palette(style: UiStyle) -> Signature {
             tint: [0x0d0b1a, 0xf6f1d9],
             tint_amount: 0.6,
             inverted: false,
+            neutral_borders: false,
         },
         UiStyle::OrbitalFuture => Signature {
             accent: [0x5ee7ff, 0x006d8f],
             tint: [0x0b1420, 0xe6eef5],
             tint_amount: 0.5,
             inverted: false,
+            neutral_borders: false,
         },
         UiStyle::GhostInTheShell => Signature {
             accent: [0x39ff7a, 0x1b7a2e],
             tint: [0x06140b, 0xe9f2e4],
             tint_amount: 0.6,
             inverted: false,
+            neutral_borders: false,
         },
         UiStyle::MarathonRunner => Signature {
             accent: [0xc6ff00, 0x4d6b00],
             tint: [0x000000, 0xf2f2f2],
             tint_amount: 0.5,
             inverted: true,
+            neutral_borders: true,
         },
         UiStyle::FalloutPipBoy => Signature {
             accent: [0x41ff7a, 0x0b6b2a],
             tint: [0x03150a, 0xe4efe0],
             tint_amount: 0.6,
             inverted: true,
+            neutral_borders: false,
         },
         // EvangelionNerv and any non-signature fallback.
         _ => Signature {
@@ -526,6 +553,7 @@ fn signature_palette(style: UiStyle) -> Signature {
             tint: [0x120a08, 0xf4ece6],
             tint_amount: 0.6,
             inverted: false,
+            neutral_borders: false,
         },
     }
 }
@@ -553,6 +581,18 @@ fn signature_tokens(theme: &theme::Theme, style: UiStyle) -> UiTokens {
     let selected_fg = fit_text_color(selected_fg_pref, &[selected_bg]);
     let fg_primary = fit_text_color(editor_fg, &[chrome, surface_elevated]);
 
+    let (border_subtle, border_strong) = if sig.neutral_borders {
+        (
+            hsla(editor_fg.blend(tint, 0.86)),
+            hsla(editor_fg.blend(tint, 0.72)),
+        )
+    } else {
+        (
+            hsla(accent.blend(tint, 0.84)),
+            hsla(accent.blend(tint, 0.65)),
+        )
+    };
+
     UiTokens {
         is_light,
         canvas_bg: hsla(tint),
@@ -564,12 +604,8 @@ fn signature_tokens(theme: &theme::Theme, style: UiStyle) -> UiTokens {
         active_bg: hsla(chrome.blend(accent, 0.22)),
         selected_bg: hsla(selected_bg),
         selected_fg: hsla(selected_fg),
-        border_subtle: hsla(accent.blend(tint, 0.65)),
-        border_strong: hsla(if sig.inverted {
-            accent
-        } else {
-            accent.blend(tint, 0.3)
-        }),
+        border_subtle,
+        border_strong,
         accent: hsla(accent),
         accent_fg: hsla(accent_fg),
         fg_primary: hsla(fg_primary),
@@ -735,5 +771,81 @@ mod tests {
 
     fn accent_fg_ratio(t: &UiTokens) -> f32 {
         to_rgb(t.accent_fg).contrast_ratio(to_rgb(t.accent))
+    }
+
+    #[test]
+    fn tactical_signature_styles_use_sharp_corners_and_mono_chrome() {
+        let sharp_tactical = [
+            UiStyle::CyberpunkNetrunner,
+            UiStyle::GhostInTheShell,
+            UiStyle::MarathonRunner,
+            UiStyle::FalloutPipBoy,
+            UiStyle::EvangelionNerv,
+        ];
+        for style in sharp_tactical {
+            let m = style.metrics();
+            assert_eq!(m.control_radius, 0.0, "{style:?} should have sharp control_radius");
+            assert!(
+                m.overlay_radius <= 2.0,
+                "{style:?} overlay_radius should be <= 2.0, got {}",
+                m.overlay_radius
+            );
+            assert!(m.mono_chrome, "{style:?} should enable mono_chrome");
+        }
+        assert!(
+            UiStyle::OrbitalFuture.metrics().mono_chrome,
+            "OrbitalFuture should enable mono_chrome"
+        );
+        assert!(
+            !UiStyle::LayeredAtelier.metrics().mono_chrome,
+            "LayeredAtelier should keep proportional chrome"
+        );
+    }
+
+    #[test]
+    fn signature_subtle_borders_stay_low_saturation_near_canvas() {
+        let signature_styles = [
+            UiStyle::CyberpunkNetrunner,
+            UiStyle::OrbitalFuture,
+            UiStyle::GhostInTheShell,
+            UiStyle::MarathonRunner,
+            UiStyle::FalloutPipBoy,
+            UiStyle::EvangelionNerv,
+        ];
+        for style in signature_styles {
+            let theme = theme::Theme::find_by_name(style.default_theme_name()).unwrap();
+            let t = UiTokens::resolve(&theme, style);
+            let canvas = Rgba::from(t.canvas_bg);
+            let accent = Rgba::from(t.accent);
+            let subtle = Rgba::from(t.border_subtle);
+            let dist = |a: Rgba, b: Rgba| {
+                (a.r - b.r).abs() + (a.g - b.g).abs() + (a.b - b.b).abs()
+            };
+            let accent_dist = dist(accent, canvas);
+            let subtle_dist = dist(subtle, canvas);
+            assert!(
+                subtle_dist <= accent_dist * 0.25 + 0.02,
+                "{style:?}: border_subtle too bright (subtle_dist={subtle_dist:.3}, accent_dist={accent_dist:.3})"
+            );
+        }
+    }
+
+    #[test]
+    fn marathon_uses_neutral_borders_and_spacious_titlebar() {
+        for &style in UiStyle::ALL {
+            assert!(
+                style.metrics().titlebar_height >= 34.0,
+                "{style:?} titlebar_height should be >= 34.0 for breathing room"
+            );
+        }
+        let theme = theme::Theme::find_by_name(UiStyle::MarathonRunner.default_theme_name()).unwrap();
+        let t = UiTokens::resolve(&theme, UiStyle::MarathonRunner);
+        for (label, color) in [("border_subtle", t.border_subtle), ("border_strong", t.border_strong)] {
+            assert!(
+                color.s <= 0.15,
+                "Marathon {label} should be neutral gray, got saturation {:.2}",
+                color.s
+            );
+        }
     }
 }

@@ -483,5 +483,15 @@ mod tests {
             resolver.resolve(&km, ctrl_t, &ctx),
             ResolveOutcome::Matched("workbench.action.terminal.launch".to_string())
         );
+
+        let ctrl_shift_t = KeyChord::parse("ctrl+shift+t").unwrap();
+        assert_eq!(
+            resolver.resolve(&km, ctrl_shift_t.clone(), &ctx),
+            ResolveOutcome::Matched("workbench.action.terminal.new".to_string())
+        );
+        assert_eq!(
+            resolver.resolve(&km, ctrl_shift_t, &in_editor),
+            ResolveOutcome::Matched("workbench.action.terminal.new".to_string())
+        );
     }
 }

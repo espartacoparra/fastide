@@ -929,10 +929,15 @@ impl Workbench {
             let is_active = active_agent == Some(agent.id);
             let agent_id = agent.id;
             let close_id = agent.id;
-            strip = strip.child(
+            let look = super::tab_look(
+                metrics.tab_style,
+                is_active,
+                &tokens,
+                metrics.control_radius,
+            );
+            let mut tab = super::tab_chrome(
                 div()
                     .id(("agent-tab", idx))
-                    .h_full()
                     .flex_shrink_0()
                     .whitespace_nowrap()
                     .px(px(10.0))
@@ -940,57 +945,49 @@ impl Workbench {
                     .items_center()
                     .gap(px(6.0))
                     .cursor(CursorStyle::PointingHand)
-                    .bg(if is_active {
-                        tokens.active_bg
-                    } else {
-                        tokens.chrome_bg
-                    })
-                    .text_color(if is_active {
-                        tokens.fg_primary
-                    } else {
-                        tokens.fg_muted
-                    })
-                    .border_t_2()
-                    .border_color(if is_active {
-                        tokens.accent
-                    } else {
-                        tokens.chrome_bg
-                    })
-                    .border_r_1()
-                    .text_size(px(12.0))
-                    .hover(|s| s.bg(tokens.hover_bg))
+                    .text_size(px(if metrics.mono_chrome { 11.5 } else { 12.0 }))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _e, w, cx| this.focus_agent(agent_id, w, cx)),
-                    )
-                    .child(status_mark(agent.status, 10.0, &tokens))
-                    .child(agent.name.clone())
-                    .child(
-                        div()
-                            .px(px(4.0))
-                            .rounded(px(metrics.control_radius))
-                            .bg(tokens.input_bg)
-                            .text_size(px(10.5))
-                            .text_color(tokens.fg_primary)
-                            .child(agent.harness.short_badge()),
-                    )
-                    .child(
-                        div()
-                            .id(("agent-tab-close", idx))
-                            .px(px(3.0))
-                            .text_size(px(11.0))
-                            .text_color(tokens.fg_muted)
-                            .hover(|s| s.text_color(tokens.fg_primary))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _e, w, cx| {
-                                    cx.stop_propagation();
-                                    this.close_agent(close_id, w, cx);
-                                }),
-                            )
-                            .child(icons::icon(icons::CLOSE, 11.0)),
                     ),
+                look,
+                metrics.tab_bar_height,
             );
+            if let Some(c) = look.top_accent {
+                tab = tab.child(super::tab_edge_line(c, true));
+            }
+            if let Some(c) = look.bottom_accent {
+                tab = tab.child(super::tab_edge_line(c, false));
+            }
+            tab = tab
+                .child(status_mark(agent.status, 10.0, &tokens))
+                .child(agent.name.clone())
+                .child(
+                    div()
+                        .px(px(4.0))
+                        .rounded(px(metrics.control_radius))
+                        .bg(tokens.input_bg)
+                        .text_size(px(10.5))
+                        .text_color(tokens.fg_primary)
+                        .child(agent.harness.short_badge()),
+                )
+                .child(
+                    div()
+                        .id(("agent-tab-close", idx))
+                        .px(px(3.0))
+                        .text_size(px(11.0))
+                        .text_color(tokens.fg_muted)
+                        .hover(|s| s.text_color(tokens.fg_primary))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _e, w, cx| {
+                                cx.stop_propagation();
+                                this.close_agent(close_id, w, cx);
+                            }),
+                        )
+                        .child(icons::icon(icons::CLOSE, 11.0)),
+                );
+            strip = strip.child(tab);
         }
 
         strip = strip.child(

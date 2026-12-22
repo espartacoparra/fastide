@@ -461,7 +461,7 @@ fn menu_entries(id: MenuId) -> &'static [MenuEntry] {
             MenuEntry::Item {
                 label: "New Terminal",
                 command: "workbench.action.terminal.new",
-                accel: "Ctrl+Shift+:",
+                accel: "Ctrl+Shift+T",
             },
             MenuEntry::Item {
                 label: "Launch Agent...",
@@ -1241,7 +1241,7 @@ impl Workbench {
         .detach();
 
         // Background task 2: discover repos and load each repo's status progressively.
-        self.spawn_git_discovery(root, gen, false, cx);
+        self.spawn_git_discovery(vec![root], gen, false, cx);
     }
 
     /// Attaches a filesystem watcher and discovers Git repositories for an
@@ -1321,19 +1321,25 @@ impl Workbench {
         .detach();
     }
 
+    fn workspace_roots(&self) -> Vec<PathBuf> {
+        self.file_tree
+            .as_ref()
+            .map(|tree| tree.roots().to_vec())
+            .unwrap_or_default()
+    }
+
     fn spawn_git_discovery(
         &mut self,
-        root: PathBuf,
+        roots: Vec<PathBuf>,
         gen: u64,
         preserve_existing: bool,
         cx: &mut Context<Self>,
     ) {
         self.git_loading = true;
         cx.spawn(async move |this, cx| {
-            let scan_root = root.clone();
             let discovered = cx
                 .background_executor()
-                .spawn(async move { GitRepo::discover_all(&scan_root) })
+                .spawn(async move { discover_git_repos_for_roots(&roots) })
                 .await;
 
             // Phase 1: list discovered repositories immediately in Source Control.
@@ -1342,32 +1348,13 @@ impl Workbench {
                     if wb.workspace_gen != gen {
                         return false;
                     }
-                    let mut existing: HashMap<PathBuf, RepoState> = if preserve_existing {
-                        wb.git_repos
-                            .drain(..)
-                            .map(|r| (r.repo.root().to_path_buf(), r))
-                            .collect()
-                    } else {
-                        wb.git_repos.clear();
-                        HashMap::new()
-                    };
-
-                    let mut next = Vec::with_capacity(discovered.len());
-                    for repo in &discovered {
-                        let key = repo.root().to_path_buf();
-                        if wb.ignored_git_repos.contains(&key) {
-                            continue;
-                        }
-                        if let Some(mut prev) = existing.remove(&key) {
-                            prev.display_name = repo.display_name(Some(&root));
-                            prev.loading = true;
-                            prev.feedback = None;
-                            next.push(prev);
-                        } else {
-                            next.push(RepoState::new_pending(repo.clone(), Some(&root)));
-                        }
-                    }
-                    wb.git_repos = next;
+                    let existing = std::mem::take(&mut wb.git_repos);
+                    wb.git_repos = reconcile_discovered_git_repos(
+                        existing,
+                        &discovered,
+                        &wb.ignored_git_repos,
+                        preserve_existing,
+                    );
                     if wb.active_git_repo >= wb.git_repos.len() {
                         wb.active_git_repo = 0;
                     }
@@ -1386,7 +1373,7 @@ impl Workbench {
 
             // Phase 2: compute `git status` per repository on the background executor
             // and stream results into the UI one repo at a time.
-            for repo in discovered {
+            for (repo, _owner_root) in discovered {
                 let repo_root = repo.root().to_path_buf();
                 let status = cx
                     .background_executor()
@@ -1853,14 +1840,15 @@ impl Workbench {
     }
 
     pub(super) fn rediscover_and_refresh_git(&mut self, cx: &mut Context<Self>) {
-        let Some(root) = self.workspace_dir().map(Path::to_path_buf) else {
+        let roots = self.workspace_roots();
+        if roots.is_empty() {
             self.git_repos.clear();
             self.active_git_repo = 0;
             self.git_loading = false;
             return;
-        };
+        }
         let gen = self.workspace_gen;
-        self.spawn_git_discovery(root, gen, true, cx);
+        self.spawn_git_discovery(roots, gen, true, cx);
     }
 
     fn update_editor_git_markers(
@@ -3833,9 +3821,10 @@ impl Workbench {
                     .child(look.brand_label),
             );
         }
+        let flush_brand = look.brand_bg.is_some() && look.menu_radius == 0.0;
         let mut brand = div()
-            .pl(px(10.0))
-            .pr(px(6.0))
+            .pl(px(if flush_brand { 0.0 } else { 12.0 }))
+            .pr(px(8.0))
             .h_full()
             .flex()
             .items_center()
@@ -3864,10 +3853,19 @@ impl Workbench {
             );
         }
         if let Some(bg) = look.brand_bg {
-            brand = brand.child(
+            let brand_badge = if flush_brand {
                 div()
-                    .h(px(22.0))
-                    .px(px(8.0))
+                    .h_full()
+                    .px(px(14.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .bg(bg)
+                    .child(brand_inner)
+            } else {
+                div()
+                    .h(px(26.0))
+                    .px(px(10.0))
                     .flex()
                     .items_center()
                     .gap(px(5.0))
@@ -3877,8 +3875,9 @@ impl Workbench {
                         look.menu_radius
                     }))
                     .bg(bg)
-                    .child(brand_inner),
-            );
+                    .child(brand_inner)
+            };
+            brand = brand.child(brand_badge);
         } else {
             brand = brand.child(brand_inner);
         }
@@ -3889,9 +3888,9 @@ impl Workbench {
             let mut button = div()
                 .id((id.label(), usize::MAX))
                 .relative()
-                .h(px(24.0))
+                .h(px(26.0))
                 .px(px(look.menu_pad_x))
-                .mx(px(1.0))
+                .mx(px(2.0))
                 .rounded(px(look.menu_radius))
                 .flex()
                 .items_center()
@@ -3953,13 +3952,13 @@ impl Workbench {
                     div()
                         .id("titlebar-command-pill")
                         .w_full()
-                        .max_w(px(460.0))
-                        .h(px(22.0))
-                        .px(px(8.0))
+                        .max_w(px(520.0))
+                        .h(px(26.0))
+                        .px(px(12.0))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .gap(px(8.0))
+                        .gap(px(10.0))
                         .rounded(px(look.menu_radius.max(metrics.control_radius)))
                         .bg(look.command_bg)
                         .border_1()
@@ -3986,13 +3985,14 @@ impl Workbench {
                         .child(
                             div()
                                 .flex_shrink_0()
-                                .px(px(5.0))
-                                .rounded(px(3.0))
+                                .px(px(6.0))
+                                .py(px(1.0))
+                                .rounded(px(metrics.control_radius.min(3.0)))
                                 .bg(look.kbd_bg)
                                 .border_1()
-                                .border_color(look.command_border)
+                                .border_color(tokens.border_subtle)
                                 .text_size(px(10.0))
-                                .text_color(look.command_fg)
+                                .text_color(tokens.fg_muted)
                                 .child("Ctrl+P"),
                         ),
                 ),
@@ -5622,8 +5622,17 @@ impl Workbench {
         let chord_hint = self.resolver.pending_hint();
         let bg = if chord_hint.is_some() {
             hsla(t.status_bar_chord_bg)
+        } else if metrics.mono_chrome {
+            tokens.chrome_bg
         } else {
             hsla(t.status_bar_bg)
+        };
+        let status_fg = if chord_hint.is_some() {
+            hsla(t.status_bar_fg)
+        } else if metrics.mono_chrome {
+            tokens.fg_secondary
+        } else {
+            hsla(t.status_bar_fg)
         };
 
         let status_repo = self
@@ -5894,8 +5903,10 @@ impl Workbench {
             .justify_between()
             .gap(px(12.0))
             .bg(bg)
-            .text_color(hsla(t.status_bar_fg))
-            .text_size(px(12.0))
+            .border_t_1()
+            .border_color(tokens.border_subtle)
+            .text_color(status_fg)
+            .text_size(px(if metrics.mono_chrome { 11.0 } else { 12.0 }))
             .child(left_group)
             .child(right_bar)
     }
@@ -6003,53 +6014,23 @@ impl Workbench {
             }))
     }
 
-    /// Live project telemetry in the titlebar: branch and pending changes, LSP diagnostics,
-    /// live agents/terminals, and the active theme mode. Styled to match each UI style.
+    /// Compact titlebar status indicator (mode + active error alert only; full branch/agent
+    /// telemetry stays in the status bar so the titlebar stays clean and spacious).
     fn render_topbar_live_info(
         &self,
         look: &TopBarLook,
-        cx: &Context<Self>,
+        _cx: &Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let tokens = self.ui_tokens();
         let metrics = self.ui_metrics();
 
-        let status_repo = self
-            .tabs
-            .get(self.active_tab)
-            .and_then(|e| e.read(cx).file_path().cloned())
-            .and_then(|p| self.git_repo_index_for_path(&p))
-            .and_then(|idx| self.git_repos.get(idx))
-            .or_else(|| self.git_repos.get(self.active_git_repo))
-            .or_else(|| self.git_repos.first());
-
-        let (branch, changes) = match status_repo {
-            Some(repo) if !repo.status.branch.is_empty() => (
-                repo.status.branch.clone(),
-                repo.status.staged.len() + repo.status.unstaged.len(),
-            ),
-            _ => ("no-git".to_string(), 0),
-        };
-
-        let (mut errors, mut warnings) = (0usize, 0usize);
+        let mut errors = 0usize;
         for client in self.lsp_clients.values() {
-            let (e, w) = client.total_counts();
+            let (e, _) = client.total_counts();
             errors += e;
-            warnings += w;
         }
 
-        let agents = self
-            .agent_manager
-            .agents()
-            .iter()
-            .filter(|agent| {
-                self.agent_terminals
-                    .get(&agent.id)
-                    .is_some_and(|slot| *slot < self.terminals.len())
-            })
-            .count();
-        let terminals = self.terminals.len();
         let mode = if tokens.is_light { "Light" } else { "Dark" };
-
         let themed = matches!(
             self.ui_style,
             UiStyle::CyberpunkNetrunner
@@ -6062,62 +6043,25 @@ impl Workbench {
 
         let mut items: Vec<(Option<&'static str>, String, gpui::Hsla)> = Vec::new();
         if themed {
-            let upper = branch.to_ascii_uppercase();
-            let branch_text = match self.ui_style {
-                UiStyle::CyberpunkNetrunner => format!("BRANCH::{upper}"),
-                UiStyle::GhostInTheShell => format!("NET::{upper}"),
-                UiStyle::MarathonRunner => format!("RUN::{upper}"),
-                UiStyle::FalloutPipBoy => format!("BRANCH:{upper}"),
-                UiStyle::EvangelionNerv => format!("MAGI::{upper}"),
-                UiStyle::OrbitalFuture => format!("ORBIT::{upper}"),
-                _ => upper,
-            };
-            items.push((None, branch_text, look.fg));
-            if changes > 0 {
-                items.push((None, format!("Δ{changes}"), look.fg));
-            }
-            items.push((None, format!("ERR:{errors}"), if errors > 0 { tokens.danger } else { look.fg }));
-            items.push((None, format!("WARN:{warnings}"), if warnings > 0 { tokens.warning } else { look.fg }));
-            if agents > 0 {
-                items.push((None, format!("AGENT:{agents}"), look.fg));
-            }
-            if terminals > 0 {
-                items.push((None, format!("TERM:{terminals}"), look.fg));
+            if errors > 0 {
+                items.push((None, format!("ERR:{errors}"), tokens.danger));
             }
             let mode_text = match self.ui_style {
-                UiStyle::CyberpunkNetrunner => format!("MODE::{}", mode.to_ascii_uppercase()),
-                UiStyle::GhostInTheShell => format!("MODE::{}", mode.to_ascii_uppercase()),
-                UiStyle::MarathonRunner => format!("DISPLAY:{}", mode.to_ascii_uppercase()),
+                UiStyle::CyberpunkNetrunner | UiStyle::GhostInTheShell => {
+                    format!("MODE::{}", mode.to_ascii_uppercase())
+                }
+                UiStyle::MarathonRunner => mode.to_ascii_uppercase(),
                 UiStyle::FalloutPipBoy => format!("CRT:{mode}"),
                 UiStyle::EvangelionNerv => format!("SYNC:{}", mode.to_ascii_uppercase()),
                 UiStyle::OrbitalFuture => format!("MODE·{mode}"),
                 _ => mode.to_string(),
             };
-            items.push((None, mode_text, look.command_fg));
+            items.push((None, mode_text, tokens.fg_secondary));
         } else {
-            let branch_text = if changes > 0 {
-                format!("{branch} · {changes}")
-            } else {
-                branch
-            };
-            items.push((Some(icons::GIT_BRANCH), branch_text, look.fg));
-            items.push((
-                Some(icons::ERROR),
-                errors.to_string(),
-                if errors > 0 { tokens.danger } else { look.fg },
-            ));
-            items.push((
-                Some(icons::WARNING),
-                warnings.to_string(),
-                if warnings > 0 { tokens.warning } else { look.fg },
-            ));
-            if agents > 0 {
-                items.push((Some(icons::AGENTS), agents.to_string(), look.fg));
+            if errors > 0 {
+                items.push((Some(icons::ERROR), errors.to_string(), tokens.danger));
             }
-            if terminals > 0 {
-                items.push((Some(icons::TERMINAL), terminals.to_string(), look.fg));
-            }
-            items.push((None, mode.to_string(), look.command_fg));
+            items.push((None, mode.to_string(), tokens.fg_secondary));
         }
 
         let radius = if themed {
@@ -6125,36 +6069,45 @@ impl Workbench {
         } else {
             metrics.control_radius
         };
+        let sep = if themed { "//" } else { "·" };
+        let sep_color = tokens.fg_muted;
 
         let mut strip = div()
             .id("titlebar-live-info")
             .flex()
             .items_center()
-            .gap(px(5.0))
-            .mr(px(6.0))
+            .gap(px(6.0))
+            .mr(px(8.0))
+            .px(px(10.0))
             .flex_shrink_0()
-            .h(px(22.0))
+            .h(px(26.0))
+            .rounded(px(radius.max(0.0)))
+            .bg(look.command_bg)
+            .border_1()
+            .border_color(tokens.border_subtle)
             .overflow_hidden();
 
         for (idx, (icon, text, color)) in items.into_iter().enumerate() {
-            let mut pill = div()
+            if idx > 0 {
+                strip = strip.child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(sep_color)
+                        .child(sep),
+                );
+            }
+            let mut item = div()
                 .id(("titlebar-info-item", idx))
-                .h(px(20.0))
-                .px(px(if themed { 5.0 } else { 6.0 }))
-                .rounded(px(radius.max(0.0)))
                 .flex()
                 .items_center()
                 .gap(px(3.0))
-                .text_size(px(10.5))
-                .text_color(color)
-                .bg(look.command_bg)
-                .border_1()
-                .border_color(look.command_border);
+                .text_size(px(11.0))
+                .text_color(color);
             if let Some(icon) = icon {
-                pill = pill.child(icons::icon(icon, 11.0));
+                item = item.child(icons::icon(icon, 11.0));
             }
-            pill = pill.child(text);
-            strip = strip.child(pill);
+            item = item.child(text);
+            strip = strip.child(item);
         }
 
         strip
@@ -6166,9 +6119,9 @@ impl Workbench {
         let metrics = self.ui_metrics();
         div()
             .id("titlebar-ui-style")
-            .mr(px(8.0))
-            .h(px(22.0))
-            .px(px(8.0))
+            .mr(px(10.0))
+            .h(px(26.0))
+            .px(px(10.0))
             .flex()
             .items_center()
             .flex_shrink_0()
@@ -6237,14 +6190,38 @@ impl Workbench {
         cx.notify();
     }
 
+    /// Toggles the Agents screen open or closed (used by `Ctrl+Shift+L` / `workbench.view.agents`).
+    pub(super) fn toggle_agents_panel(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if should_hide_agents_screen(
+            self.is_explorer_side_open(),
+            self.left_panel,
+            self.diff_open,
+            self.git_graph_open,
+        ) {
+            self.set_explorer_side_open(false, cx);
+            if self.terminal_maximized {
+                self.terminal_maximized = false;
+                self.sync_terminal_sizes(w);
+            }
+            self.focus_active_editor(w, cx);
+            cx.notify();
+        } else {
+            if self.layout.explorer == PanelSlot::Hidden {
+                self.set_explorer_side_open(true, cx);
+            }
+            self.show_agents_panel(cx);
+        }
+    }
+
     /// Activates the Agents sidebar, closing it when it is already active in Activity Bar mode.
     fn activate_agents_panel(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let has_activity_bar = self.ui_metrics().show_activity_bar && self.layout.activity_bar;
-        if self.is_explorer_side_open()
-            && self.left_panel == LeftPanel::Agents
-            && !self.diff_open
-            && !self.git_graph_open
-        {
+        if should_hide_agents_screen(
+            self.is_explorer_side_open(),
+            self.left_panel,
+            self.diff_open,
+            self.git_graph_open,
+        ) {
             if has_activity_bar {
                 self.set_explorer_side_open(false, cx);
                 if self.terminal_maximized {
@@ -6832,18 +6809,18 @@ fn topbar_look(style: UiStyle, tokens: &UiTokens) -> TopBarLook {
             brand_bg: Some(tokens.accent),
             brand_fg: tokens.accent_fg,
             command_bg: tokens.input_bg,
-            command_border: tokens.accent,
+            command_border: tokens.border_subtle,
             command_fg: tokens.fg_primary,
             ..base
         },
         UiStyle::CommandFirst => TopBarLook {
             bg: tokens.surface_elevated,
-            border: tokens.border_strong,
+            border: tokens.border_subtle,
             menu_radius: 12.0,
             brand_bg: None,
             brand_fg: tokens.accent,
             command_bg: tokens.input_bg,
-            command_border: tokens.accent,
+            command_border: tokens.border_subtle,
             command_fg: tokens.fg_primary,
             kbd_bg: tokens.surface_elevated,
             ..base
@@ -6873,87 +6850,84 @@ fn topbar_look(style: UiStyle, tokens: &UiTokens) -> TopBarLook {
         },
         UiStyle::CyberpunkNetrunner => TopBarLook {
             bg: tokens.chrome_bg,
-            border: tokens.border_strong,
+            border: tokens.border_subtle,
             menu_radius: 0.0,
             brand_label: "FASTIDE // 2077",
             brand_fg: tokens.accent,
             show_logo: false,
             command_bg: tokens.input_bg,
-            command_border: tokens.accent,
-            command_fg: tokens.accent,
+            command_border: tokens.border_subtle,
+            command_fg: tokens.fg_secondary,
             kbd_bg: tokens.canvas_bg,
             cyber_stripe: true,
             ..base
         },
         UiStyle::OrbitalFuture => TopBarLook {
             bg: tokens.surface_elevated,
-            border: tokens.accent.alpha(0.5),
+            border: tokens.border_subtle,
             menu_radius: 10.0,
             brand_bg: Some(tokens.canvas_bg),
             brand_fg: tokens.accent,
             brand_label: "fastIde · Orbital",
             command_bg: tokens.input_bg,
-            command_border: tokens.accent,
+            command_border: tokens.border_subtle,
             command_fg: tokens.fg_primary,
             kbd_bg: tokens.canvas_bg,
             ..base
         },
         UiStyle::GhostInTheShell => TopBarLook {
             bg: tokens.chrome_bg,
-            border: tokens.accent.alpha(0.45),
+            border: tokens.border_subtle,
             menu_radius: 0.0,
             brand_label: "SEC-9 // FASTIDE_NET",
             brand_fg: tokens.accent,
             show_logo: false,
             command_bg: tokens.input_bg,
-            command_border: tokens.accent,
-            command_fg: tokens.accent,
+            command_border: tokens.border_subtle,
+            command_fg: tokens.fg_secondary,
             kbd_bg: tokens.canvas_bg,
             ..base
         },
         UiStyle::MarathonRunner => TopBarLook {
             bg: tokens.canvas_bg,
             fg: tokens.fg_primary,
-            border: tokens.border_strong,
-            border_thick: true,
+            border: tokens.border_subtle,
             menu_radius: 0.0,
             menu_pad_x: 10.0,
             brand_bg: Some(tokens.accent),
             brand_fg: tokens.accent_fg,
             brand_label: "FASTIDE // RUN",
             show_logo: false,
-            command_bg: tokens.canvas_bg,
-            command_border: tokens.fg_primary,
-            command_fg: tokens.fg_primary,
+            command_bg: tokens.chrome_bg,
+            command_border: tokens.border_subtle,
+            command_fg: tokens.fg_secondary,
             kbd_bg: tokens.surface_elevated,
             ..base
         },
         UiStyle::FalloutPipBoy => TopBarLook {
             bg: tokens.chrome_bg,
-            border: tokens.accent,
-            border_thick: true,
+            border: tokens.border_subtle,
             menu_radius: 0.0,
             brand_label: "ROBCO // FASTIDE",
             brand_fg: tokens.accent,
             show_logo: false,
             command_bg: tokens.input_bg,
-            command_border: tokens.accent,
-            command_fg: tokens.accent,
+            command_border: tokens.border_subtle,
+            command_fg: tokens.fg_secondary,
             kbd_bg: tokens.canvas_bg,
             ..base
         },
         UiStyle::EvangelionNerv => TopBarLook {
             bg: tokens.chrome_bg,
-            border: tokens.accent,
-            border_thick: true,
+            border: tokens.border_subtle,
             menu_radius: 0.0,
             brand_bg: Some(tokens.accent),
             brand_fg: tokens.accent_fg,
             brand_label: "NERV // MAGI",
             show_logo: false,
             command_bg: tokens.input_bg,
-            command_border: tokens.accent,
-            command_fg: tokens.accent,
+            command_border: tokens.border_subtle,
+            command_fg: tokens.fg_secondary,
             kbd_bg: tokens.canvas_bg,
             hazard_stripe: true,
             ..base
@@ -6963,19 +6937,24 @@ fn topbar_look(style: UiStyle, tokens: &UiTokens) -> TopBarLook {
 
 /// Per-tab colors and borders for one `TabStyle`.
 #[derive(Clone, Copy)]
-struct TabLook {
-    bg: gpui::Hsla,
-    fg: gpui::Hsla,
-    hover_bg: Option<gpui::Hsla>,
-    top_accent: Option<gpui::Hsla>,
-    bottom_accent: Option<gpui::Hsla>,
-    side_border: Option<gpui::Hsla>,
-    box_border: Option<gpui::Hsla>,
-    radius: f32,
-    capsule: bool,
+pub(super) struct TabLook {
+    pub(super) bg: gpui::Hsla,
+    pub(super) fg: gpui::Hsla,
+    pub(super) hover_bg: Option<gpui::Hsla>,
+    pub(super) top_accent: Option<gpui::Hsla>,
+    pub(super) bottom_accent: Option<gpui::Hsla>,
+    pub(super) side_border: Option<gpui::Hsla>,
+    pub(super) box_border: Option<gpui::Hsla>,
+    pub(super) radius: f32,
+    pub(super) capsule: bool,
 }
 
-fn tab_look(style: TabStyle, active: bool, tokens: &UiTokens, control_radius: f32) -> TabLook {
+pub(super) fn tab_look(
+    style: TabStyle,
+    active: bool,
+    tokens: &UiTokens,
+    control_radius: f32,
+) -> TabLook {
     let accent = tokens.accent;
     let mut look = TabLook {
         bg: if active {
@@ -6998,7 +6977,6 @@ fn tab_look(style: TabStyle, active: bool, tokens: &UiTokens, control_radius: f3
     };
     match style {
         TabStyle::TopAccent => {
-            look.radius = control_radius;
             look.side_border = Some(tokens.border_subtle);
             look.top_accent = active.then_some(accent);
         }
@@ -7021,7 +6999,7 @@ fn tab_look(style: TabStyle, active: bool, tokens: &UiTokens, control_radius: f3
         }
         TabStyle::Underline => look.bottom_accent = active.then_some(accent),
         TabStyle::Angular => {
-            look.side_border = Some(tokens.border_strong);
+            look.side_border = Some(tokens.border_subtle);
             look.top_accent = active.then_some(accent);
         }
         TabStyle::Indexed => {
@@ -7033,7 +7011,7 @@ fn tab_look(style: TabStyle, active: bool, tokens: &UiTokens, control_radius: f3
 }
 
 /// Applies the shared tab frame (colors, radius, borders, hover, height) to a tab element.
-fn tab_chrome(
+pub(super) fn tab_chrome(
     el: gpui::Stateful<gpui::Div>,
     look: TabLook,
     tab_h: f32,
@@ -7060,7 +7038,7 @@ fn tab_chrome(
 }
 
 /// 2px accent edge drawn at the top or bottom of a tab.
-fn tab_edge_line(color: gpui::Hsla, top: bool) -> gpui::Div {
+pub(super) fn tab_edge_line(color: gpui::Hsla, top: bool) -> gpui::Div {
     let line = div()
         .absolute()
         .left(px(0.0))
@@ -7567,6 +7545,11 @@ impl Render for Workbench {
             .map(crate::editor::font::split_font_spec)
             .map(|(f, it)| ((!f.is_empty()).then(|| f.to_string()), it))
             .unwrap_or((None, false));
+        let ui_font_base = ui_font_base.or_else(|| {
+            metrics
+                .mono_chrome
+                .then(|| crate::editor::EditorView::mono_font_family().to_string())
+        });
         let mut root = div()
             .id("workbench-root")
             .relative()
@@ -7589,7 +7572,7 @@ impl Render for Workbench {
             )
             .child(shell);
         if !window.is_maximized() {
-            root = root.border_1().border_color(hsla(t.panel_border));
+            root = root.border_1().border_color(tokens.border_subtle);
         }
 
         if self.active_menu.is_some() {
@@ -7836,6 +7819,61 @@ fn resolve_startup_paths(
     (roots, files)
 }
 
+fn should_hide_agents_screen(
+    explorer_side_open: bool,
+    left_panel: LeftPanel,
+    diff_open: bool,
+    git_graph_open: bool,
+) -> bool {
+    explorer_side_open && left_panel == LeftPanel::Agents && !diff_open && !git_graph_open
+}
+
+fn discover_git_repos_for_roots(roots: &[PathBuf]) -> Vec<(GitRepo, PathBuf)> {
+    let mut seen = HashSet::new();
+    let mut discovered = Vec::new();
+    for root in roots {
+        for repo in GitRepo::discover_all(root) {
+            if seen.insert(repo.root().to_path_buf()) {
+                discovered.push((repo, root.clone()));
+            }
+        }
+    }
+    discovered
+}
+
+fn reconcile_discovered_git_repos(
+    existing: Vec<RepoState>,
+    discovered: &[(GitRepo, PathBuf)],
+    ignored: &HashSet<PathBuf>,
+    preserve_existing: bool,
+) -> Vec<RepoState> {
+    let mut existing_by_root: HashMap<PathBuf, RepoState> = if preserve_existing {
+        existing
+            .into_iter()
+            .map(|r| (r.repo.root().to_path_buf(), r))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+
+    let mut next = Vec::with_capacity(discovered.len());
+    for (repo, owner_root) in discovered {
+        let key = repo.root().to_path_buf();
+        if ignored.contains(&key) {
+            continue;
+        }
+        if let Some(mut prev) = existing_by_root.remove(&key) {
+            prev.display_name = repo.display_name(Some(owner_root));
+            prev.loading = true;
+            prev.feedback = None;
+            next.push(prev);
+        } else {
+            next.push(RepoState::new_pending(repo.clone(), Some(owner_root)));
+        }
+    }
+    next
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7932,5 +7970,140 @@ mod tests {
         // Off-screen files still scroll into view with a small top context.
         assert_eq!(scroll_for_revealed_row(10, 5, 30), 1);
         assert_eq!(scroll_for_revealed_row(10, 50, 30), 46);
+    }
+
+    #[test]
+    fn multi_root_git_reopen_preserves_repos_from_other_workspace_roots() {
+        let base = std::env::temp_dir().join(format!(
+            "fastide-multi-root-git-reopen-{}",
+            std::process::id()
+        ));
+        let ws_a = base.join("ws-a");
+        let ws_b = base.join("ws-b");
+        let repo_a1 = ws_a.join("repo-a1");
+        let repo_a2 = ws_a.join("repo-a2");
+        let repo_b1 = ws_b.join("repo-b1");
+        let _ = std::fs::remove_dir_all(&base);
+        for repo_dir in [&repo_a1, &repo_a2, &repo_b1] {
+            std::fs::create_dir_all(repo_dir.join(".git")).unwrap();
+        }
+
+        // Discovering across all workspace roots finds repos from both roots and deduplicates repeats.
+        let discovered =
+            discover_git_repos_for_roots(&[ws_a.clone(), ws_b.clone(), ws_b.clone()]);
+        assert_eq!(discovered.len(), 3);
+
+        let a1_root = repo_a1.canonicalize().unwrap();
+        let a2_root = repo_a2.canonicalize().unwrap();
+        let b1_root = repo_b1.canonicalize().unwrap();
+
+        // Simulate repo_a2 closed (ignored), repo_a1 and repo_b1 open (with custom state on repo_a1).
+        let mut ignored = HashSet::new();
+        ignored.insert(a2_root.clone());
+        let mut existing = reconcile_discovered_git_repos(Vec::new(), &discovered, &ignored, false);
+        assert_eq!(existing.len(), 2);
+        let a1_state = existing
+            .iter_mut()
+            .find(|r| r.repo.root() == a1_root.as_path())
+            .expect("repo-a1 should be open");
+        a1_state.expanded = false;
+
+        // Reopening repo_a2 must keep repo_a1 (with its state) and repo_b1 from the other root.
+        ignored.remove(&a2_root);
+        let reopened = reconcile_discovered_git_repos(existing, &discovered, &ignored, true);
+        let reopened_roots: HashSet<PathBuf> = reopened
+            .iter()
+            .map(|r| r.repo.root().to_path_buf())
+            .collect();
+        assert_eq!(reopened.len(), 3);
+        assert!(reopened_roots.contains(&a1_root));
+        assert!(reopened_roots.contains(&a2_root));
+        assert!(reopened_roots.contains(&b1_root));
+
+        let preserved_a1 = reopened
+            .iter()
+            .find(|r| r.repo.root() == a1_root.as_path())
+            .unwrap();
+        assert!(!preserved_a1.expanded);
+
+        // Single-root discovery still preserves previous single-root behavior.
+        let single_discovered = discover_git_repos_for_roots(&[ws_a.clone()]);
+        assert_eq!(single_discovered.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ctrl_shift_l_toggles_agents_screen_visibility() {
+        // When the Agents screen is currently shown, Ctrl+Shift+L hides it.
+        assert!(should_hide_agents_screen(
+            true,
+            LeftPanel::Agents,
+            false,
+            false
+        ));
+        // Otherwise it opens/shows the Agents screen instead of hiding.
+        assert!(!should_hide_agents_screen(
+            false,
+            LeftPanel::Agents,
+            false,
+            false
+        ));
+        assert!(!should_hide_agents_screen(
+            true,
+            LeftPanel::Explorer,
+            false,
+            false
+        ));
+        assert!(!should_hide_agents_screen(
+            true,
+            LeftPanel::Agents,
+            true,
+            false
+        ));
+        assert!(!should_hide_agents_screen(
+            true,
+            LeftPanel::Agents,
+            false,
+            true
+        ));
+        // Both Ctrl+Shift+T and Ctrl+Shift+L bypass the PTY so they work while a terminal is focused.
+        assert!(terminal_skips_shell(true, true, false, "t", None));
+        assert!(terminal_skips_shell(true, true, false, "l", None));
+    }
+
+    #[test]
+    fn topbar_look_uses_restrained_borders_for_all_styles() {
+        for &style in UiStyle::ALL {
+            let theme = theme::Theme::find_by_name(style.default_theme_name()).unwrap();
+            let tokens = UiTokens::resolve(&theme, style);
+            let look = topbar_look(style, &tokens);
+            assert!(
+                !look.border_thick,
+                "{style:?} topbar should use a crisp 1px border, not border_thick"
+            );
+            assert_ne!(
+                look.command_border, tokens.accent,
+                "{style:?} command_border should not use raw accent"
+            );
+            assert_ne!(
+                look.border, tokens.accent,
+                "{style:?} topbar border should not use raw accent"
+            );
+        }
+    }
+
+    #[test]
+    fn tab_look_keeps_docked_tabs_flat_and_borders_subtle() {
+        let theme = theme::Theme::find_by_name(UiStyle::GhostInTheShell.default_theme_name()).unwrap();
+        let tokens = UiTokens::resolve(&theme, UiStyle::GhostInTheShell);
+
+        let top_accent = tab_look(TabStyle::TopAccent, true, &tokens, 6.0);
+        assert_eq!(top_accent.radius, 0.0, "TopAccent docked tabs should stay flat");
+        assert_eq!(top_accent.side_border, Some(tokens.border_subtle));
+
+        let angular = tab_look(TabStyle::Angular, true, &tokens, 0.0);
+        assert_eq!(angular.side_border, Some(tokens.border_subtle));
+        assert_eq!(angular.top_accent, Some(tokens.accent));
     }
 }
