@@ -1296,15 +1296,56 @@ impl Workbench {
                 {
                     return;
                 }
-                wb.git_diff = Some(wb.build_git_diff_view(
-                    repo_root,
-                    entry,
-                    staged,
-                    false,
-                    contents,
-                    false,
-                    cx,
-                ));
+                let same_open_diff = wb.git_diff.as_ref().is_some_and(|d| {
+                    d.repo_root == repo_root
+                        && d.entry.path == entry.path
+                        && d.staged == staged
+                        && !d.is_commit
+                        && d.left_editor.is_some()
+                        && d.right_editor.is_some()
+                });
+                if same_open_diff {
+                    let (left_kinds, right_kinds) = diff_line_highlights(&contents.unified_diff);
+                    let editable = diff_is_editable(staged, false, entry.code);
+                    if let Some(diff) = wb.git_diff.as_mut() {
+                        diff.entry = entry;
+                        diff.editable = editable;
+                        if let Some(left) = diff.left_editor.clone() {
+                            let prev_y = left.read(cx).scroll_y_px();
+                            left.update(cx, |ed, cx| {
+                                ed.diff_line_kinds = left_kinds;
+                                if ed.buffer_text() != contents.original {
+                                    ed.replace_document_text(&contents.original, true, cx);
+                                    ed.sync_scroll_y(prev_y, cx);
+                                } else {
+                                    cx.notify();
+                                }
+                            });
+                        }
+                        if let Some(right) = diff.right_editor.clone() {
+                            let prev_y = right.read(cx).scroll_y_px();
+                            right.update(cx, |ed, cx| {
+                                ed.diff_line_kinds = right_kinds;
+                                if !ed.is_dirty() && ed.buffer_text() != contents.modified {
+                                    ed.replace_document_text(&contents.modified, true, cx);
+                                    ed.sync_scroll_y(prev_y, cx);
+                                } else {
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    }
+                } else {
+                    wb.git_diff = Some(wb.build_git_diff_view(
+                        repo_root,
+                        entry,
+                        staged,
+                        false,
+                        contents,
+                        false,
+                        cx,
+                    ));
+                }
                 cx.notify();
             });
         })
@@ -1807,6 +1848,8 @@ impl Workbench {
         } else {
             format!("Working Tree (Read-only) — {}", view.entry.file_name())
         };
+        let open_file_path = view.repo_root.join(&view.entry.path);
+        let can_open_file = view.entry.code != 'D';
 
         div()
             .flex_1()
@@ -1891,12 +1934,63 @@ impl Workbench {
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .h_full()
                             .px(px(10.0))
                             .flex()
                             .items_center()
-                            .overflow_hidden()
-                            .child(right_header_label),
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .child(right_header_label),
+                            )
+                            .children(can_open_file.then(|| {
+                                let target_path = open_file_path.clone();
+                                div()
+                                    .id("diff-open-in-editor")
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(3.0))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .text_size(px(10.5))
+                                    .text_color(tokens.accent)
+                                    .hover(|s| s.bg(tokens.hover_bg))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _e, w, cx| {
+                                            cx.stop_propagation();
+                                            let cursor = this
+                                                .git_diff
+                                                .as_ref()
+                                                .and_then(|d| d.right_editor.as_ref())
+                                                .map(|ed| ed.read(cx).cursor_line_col());
+                                            this.close_git_diff();
+                                            this.open_or_focus_file(
+                                                target_path.clone(),
+                                                w,
+                                                cx,
+                                            );
+                                            if let (Some((line, col)), Some(editor)) =
+                                                (cursor, this.tabs.get(this.active_tab).cloned())
+                                            {
+                                                editor.update(cx, |e, cx| {
+                                                    e.goto_line(line + 1, col + 1, w, cx);
+                                                });
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(icons::icon(icons::GO_TO_FILE, 11.0))
+                                    .child(self.ui_lang().t("Open File", "Abrir archivo"))
+                            })),
                     ),
             )
             .child(body)
@@ -2467,6 +2561,7 @@ impl Workbench {
     pub(super) fn render_right_sidebar(&self, cx: &Context<Self>) -> Div {
         let tokens = self.ui_tokens();
         let metrics = self.ui_metrics();
+        let lang = self.ui_lang();
         let base = div()
             .h_full()
             .flex()
@@ -2489,7 +2584,7 @@ impl Workbench {
                     .flex_shrink_0()
                     .text_size(px(11.0))
                     .text_color(tokens.fg_muted)
-                    .child("SOURCE CONTROL")
+                    .child(lang.t("SOURCE CONTROL", "CONTROL DE VERSIONES"))
                     .child(
                         div()
                             .flex()
@@ -2508,16 +2603,13 @@ impl Workbench {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _e, _w, cx| {
-                                            this.ignored_git_repos.clear();
-                                            this.save_session(cx);
-                                            this.rediscover_and_refresh_git(cx);
-                                            this.notice = Some(
-                                                "Restored hidden Git repositories".to_string(),
-                                            );
-                                            cx.notify();
+                                            this.restore_all_git_repos(cx);
                                         }),
                                     )
-                                    .child(format!("+{hidden_count}"))
+                                    .child(format!(
+                                        "{} ({hidden_count})",
+                                        lang.t("Reopen", "Reabrir")
+                                    ))
                             }))
                             .child(
                                 div()
@@ -2536,7 +2628,7 @@ impl Workbench {
                                         MouseButton::Left,
                                         cx.listener(|this, _e, w, cx| this.toggle_git_graph(w, cx)),
                                     )
-                                    .child("Graph"),
+                                    .child(lang.t("Graph", "Grafo")),
                             )
                             .child(
                                 self.git_icon_button(
@@ -2601,6 +2693,38 @@ impl Workbench {
                         .child("Scanning repositories..."),
                 );
             }
+            if let Some(closed_section) = self.render_closed_git_repos_section(cx) {
+                return panel
+                    .child(
+                        div()
+                            .mx(px(14.0))
+                            .mt(px(16.0))
+                            .mb(px(8.0))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                icons::icon(icons::SOURCE_CONTROL, 24.0)
+                                    .text_color(tokens.fg_muted),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .text_color(tokens.fg_primary)
+                                    .child("Closed Git Repositories"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(tokens.fg_muted)
+                                    .child(
+                                        "You stopped tracking these repositories. Click any repository below to reopen it.",
+                                    ),
+                            ),
+                    )
+                    .child(closed_section);
+            }
             let empty_state = div()
                 .mx(px(14.0))
                 .mt(px(16.0))
@@ -2658,6 +2782,10 @@ impl Workbench {
                         })
                         .child(msg.clone())
                 }));
+        }
+
+        if let Some(closed_section) = self.render_closed_git_repos_section(cx) {
+            panel = panel.child(closed_section);
         }
 
         let mut list = div()
@@ -3031,6 +3159,165 @@ impl Workbench {
 
         panel = panel.child(list);
         panel
+    }
+
+    pub(super) fn restore_git_repo(&mut self, root: &std::path::Path, cx: &mut Context<Self>) {
+        if !self.ignored_git_repos.remove(root) {
+            return;
+        }
+        let name = root
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| root.to_string_lossy().into_owned());
+        self.save_session(cx);
+        self.rediscover_and_refresh_git(cx);
+        self.notice = Some(format!("Reopened repository: {name}"));
+        cx.notify();
+    }
+
+    pub(super) fn restore_all_git_repos(&mut self, cx: &mut Context<Self>) {
+        if self.ignored_git_repos.is_empty() {
+            return;
+        }
+        self.ignored_git_repos.clear();
+        self.save_session(cx);
+        self.rediscover_and_refresh_git(cx);
+        self.notice = Some("Reopened all closed Git repositories".to_string());
+        cx.notify();
+    }
+
+    fn render_closed_git_repos_section(&self, cx: &Context<Self>) -> Option<Div> {
+        if self.ignored_git_repos.is_empty() {
+            return None;
+        }
+        let tokens = self.ui_tokens();
+        let lang = self.ui_lang();
+        let mut repos: Vec<PathBuf> = self.ignored_git_repos.iter().cloned().collect();
+        repos.sort_by(|a, b| {
+            let an = a
+                .file_name()
+                .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            let bn = b
+                .file_name()
+                .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            an.cmp(&bn).then_with(|| a.cmp(b))
+        });
+
+        let mut section = div()
+            .w_full()
+            .flex_shrink_0()
+            .bg(tokens.input_bg)
+            .border_t_1()
+            .border_b_1()
+            .border_color(tokens.border_subtle)
+            .py(px(6.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(
+                div()
+                    .px(px(10.0))
+                    .py(px(2.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(tokens.fg_muted)
+                            .child(format!(
+                                "{} ({})",
+                                lang.t("CLOSED REPOSITORIES", "REPOSITORIOS CERRADOS"),
+                                repos.len()
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("git-reopen-all")
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(3.0))
+                            .cursor(CursorStyle::PointingHand)
+                            .text_size(px(10.5))
+                            .text_color(tokens.accent)
+                            .hover(|s| s.bg(tokens.hover_bg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _e, _w, cx| {
+                                    cx.stop_propagation();
+                                    this.restore_all_git_repos(cx);
+                                }),
+                            )
+                            .child(lang.t("Reopen All", "Reabrir todos")),
+                    ),
+            );
+
+        for (idx, repo_path) in repos.into_iter().enumerate() {
+            let name = repo_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| repo_path.to_string_lossy().into_owned());
+            let path_for_click = repo_path.clone();
+            section = section.child(
+                div()
+                    .id(("git-reopen-repo", idx))
+                    .h(px(26.0))
+                    .px(px(10.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .cursor(CursorStyle::PointingHand)
+                    .hover(|s| s.bg(tokens.hover_bg))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _e, _w, cx| {
+                            cx.stop_propagation();
+                            this.restore_git_repo(&path_for_click, cx);
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                icons::icon(icons::SOURCE_CONTROL, 12.0)
+                                    .text_color(tokens.fg_muted),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .text_size(px(12.0))
+                                    .text_color(tokens.fg_secondary)
+                                    .child(name),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded(px(3.0))
+                            .bg(tokens.surface_elevated)
+                            .border_1()
+                            .border_color(tokens.border_subtle)
+                            .text_size(px(10.5))
+                            .text_color(tokens.accent)
+                            .flex_shrink_0()
+                            .child(lang.t("+ Reopen", "+ Reabrir")),
+                    ),
+            );
+        }
+
+        Some(section)
     }
 
     pub(super) fn stop_tracking_git_repo(&mut self, repo_idx: usize, cx: &mut Context<Self>) {

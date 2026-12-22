@@ -2,6 +2,7 @@
 
 mod editor;
 mod editor_element;
+mod i18n;
 mod icons;
 mod memory;
 mod theme;

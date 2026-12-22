@@ -431,7 +431,7 @@ impl Workbench {
             self.right_open = right;
             self.terminal_open = term;
         }
-        self.focus_active_editor(window, cx);
+        self.restore_previous_focus(window, cx);
         crate::memory::reclaim_memory();
         cx.notify();
     }
@@ -530,6 +530,21 @@ impl Workbench {
         self.project_roots()
             .into_iter()
             .filter(|r| q.is_empty() || r.to_string_lossy().to_ascii_lowercase().contains(&q))
+            .collect()
+    }
+
+    fn filtered_agent_harnesses(&self) -> Vec<workspace::AgentHarness> {
+        let q = self.palette_query.as_str().trim().to_ascii_lowercase();
+        workspace::AgentHarness::ALL
+            .iter()
+            .copied()
+            .filter(|h| *h != workspace::AgentHarness::Shell)
+            .filter(|h| {
+                q.is_empty()
+                    || h.label().to_ascii_lowercase().contains(&q)
+                    || h.program()
+                        .is_some_and(|p| p.to_ascii_lowercase().contains(&q))
+            })
             .collect()
     }
 
@@ -685,6 +700,7 @@ impl Workbench {
             | PaletteMode::SaveAs => self.open_folder_matches().len(),
             PaletteMode::RemoveFolder => self.filtered_workspace_roots().len(),
             PaletteMode::PickProjectRoot => self.filtered_workspace_roots().len(),
+            PaletteMode::PickAgentHarness => self.filtered_agent_harnesses().len(),
             PaletteMode::MoveToFolder => self.filtered_move_dirs().len(),
             PaletteMode::References => self.reference_items.len().min(12),
             PaletteMode::ThemePicker => self.filtered_themes().len(),
@@ -695,6 +711,7 @@ impl Workbench {
             PaletteMode::GitCreateBranch => 0,
             PaletteMode::FileHistory => self.filtered_history().len(),
             PaletteMode::KeymapPreset => 2,
+            PaletteMode::LanguagePicker => 2,
             PaletteMode::WslDistro => self.filtered_wsl_distros().len(),
             PaletteMode::Completion => self.filtered_completions().len(),
         }
@@ -864,6 +881,16 @@ impl Workbench {
                     self.execute_root_action(action, root, window, cx);
                 }
             }
+            PaletteMode::PickAgentHarness => {
+                let chosen = self
+                    .filtered_agent_harnesses()
+                    .get(self.palette_selected)
+                    .copied();
+                self.close_palette(window, cx);
+                if let Some(harness) = chosen {
+                    self.begin_agent_launch(harness, window, cx);
+                }
+            }
             PaletteMode::MoveToFolder => {
                 let chosen = self
                     .filtered_move_dirs()
@@ -992,6 +1019,15 @@ impl Workbench {
                 self.close_palette(window, cx);
                 self.switch_preset(preset, cx);
             }
+            PaletteMode::LanguagePicker => {
+                let lang = if self.palette_selected == 0 {
+                    crate::i18n::UiLang::En
+                } else {
+                    crate::i18n::UiLang::Es
+                };
+                self.close_palette(window, cx);
+                self.set_ui_language(lang, cx);
+            }
             PaletteMode::WslDistro => {
                 if let Some(distro) = self
                     .filtered_wsl_distros()
@@ -1067,7 +1103,14 @@ impl Workbench {
                     Some(PendingRootAction::LaunchTerminalAgent) => {
                         "Select project in which to launch the terminal..."
                     }
+                    Some(PendingRootAction::LaunchAgent) => {
+                        "Select workspace in which to launch the agent..."
+                    }
                 },
+            ),
+            PaletteMode::PickAgentHarness => (
+                "Agent → ",
+                "Select which agent to launch (Enter to name and start)...",
             ),
             PaletteMode::MoveToFolder => {
                 ("Move To → ", "Filter destination folder (Enter to move)...")
@@ -1096,7 +1139,20 @@ impl Workbench {
                 "History → ",
                 "Filter file commits (commit, author, message)...",
             ),
-            PaletteMode::KeymapPreset => ("", "Select Keybinding Map (Enter to apply)..."),
+            PaletteMode::KeymapPreset => (
+                "",
+                self.ui_lang().t(
+                    "Select Keybinding Map (Enter to apply)...",
+                    "Selecciona el mapa de teclado (Enter para aplicar)...",
+                ),
+            ),
+            PaletteMode::LanguagePicker => (
+                "Language → ",
+                self.ui_lang().t(
+                    "Select display language (English / Español)...",
+                    "Selecciona el idioma de la interfaz (English / Español)...",
+                ),
+            ),
             PaletteMode::WslDistro => (
                 "WSL → ",
                 "Select a WSL distribution to connect (Enter to browse folders)...",
@@ -1678,6 +1734,70 @@ impl Workbench {
                     );
                 }
             }
+            PaletteMode::PickAgentHarness => {
+                let harnesses = self.filtered_agent_harnesses();
+                if harnesses.is_empty() {
+                    list = list.child(
+                        div()
+                            .px(px(12.0))
+                            .py(px(8.0))
+                            .text_size(px(12.0))
+                            .text_color(hsla(t.muted_fg))
+                            .child("No matching agents"),
+                    );
+                }
+                for (idx, harness) in harnesses.into_iter().enumerate() {
+                    let selected = idx == self.palette_selected;
+                    let label = harness.label();
+                    let detail = harness.program().unwrap_or("shell");
+                    list = list.child(
+                        div()
+                            .id(("palette-agent-harness", idx))
+                            .h(px(30.0))
+                            .px(px(12.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .cursor(CursorStyle::PointingHand)
+                            .bg(if selected {
+                                tokens.selected_bg
+                            } else {
+                                tokens.surface_elevated
+                            })
+                            .hover(|s| if selected { s } else { s.bg(tokens.hover_bg) })
+                            .text_size(px(12.0))
+                            .text_color(if selected {
+                                tokens.selected_fg
+                            } else {
+                                hsla(t.editor_fg)
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _e, w, cx| {
+                                    this.close_palette(w, cx);
+                                    this.begin_agent_launch(harness, w, cx);
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        crate::icons::icon(crate::icons::AGENTS, 13.0)
+                                            .text_color(tokens.accent),
+                                    )
+                                    .child(label),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(hsla(t.muted_fg))
+                                    .child(detail),
+                            ),
+                    );
+                }
+            }
             PaletteMode::MoveToFolder => {
                 for (idx, (rel_label, dest_dir)) in
                     self.filtered_move_dirs().into_iter().enumerate()
@@ -2230,6 +2350,58 @@ impl Workbench {
                                 cx.listener(move |this, _e, w, cx| {
                                     this.close_palette(w, cx);
                                     this.switch_preset(preset, cx);
+                                }),
+                            )
+                            .child(label)
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(hsla(t.muted_fg))
+                                    .child(active_mark),
+                            ),
+                    );
+                }
+            }
+            PaletteMode::LanguagePicker => {
+                let current_lang = self.ui_lang();
+                let langs = [
+                    (crate::i18n::UiLang::En, "English (en)"),
+                    (crate::i18n::UiLang::Es, "Español (es)"),
+                ];
+                for (idx, (lang, label)) in langs.into_iter().enumerate() {
+                    let selected = idx == self.palette_selected;
+                    let active_mark = if current_lang == lang {
+                        current_lang.t("active", "activo")
+                    } else {
+                        ""
+                    };
+                    list = list.child(
+                        div()
+                            .id(("palette-lang", idx))
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .cursor(CursorStyle::PointingHand)
+                            .rounded(px(metrics.control_radius))
+                            .bg(if selected {
+                                tokens.selected_bg
+                            } else {
+                                tokens.surface_elevated
+                            })
+                            .hover(|s| if selected { s } else { s.bg(tokens.hover_bg) })
+                            .text_size(px(13.0))
+                            .text_color(if selected {
+                                tokens.selected_fg
+                            } else {
+                                hsla(t.editor_fg)
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _e, w, cx| {
+                                    this.close_palette(w, cx);
+                                    this.set_ui_language(lang, cx);
                                 }),
                             )
                             .child(label)

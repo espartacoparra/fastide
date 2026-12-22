@@ -204,6 +204,11 @@ pub const BUILTIN_COMMANDS: &[CommandMeta] = &[
         "Create New Terminal",
     ),
     CommandMeta::new(
+        "workbench.action.terminal.launch",
+        "Terminal",
+        "Launch Terminal (Pick Workspace)",
+    ),
+    CommandMeta::new(
         "workbench.action.terminal.kill",
         "Terminal",
         "Kill the Active Terminal Instance",
@@ -227,6 +232,7 @@ pub const BUILTIN_COMMANDS: &[CommandMeta] = &[
     CommandMeta::new("workbench.view.search", "View", "Show Search"),
     CommandMeta::new("workbench.view.scm", "View", "Show Source Control"),
     CommandMeta::new("workbench.view.agents", "View", "Show Agents"),
+    CommandMeta::new("agents.launch", "Agents", "Launch Agent..."),
     CommandMeta::new(
         "agents.toggleRemoteWeb",
         "Agents",
@@ -399,6 +405,11 @@ pub const BUILTIN_COMMANDS: &[CommandMeta] = &[
         "Add Folder to Workspace...",
     ),
     CommandMeta::new(
+        "workbench.action.startTutorial",
+        "Help",
+        "Start Interactive Tutorial",
+    ),
+    CommandMeta::new(
         "workbench.action.checkForUpdates",
         "Help",
         "Check for Updates",
@@ -538,6 +549,11 @@ pub const BUILTIN_COMMANDS: &[CommandMeta] = &[
         "workbench.action.selectKeymap",
         "Preferences",
         "Select Keybinding Map",
+    ),
+    CommandMeta::new(
+        "workbench.action.selectLanguage",
+        "Preferences",
+        "Display Language (English / Español)",
     ),
     CommandMeta::new(
         "workbench.action.openGlobalKeybindingsFile",

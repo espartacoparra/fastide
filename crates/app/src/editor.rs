@@ -3,13 +3,14 @@ use std::ops::Range;
 use std::path::PathBuf;
 
 use git::{
-    gutter_markers_from_baseline, BlameLine, GutterBaseline, GutterMark, MAX_LIVE_DIFF_BYTES,
+    gutter_hunks_from_baseline, gutter_markers_from_baseline, BlameLine, GutterBaseline,
+    GutterHunk, GutterMark, MAX_LIVE_DIFF_BYTES,
 };
 use gpui::{
-    actions, div, px, size, Bounds, ClipboardItem, Context, EntityInputHandler, FocusHandle,
-    Focusable, InteractiveElement, IntoElement, KeyBinding, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollDelta, ScrollEvent,
-    Styled, UTF16Selection, Window,
+    actions, div, px, rgb, size, Bounds, ClipboardItem, Context, CursorStyle, EntityInputHandler,
+    FocusHandle, Focusable, InteractiveElement, IntoElement, KeyBinding, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
+    ScrollDelta, ScrollEvent, StatefulInteractiveElement, Styled, UTF16Selection, Window,
 };
 use lsp_client::Diagnostic;
 use syntax::Language;
@@ -133,9 +134,11 @@ pub struct EditorView {
     pub(crate) read_only: bool,
     pub(crate) diff_line_kinds: HashMap<usize, DiffLineKind>,
     pub(crate) git_markers: HashMap<usize, GutterMark>,
+    pub(crate) git_hunks: Vec<GutterHunk>,
     pub(crate) git_baseline: Option<GutterBaseline>,
     pub(crate) blame_lines: HashMap<usize, BlameLine>,
     git_markers_revision: u64,
+    git_peek_hunk: Option<usize>,
     pub(crate) diagnostics: Vec<Diagnostic>,
     pub(crate) find_matches: Vec<Range<usize>>,
     pub(crate) find_index: usize,
@@ -164,6 +167,8 @@ pub struct EditorView {
     is_selecting: bool,
     /// Pixel offset from the left edge of the horizontal scrollbar thumb while dragging it.
     h_scroll_drag: Option<f32>,
+    /// Pixel offset from the top edge of the vertical scrollbar/minimap thumb while dragging it.
+    v_scroll_drag: Option<f32>,
     status_message: Option<String>,
 }
 
@@ -190,9 +195,11 @@ impl EditorView {
             read_only: false,
             diff_line_kinds: HashMap::new(),
             git_markers: HashMap::new(),
+            git_hunks: Vec::new(),
             git_baseline: None,
             blame_lines: HashMap::new(),
             git_markers_revision: 0,
+            git_peek_hunk: None,
             diagnostics: Vec::new(),
             find_matches: Vec::new(),
             find_index: 0,
@@ -220,6 +227,7 @@ impl EditorView {
             hover_text: None,
             is_selecting: false,
             h_scroll_drag: None,
+            v_scroll_drag: None,
             status_message,
         }
     }
@@ -244,9 +252,11 @@ impl EditorView {
             read_only,
             diff_line_kinds: HashMap::new(),
             git_markers: HashMap::new(),
+            git_hunks: Vec::new(),
             git_baseline: None,
             blame_lines: HashMap::new(),
             git_markers_revision: 0,
+            git_peek_hunk: None,
             diagnostics: Vec::new(),
             find_matches: Vec::new(),
             find_index: 0,
@@ -274,6 +284,7 @@ impl EditorView {
             hover_text: None,
             is_selecting: false,
             h_scroll_drag: None,
+            v_scroll_drag: None,
             status_message: None,
         }
     }
@@ -319,7 +330,8 @@ impl EditorView {
     fn horizontal_scrollbar_geometry(&self) -> Option<(Bounds<Pixels>, Bounds<Pixels>)> {
         let layout = self.last_layout.as_ref()?;
         let bounds = layout.bounds;
-        let viewport_width = (bounds.size.width - layout.gutter_width).max(px(0.0));
+        let viewport_width =
+            (bounds.size.width - layout.gutter_width - layout.right_strip_width).max(px(0.0));
         let content_width = layout.content_width.max(viewport_width);
         if viewport_width <= px(0.0) || content_width <= viewport_width + px(1.0) {
             return None;
@@ -358,7 +370,8 @@ impl EditorView {
         let Some(layout) = self.last_layout.as_ref() else {
             return;
         };
-        let viewport_width = (layout.bounds.size.width - layout.gutter_width).max(px(0.0));
+        let viewport_width =
+            (layout.bounds.size.width - layout.gutter_width - layout.right_strip_width).max(px(0.0));
         let content_width = layout.content_width.max(viewport_width);
         if content_width <= viewport_width + px(1.0) {
             return;
@@ -375,6 +388,66 @@ impl EditorView {
         let frac = ((desired_left - f32::from(track_x)) / f32::from(travel)).clamp(0.0, 1.0);
         let max_scroll = content_width - viewport_width;
         self.scroll_x = max_scroll * frac;
+        cx.notify();
+    }
+
+    /// Returns `(strip_bounds, thumb_bounds)` for the right-hand minimap / vertical scrollbar.
+    fn vertical_scrollbar_geometry(&self) -> Option<(Bounds<Pixels>, Bounds<Pixels>)> {
+        let layout = self.last_layout.as_ref()?;
+        let bounds = layout.bounds;
+        let strip_w = layout.right_strip_width;
+        if strip_w <= px(0.0) || bounds.size.height <= px(0.0) {
+            return None;
+        }
+        let strip_x = bounds.origin.x + bounds.size.width - strip_w;
+        let content_height =
+            px(TOP_PADDING_PX * 2.0) + layout.line_height * (layout.total_lines as f32);
+        let strip = Bounds::new(
+            Point::new(strip_x, bounds.origin.y),
+            size(strip_w, bounds.size.height),
+        );
+        if content_height <= bounds.size.height {
+            return Some((strip, strip));
+        }
+        let ratio = f32::from(bounds.size.height) / f32::from(content_height);
+        let thumb_height = (bounds.size.height * ratio).max(px(28.0));
+        let max_scroll = f32::from(content_height - bounds.size.height).max(1.0);
+        let scroll_frac = (f32::from(self.scroll_y) / max_scroll).clamp(0.0, 1.0);
+        let travel = f32::from(bounds.size.height - thumb_height).max(0.0);
+        let thumb_y = bounds.origin.y + px(travel * scroll_frac);
+        let thumb = Bounds::new(Point::new(strip_x, thumb_y), size(strip_w, thumb_height));
+        Some((strip, thumb))
+    }
+
+    /// Updates `scroll_y` immediately while clicking or dragging the minimap / vertical scrollbar.
+    fn drag_vertical_scrollbar(
+        &mut self,
+        mouse_y: f32,
+        grab_offset: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(layout) = self.last_layout.as_ref() else {
+            return;
+        };
+        let bounds = layout.bounds;
+        let content_height =
+            px(TOP_PADDING_PX * 2.0) + layout.line_height * (layout.total_lines as f32);
+        if content_height <= bounds.size.height {
+            return;
+        }
+        let ratio = f32::from(bounds.size.height) / f32::from(content_height);
+        let thumb_height = (bounds.size.height * ratio).max(px(28.0));
+        let travel = f32::from(bounds.size.height - thumb_height).max(0.0);
+        if travel <= 0.0 {
+            return;
+        }
+        let desired_top = mouse_y - grab_offset;
+        let frac = ((desired_top - f32::from(bounds.origin.y)) / travel).clamp(0.0, 1.0);
+        let max_scroll = f32::from(content_height - bounds.size.height).max(0.0);
+        let next_y = px(max_scroll * frac);
+        self.scroll_y = next_y;
+        self.scroll_target_y = next_y;
+        self.scroll_animating = false;
         cx.notify();
     }
 
@@ -500,10 +573,19 @@ impl EditorView {
             if self.buffer.len() <= MAX_LIVE_DIFF_BYTES {
                 let text = self.buffer.text();
                 self.git_markers = gutter_markers_from_baseline(base, &text);
+                self.git_hunks = gutter_hunks_from_baseline(base, &text);
+                if self
+                    .git_peek_hunk
+                    .is_some_and(|idx| idx >= self.git_hunks.len())
+                {
+                    self.git_peek_hunk = None;
+                }
                 cx.notify();
                 return;
             }
         }
+        self.git_hunks.clear();
+        self.git_peek_hunk = None;
         if let Some(markers) = fallback_markers {
             self.git_markers = markers;
         } else {
@@ -528,12 +610,70 @@ impl EditorView {
         }
         let text = self.buffer.text();
         let markers = gutter_markers_from_baseline(base, &text);
-        if self.git_markers != markers {
+        let hunks = gutter_hunks_from_baseline(base, &text);
+        if self.git_markers != markers || self.git_hunks != hunks {
             self.git_markers = markers;
+            self.git_hunks = hunks;
+            if self
+                .git_peek_hunk
+                .is_some_and(|idx| idx >= self.git_hunks.len())
+            {
+                self.git_peek_hunk = None;
+            }
             cx.notify();
             return true;
         }
         false
+    }
+
+    /// Reverts a changed/deleted/added Git hunk back to its `HEAD` content.
+    fn revert_git_hunk(&mut self, hunk_idx: usize, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
+        let Some(hunk) = self.git_hunks.get(hunk_idx).cloned() else {
+            return;
+        };
+        let total_lines = self.buffer.line_count();
+        let start_line = hunk.new_start.min(total_lines);
+        let end_line = (hunk.new_start + hunk.new_count).min(total_lines);
+
+        let start_byte = if start_line < total_lines {
+            self.buffer.offset_at_line_col(start_line, 0)
+        } else {
+            self.buffer.len()
+        };
+        let end_byte = if end_line < total_lines {
+            self.buffer.offset_at_line_col(end_line, 0)
+        } else {
+            self.buffer.len()
+        };
+
+        let mut replacement = String::new();
+        if !hunk.old_lines.is_empty() {
+            let needs_leading_nl = start_byte == self.buffer.len()
+                && start_byte > 0
+                && !self.buffer.text().ends_with('\n');
+            if needs_leading_nl {
+                replacement.push('\n');
+            }
+            replacement.push_str(&hunk.old_lines.join("\n"));
+            if end_line < total_lines || self.buffer.text().ends_with('\n') {
+                replacement.push('\n');
+            }
+        }
+
+        self.buffer.break_undo_group();
+        if self.buffer.replace(start_byte..end_byte, &replacement).is_err() {
+            return;
+        }
+        self.selections
+            .set_cursor((start_byte + replacement.len()).min(self.buffer.len()));
+        self.marked_range = None;
+        self.git_peek_hunk = None;
+        self.edit_version = self.edit_version.wrapping_add(1);
+        self.sync_live_git_markers(cx);
+        cx.notify();
     }
 
     pub fn set_diagnostics(&mut self, diags: Vec<Diagnostic>, cx: &mut Context<Self>) {
@@ -1326,6 +1466,9 @@ impl EditorView {
         if self.hover_text.take().is_some() {
             changed = true;
         }
+        if self.git_peek_hunk.take().is_some() {
+            changed = true;
+        }
         if changed {
             cx.notify();
         }
@@ -1968,9 +2111,53 @@ impl EditorView {
                 return;
             }
         }
+        if let Some((strip, thumb)) = self.vertical_scrollbar_geometry() {
+            let in_strip = event.position.x >= strip.origin.x
+                && event.position.x <= strip.origin.x + strip.size.width
+                && event.position.y >= strip.origin.y
+                && event.position.y <= strip.origin.y + strip.size.height;
+            if in_strip {
+                let grab_offset = if event.position.y >= thumb.origin.y
+                    && event.position.y <= thumb.origin.y + thumb.size.height
+                {
+                    f32::from(event.position.y - thumb.origin.y)
+                } else {
+                    f32::from(thumb.size.height) * 0.5
+                };
+                self.v_scroll_drag = Some(grab_offset);
+                self.drag_vertical_scrollbar(f32::from(event.position.y), grab_offset, cx);
+                return;
+            }
+        }
         let Some(layout) = &self.last_layout else {
             return;
         };
+        // Clicking on a changed section in the gutter opens/toggles the inline Git Diff Peek.
+        if !self.git_hunks.is_empty()
+            && event.position.x >= layout.bounds.origin.x
+            && event.position.x < layout.bounds.origin.x + layout.gutter_width
+        {
+            if let Some(vline) = layout.visible_lines.iter().find(|vl| {
+                event.position.y >= vl.origin_y
+                    && event.position.y < vl.origin_y + layout.line_height
+            }) {
+                let clicked_line = vline.line_index;
+                if let Some(hunk_idx) = self
+                    .git_hunks
+                    .iter()
+                    .position(|h| h.contains_line(clicked_line))
+                {
+                    self.git_peek_hunk = if self.git_peek_hunk == Some(hunk_idx) {
+                        None
+                    } else {
+                        Some(hunk_idx)
+                    };
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        self.git_peek_hunk = None;
         let offset = layout.byte_offset_for_point(event.position, self.buffer.len());
         self.marked_range = None;
         self.inline_completions.clear();
@@ -2016,6 +2203,14 @@ impl EditorView {
             self.drag_horizontal_scrollbar(f32::from(event.position.x), grab_offset, cx);
             return;
         }
+        if let Some(grab_offset) = self.v_scroll_drag {
+            if event.pressed_button != Some(MouseButton::Left) {
+                self.v_scroll_drag = None;
+                return;
+            }
+            self.drag_vertical_scrollbar(f32::from(event.position.y), grab_offset, cx);
+            return;
+        }
         if !self.is_selecting {
             return;
         }
@@ -2040,6 +2235,7 @@ impl EditorView {
     ) {
         self.is_selecting = false;
         self.h_scroll_drag = None;
+        self.v_scroll_drag = None;
     }
 
     fn on_scroll(&mut self, event: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -2372,6 +2568,206 @@ impl Render for EditorView {
                     }
                     viewport = viewport.child(card);
                 }
+            }
+        }
+
+        // Inline Git Diff Peek card: shows the original code from HEAD before a change/deletion.
+        if let Some(hunk_idx) = self.git_peek_hunk {
+            if let (Some(hunk), Some(layout)) =
+                (self.git_hunks.get(hunk_idx).cloned(), &self.last_layout)
+            {
+                let anchor_y = layout
+                    .visible_lines
+                    .iter()
+                    .find(|vl| vl.line_index == hunk.new_start)
+                    .map(|vl| f32::from(vl.origin_y - layout.bounds.origin.y + layout.line_height))
+                    .unwrap_or(24.0);
+                let avail_w = (f32::from(layout.bounds.size.width)
+                    - f32::from(layout.gutter_width)
+                    - f32::from(layout.right_strip_width)
+                    - 20.0)
+                    .max(260.0);
+                let peek_w = avail_w.min(640.0);
+                let local_x = f32::from(layout.gutter_width) + 8.0;
+                let max_h = 240.0_f32;
+                let view_h = f32::from(layout.bounds.size.height);
+                let local_y = if anchor_y + max_h + 12.0 > view_h {
+                    (anchor_y - f32::from(layout.line_height) - max_h - 6.0).max(8.0)
+                } else {
+                    anchor_y.max(8.0)
+                };
+
+                let (kind_label, accent_hex) = match hunk.kind {
+                    GutterMark::Modified => ("Modified", 0x0c7d9du32),
+                    GutterMark::Deleted => ("Deleted", 0x94151bu32),
+                    GutterMark::Added => ("Added", 0x587c0cu32),
+                };
+                let range_label = if hunk.old_lines.is_empty() {
+                    format!("Line {}", hunk.new_start + 1)
+                } else if hunk.old_lines.len() == 1 {
+                    format!("HEAD line {}", hunk.old_start + 1)
+                } else {
+                    format!(
+                        "HEAD lines {}–{}",
+                        hunk.old_start + 1,
+                        hunk.old_start + hunk.old_lines.len()
+                    )
+                };
+
+                let mut body = div()
+                    .id("git-peek-body")
+                    .max_h(px(190.0))
+                    .overflow_y_scroll()
+                    .py(px(4.0))
+                    .flex()
+                    .flex_col()
+                    .text_size(px(12.0));
+                if hunk.old_lines.is_empty() {
+                    body = body.child(
+                        div()
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .text_color(hsla(theme.muted_fg))
+                            .child("Added lines (no previous code in HEAD)."),
+                    );
+                } else {
+                    let del_bg = gpui::Hsla::from(rgb(0x94151b)).opacity(0.22);
+                    let del_fg = gpui::Hsla::from(rgb(0xf48771));
+                    for (i, orig_line) in hunk.old_lines.iter().enumerate() {
+                        body = body.child(
+                            div()
+                                .w_full()
+                                .px(px(10.0))
+                                .py(px(1.5))
+                                .bg(del_bg)
+                                .flex()
+                                .items_start()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .w(px(36.0))
+                                        .flex_shrink_0()
+                                        .text_color(hsla(theme.line_number))
+                                        .child(format!("{}", hunk.old_start + i + 1)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_color(del_fg)
+                                        .child("-"),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_color(hsla(theme.editor_fg))
+                                        .child(orig_line.clone()),
+                                ),
+                        );
+                    }
+                }
+
+                let peek_card = div()
+                    .id("editor-git-peek")
+                    .absolute()
+                    .left(px(local_x))
+                    .top(px(local_y))
+                    .w(px(peek_w))
+                    .bg(hsla(theme.palette_bg))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(gpui::Hsla::from(rgb(accent_hex)))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_this, _e, _w, cx| {
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .h(px(28.0))
+                            .px(px(10.0))
+                            .bg(hsla(theme.sidebar_bg))
+                            .border_b_1()
+                            .border_color(hsla(theme.panel_border))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(1.0))
+                                            .rounded(px(3.0))
+                                            .bg(gpui::Hsla::from(rgb(accent_hex)).opacity(0.25))
+                                            .text_size(px(10.5))
+                                            .text_color(hsla(theme.editor_fg))
+                                            .child(kind_label),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(hsla(theme.muted_fg))
+                                            .child(range_label),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .children((!self.read_only).then(|| {
+                                        div()
+                                            .id("git-peek-revert")
+                                            .px(px(7.0))
+                                            .py(px(2.0))
+                                            .rounded(px(3.0))
+                                            .cursor(CursorStyle::PointingHand)
+                                            .text_size(px(11.0))
+                                            .text_color(hsla(theme.tab_active_top_border))
+                                            .hover(|s| s.bg(hsla(theme.selection_bg)))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _e, _w, cx| {
+                                                    cx.stop_propagation();
+                                                    this.revert_git_hunk(hunk_idx, cx);
+                                                }),
+                                            )
+                                            .child("Revert")
+                                    }))
+                                    .child(
+                                        div()
+                                            .id("git-peek-close")
+                                            .px(px(5.0))
+                                            .py(px(1.0))
+                                            .rounded(px(3.0))
+                                            .cursor(CursorStyle::PointingHand)
+                                            .text_size(px(12.0))
+                                            .text_color(hsla(theme.muted_fg))
+                                            .hover(|s| s.bg(hsla(theme.selection_bg)))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _e, _w, cx| {
+                                                    cx.stop_propagation();
+                                                    this.git_peek_hunk = None;
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child("×"),
+                                    ),
+                            ),
+                    )
+                    .child(body);
+
+                viewport = viewport.child(peek_card);
             }
         }
 

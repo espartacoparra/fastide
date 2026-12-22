@@ -42,6 +42,7 @@ pub(crate) mod layout;
 mod session;
 mod settings;
 mod terminal_panel;
+mod tutorial;
 
 use close_confirm::CloseConfirmDialog;
 use git_panel::{GitDiffView, RepoState};
@@ -49,6 +50,7 @@ use layout::{LayoutConfig, PanelSlot, TerminalSlot};
 use session::SessionState;
 use settings::Settings;
 use terminal_panel::TerminalLayout;
+use tutorial::{TutorialLang, TutorialState};
 
 const ACTIVITY_BAR_WIDTH: f32 = 48.0;
 const RESIZE_HANDLE_SIZE: f32 = 5.0;
@@ -95,6 +97,7 @@ enum PaletteMode {
     NewAgentWorkspace,
     RemoveFolder,
     PickProjectRoot,
+    PickAgentHarness,
     MoveToFolder,
     SaveAs,
     References,
@@ -106,6 +109,7 @@ enum PaletteMode {
     GitCreateBranch,
     FileHistory,
     KeymapPreset,
+    LanguagePicker,
     WslDistro,
     #[allow(dead_code)]
     Completion,
@@ -129,6 +133,7 @@ pub(super) enum PendingRootAction {
     OpenTerminal,
     NewTerminal,
     LaunchTerminalAgent,
+    LaunchAgent,
 }
 
 #[derive(Debug, Clone)]
@@ -156,6 +161,11 @@ enum ExplorerPrompt {
     /// Name typed before a new terminal or agent is created in `pending.workspace_id`.
     NameNewAgent {
         pending: PendingAgentLaunch,
+        value: TextInputState,
+    },
+    /// Name typed before a standalone terminal is spawned (no active agent workspace).
+    NameNewTerminal {
+        cwd: Option<PathBuf>,
         value: TextInputState,
     },
     /// Inline rename of an existing terminal or agent.
@@ -293,6 +303,11 @@ fn menu_entries(id: MenuId) -> &'static [MenuEntry] {
                 accel: "",
             },
             MenuEntry::Item {
+                label: "Preferences: Display Language",
+                command: "workbench.action.selectLanguage",
+                accel: "",
+            },
+            MenuEntry::Item {
                 label: "Preferences: Keybindings",
                 command: "workbench.action.openGlobalKeybindingsFile",
                 accel: "",
@@ -395,7 +410,7 @@ fn menu_entries(id: MenuId) -> &'static [MenuEntry] {
             MenuEntry::Item {
                 label: "Toggle Panel",
                 command: "workbench.action.togglePanel",
-                accel: "Ctrl+J",
+                accel: "",
             },
             MenuEntry::Item {
                 label: "Toggle Auxiliary Bar",
@@ -439,9 +454,19 @@ fn menu_entries(id: MenuId) -> &'static [MenuEntry] {
         ],
         MenuId::Terminal => &[
             MenuEntry::Item {
+                label: "Launch Terminal...",
+                command: "workbench.action.terminal.launch",
+                accel: "Ctrl+T",
+            },
+            MenuEntry::Item {
                 label: "New Terminal",
                 command: "workbench.action.terminal.new",
-                accel: "Ctrl+Shift+`",
+                accel: "Ctrl+Shift+:",
+            },
+            MenuEntry::Item {
+                label: "Launch Agent...",
+                command: "agents.launch",
+                accel: "Ctrl+J",
             },
             MenuEntry::Item {
                 label: "Toggle Terminal",
@@ -456,6 +481,12 @@ fn menu_entries(id: MenuId) -> &'static [MenuEntry] {
             },
         ],
         MenuId::Help => &[
+            MenuEntry::Item {
+                label: "Start Interactive Tutorial",
+                command: "workbench.action.startTutorial",
+                accel: "",
+            },
+            MenuEntry::Separator,
             MenuEntry::Item {
                 label: "Show All Commands",
                 command: "workbench.action.showCommands",
@@ -605,6 +636,7 @@ pub struct Workbench {
     layout: LayoutConfig,
     layout_before_preview: Option<(LayoutConfig, bool, bool, bool)>,
     layout_modal_open: bool,
+    tutorial: Option<TutorialState>,
     close_confirm: Option<CloseConfirmDialog>,
     allow_window_close: bool,
     update_status: UpdateStatus,
@@ -1083,6 +1115,14 @@ impl Workbench {
             layout: saved_session.layout,
             layout_before_preview: None,
             layout_modal_open: false,
+            tutorial: if settings.show_welcome_tutorial {
+                Some(TutorialState::new(
+                    TutorialLang::from_code(&settings.tutorial_language),
+                    false,
+                ))
+            } else {
+                None
+            },
             close_confirm: None,
             allow_window_close: false,
             update_status: UpdateStatus::Idle,
@@ -1114,7 +1154,7 @@ impl Workbench {
         wb.save_session(cx);
         cx.observe_window_activation(window, |wb, window, cx| {
             if window.is_window_active() && !wb.focus_handle.contains_focused(window, cx) {
-                wb.focus_active_editor(window, cx);
+                wb.restore_previous_focus(window, cx);
             }
         })
         .detach();
@@ -1971,6 +2011,14 @@ impl Workbench {
             .or_else(|| diff.left_editor.clone())
     }
 
+    pub(super) fn restore_previous_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.input_focus == InputFocus::Terminal && self.terminal_open {
+            self.focus_terminal(window, cx);
+        } else {
+            self.focus_active_editor(window, cx);
+        }
+    }
+
     fn focus_active_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.input_focus = InputFocus::Editor;
         if let Some(diff_ed) = self.focused_diff_editor(window, cx) {
@@ -2450,7 +2498,63 @@ impl Workbench {
             PendingRootAction::LaunchTerminalAgent => {
                 self.launch_terminal_agent_in_project(&root, window, cx);
             }
+            PendingRootAction::LaunchAgent => {
+                self.activate_project_workspace(&root, cx);
+                self.open_palette(PaletteMode::PickAgentHarness, window, cx);
+            }
         }
+    }
+
+    /// `Ctrl+T` / `workbench.action.terminal.launch`: asks which workspace to open in,
+    /// then opens the naming modal so the user can name the new terminal.
+    pub(super) fn launch_terminal_flow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.project_roots().is_empty() {
+            self.begin_standalone_terminal_launch(None, window, cx);
+            return;
+        }
+        self.prompt_project_root(PendingRootAction::NewTerminal, window, cx);
+    }
+
+    pub(super) fn ui_lang(&self) -> crate::i18n::UiLang {
+        crate::i18n::UiLang::from_code(&self.settings.ui_language)
+    }
+
+    pub(super) fn set_ui_language(
+        &mut self,
+        lang: crate::i18n::UiLang,
+        cx: &mut Context<Self>,
+    ) {
+        let code = lang.as_code();
+        self.settings.ui_language = code.to_string();
+        self.settings.tutorial_language = code.to_string();
+        if let Some(tut) = &mut self.tutorial {
+            tut.set_lang(match lang {
+                crate::i18n::UiLang::En => tutorial::TutorialLang::En,
+                crate::i18n::UiLang::Es => tutorial::TutorialLang::Es,
+            });
+        }
+        if let Some(path) = user_config_path("settings.json") {
+            cx.background_executor()
+                .spawn(async move {
+                    Settings::persist_ui_language(&path, code);
+                })
+                .detach();
+        }
+        self.notice = Some(match lang {
+            crate::i18n::UiLang::En => "Display language: English".to_string(),
+            crate::i18n::UiLang::Es => "Idioma de la interfaz: Español".to_string(),
+        });
+        cx.notify();
+    }
+
+    /// `Ctrl+J` / `agents.launch`: asks which workspace to launch in, then which agent, then its name.
+    pub(super) fn launch_agent_flow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.project_roots().is_empty() {
+            self.notice = Some("Open a folder to launch agents".to_owned());
+            cx.notify();
+            return;
+        }
+        self.prompt_project_root(PendingRootAction::LaunchAgent, window, cx);
     }
 
     fn update_open_tab_paths(&mut self, old_path: &Path, new_path: &Path, cx: &mut Context<Self>) {
@@ -2975,6 +3079,10 @@ impl Workbench {
             self.finish_agent_launch(pending, value.as_str(), window, cx);
             return;
         }
+        if let ExplorerPrompt::NameNewTerminal { cwd, value } = prompt {
+            self.finish_standalone_terminal_launch(cwd, value.as_str(), window, cx);
+            return;
+        }
         if let ExplorerPrompt::RenameAgent { agent_id, value } = prompt {
             self.finish_agent_rename(agent_id, value.as_str(), window, cx);
             return;
@@ -3021,6 +3129,7 @@ impl Workbench {
             ExplorerPrompt::ImportTheme { .. }
             | ExplorerPrompt::RenameAgentWorkspace { .. }
             | ExplorerPrompt::NameNewAgent { .. }
+            | ExplorerPrompt::NameNewTerminal { .. }
             | ExplorerPrompt::RenameAgent { .. }
             | ExplorerPrompt::RestartAgent { .. } => unreachable!(),
         }
@@ -3810,7 +3919,7 @@ impl Workbench {
                         cx.stop_propagation();
                     }),
                 )
-                .child(id.label());
+                .child(self.ui_lang().menu_bar_label(id.label()));
 
             if active {
                 button = button.child(self.render_menu_dropdown(id, cx));
@@ -4235,7 +4344,7 @@ impl Workbench {
                                     this.execute_command(command, w, cx);
                                 }),
                             )
-                            .child(*label)
+                            .child(self.ui_lang().menu_item_label(label))
                             .child(
                                 div()
                                     .text_size(px(11.0))
@@ -4283,6 +4392,30 @@ impl Workbench {
         if prev_left != self.left_open || prev_right != self.right_open {
             self.terminal_layout.set(None);
         }
+    }
+
+    pub(super) fn open_git_side(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        match self.layout.git {
+            PanelSlot::Left => {
+                self.left_open = true;
+            }
+            PanelSlot::Right => {
+                self.right_open = true;
+            }
+            PanelSlot::Hidden => {
+                self.layout.git = PanelSlot::Right;
+                self.layout.preset = layout::LayoutPreset::Custom;
+                self.right_open = true;
+                self.save_session(cx);
+            }
+        }
+        self.terminal_layout.set(None);
+        if self.left_panel == LeftPanel::Agents && self.terminal_maximized {
+            self.terminal_maximized = false;
+            self.sync_terminal_sizes(w);
+        }
+        self.refresh_git(cx);
+        cx.notify();
     }
 
     pub(super) fn toggle_git_side(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -4475,47 +4608,56 @@ impl Workbench {
         match self.left_panel {
             LeftPanel::Explorer => {
                 if let Some(prompt) = &self.explorer_prompt {
-                    let (tag, val) = match prompt {
-                        ExplorerPrompt::NewFile { value, .. } => ("New File:", value),
-                        ExplorerPrompt::NewFolder { value, .. } => ("New Folder:", value),
-                        ExplorerPrompt::Rename { value, .. } => ("Rename:", value),
-                        ExplorerPrompt::ImportTheme { value } => ("Theme (.vsix/.json):", value),
-                        ExplorerPrompt::RenameAgentWorkspace { value, .. } => {
-                            ("Workspace name:", value)
-                        }
-                        ExplorerPrompt::NameNewAgent { value, .. }
-                        | ExplorerPrompt::RenameAgent { value, .. }
-                        | ExplorerPrompt::RestartAgent { value, .. } => ("Agent name:", value),
-                    };
-                    content = content.child(
-                        div()
-                            .mx(px(8.0))
-                            .mb(px(6.0))
-                            .px(px(8.0))
-                            .py(px(4.0))
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .bg(hsla(t.palette_input_bg))
-                            .border_1()
-                            .border_color(hsla(t.tab_active_top_border))
-                            .text_size(px(12.0))
-                            .text_color(hsla(t.editor_fg))
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_color(hsla(t.muted_fg))
-                                    .child(tag),
-                            )
-                            .child(div().flex_1().overflow_hidden().child(val.render_inline(
-                                true,
-                                "",
-                                hsla(t.editor_fg),
-                                hsla(t.muted_fg),
-                                hsla(t.selection_bg),
-                                hsla(t.editor_fg),
-                            ))),
-                    );
+                    if !matches!(
+                        prompt,
+                        ExplorerPrompt::NameNewAgent { .. }
+                            | ExplorerPrompt::NameNewTerminal { .. }
+                    ) {
+                        let (tag, val) = match prompt {
+                            ExplorerPrompt::NewFile { value, .. } => ("New File:", value),
+                            ExplorerPrompt::NewFolder { value, .. } => ("New Folder:", value),
+                            ExplorerPrompt::Rename { value, .. } => ("Rename:", value),
+                            ExplorerPrompt::ImportTheme { value } => {
+                                ("Theme (.vsix/.json):", value)
+                            }
+                            ExplorerPrompt::RenameAgentWorkspace { value, .. } => {
+                                ("Workspace name:", value)
+                            }
+                            ExplorerPrompt::RenameAgent { value, .. }
+                            | ExplorerPrompt::RestartAgent { value, .. } => ("Agent name:", value),
+                            ExplorerPrompt::NameNewAgent { .. }
+                            | ExplorerPrompt::NameNewTerminal { .. } => unreachable!(),
+                        };
+                        content = content.child(
+                            div()
+                                .mx(px(8.0))
+                                .mb(px(6.0))
+                                .px(px(8.0))
+                                .py(px(4.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .bg(hsla(t.palette_input_bg))
+                                .border_1()
+                                .border_color(hsla(t.tab_active_top_border))
+                                .text_size(px(12.0))
+                                .text_color(hsla(t.editor_fg))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_color(hsla(t.muted_fg))
+                                        .child(tag),
+                                )
+                                .child(div().flex_1().overflow_hidden().child(val.render_inline(
+                                    true,
+                                    "",
+                                    hsla(t.editor_fg),
+                                    hsla(t.muted_fg),
+                                    hsla(t.selection_bg),
+                                    hsla(t.editor_fg),
+                                ))),
+                        );
+                    }
                 }
 
                 if let Some(tree) = &self.file_tree {
@@ -7485,6 +7627,17 @@ impl Render for Workbench {
             root = root.child(self.render_editor_context_menu(pos, cx));
         }
 
+        if self.tutorial.is_some() {
+            root = root.child(self.render_tutorial_overlay(cx));
+        }
+
+        if matches!(
+            self.explorer_prompt,
+            Some(ExplorerPrompt::NameNewAgent { .. } | ExplorerPrompt::NameNewTerminal { .. })
+        ) {
+            root = root.child(self.render_launch_name_modal(cx));
+        }
+
         if self.palette_open {
             root = root.child(self.render_command_palette(cx));
         }
@@ -7508,6 +7661,7 @@ fn prompt_value_mut(prompt: &mut ExplorerPrompt) -> &mut TextInputState {
         | ExplorerPrompt::Rename { value, .. }
         | ExplorerPrompt::RenameAgentWorkspace { value, .. }
         | ExplorerPrompt::NameNewAgent { value, .. }
+        | ExplorerPrompt::NameNewTerminal { value, .. }
         | ExplorerPrompt::RenameAgent { value, .. }
         | ExplorerPrompt::RestartAgent { value, .. }
         | ExplorerPrompt::ImportTheme { value } => value,

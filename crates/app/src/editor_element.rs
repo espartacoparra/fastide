@@ -21,10 +21,21 @@ pub const GUTTER_PAD_LEFT_PX: f32 = 12.0;
 pub const GUTTER_PAD_RIGHT_PX: f32 = 14.0;
 pub const TEXT_PAD_LEFT_PX: f32 = 10.0;
 pub const TOP_PADDING_PX: f32 = 6.0;
-const SCROLLBAR_WIDTH_PX: f32 = 10.0;
+pub const VERTICAL_SCROLLBAR_WIDTH_PX: f32 = 12.0;
+pub const MINIMAP_WIDTH_PX: f32 = 76.0;
+pub const MINIMAP_MIN_EDITOR_WIDTH_PX: f32 = 340.0;
+const MINIMAP_LINE_STEP_PX: f32 = 2.0;
 pub const HORIZONTAL_SCROLLBAR_HEIGHT_PX: f32 = 8.0;
 pub const MIN_HORIZONTAL_THUMB_WIDTH_PX: f32 = 36.0;
 const CARET_WIDTH_PX: f32 = 2.0;
+
+#[derive(Clone, Copy)]
+struct MinimapLine {
+    line_idx: usize,
+    indent: u16,
+    len: u16,
+    is_comment: bool,
+}
 
 #[derive(Clone)]
 pub struct VisibleLine {
@@ -38,6 +49,7 @@ pub struct VisibleLine {
 pub struct EditorLayout {
     pub bounds: Bounds<Pixels>,
     pub gutter_width: Pixels,
+    pub right_strip_width: Pixels,
     pub text_origin_x: Pixels,
     pub line_height: Pixels,
     pub total_lines: usize,
@@ -106,6 +118,8 @@ pub struct PrepaintState {
     diag_inline: HashMap<usize, (DiagnosticSeverity, ShapedLine)>,
     blame_inline: Option<(usize, ShapedLine)>,
     error_lens_enabled: bool,
+    minimap_lines: Vec<MinimapLine>,
+    minimap_start_line: usize,
     scroll_y: Pixels,
     scroll_x: Pixels,
     is_focused: bool,
@@ -337,12 +351,22 @@ impl Element for EditorElement {
             .shape_line(sample_digits, font_size, &[sample_run], None)
             .width();
         let gutter_width = px(GUTTER_PAD_LEFT_PX) + digits_width + px(GUTTER_PAD_RIGHT_PX);
+        let show_minimap = f32::from(bounds.size.width) >= MINIMAP_MIN_EDITOR_WIDTH_PX
+            && self.editor.read(cx).diff_line_kinds.is_empty();
+        let right_strip_width = if show_minimap {
+            px(MINIMAP_WIDTH_PX)
+        } else {
+            px(VERTICAL_SCROLLBAR_WIDTH_PX)
+        };
         let effective_scroll_x = if word_wrap { px(0.0) } else { scroll_x };
         let digits_count = digits.max(3) as f32;
         let char_width = (f32::from(digits_width) / digits_count).max(4.0);
-        let available_text_width =
-            (f32::from(bounds.size.width) - f32::from(gutter_width) - TEXT_PAD_LEFT_PX - 12.0)
-                .max(char_width * 4.0);
+        let available_text_width = (f32::from(bounds.size.width)
+            - f32::from(gutter_width)
+            - f32::from(right_strip_width)
+            - TEXT_PAD_LEFT_PX
+            - 4.0)
+            .max(char_width * 4.0);
         let max_cols = (available_text_width / char_width).floor().max(4.0) as usize;
         let text_origin_x =
             bounds.origin.x + gutter_width + px(TEXT_PAD_LEFT_PX) - effective_scroll_x;
@@ -495,9 +519,55 @@ impl Element for EditorElement {
             }
         }
 
+        // Sample zoomed-out code bars for the minimap (bounded to viewport height / 2px).
+        let (minimap_start_line, minimap_lines) = if show_minimap && total_lines > 0 {
+            let max_rows = ((f32::from(bounds.size.height) - 8.0) / MINIMAP_LINE_STEP_PX)
+                .floor()
+                .max(1.0) as usize;
+            let content_h = TOP_PADDING_PX * 2.0 + f32::from(line_height) * (total_lines as f32);
+            let max_scroll = (content_h - f32::from(bounds.size.height)).max(1.0);
+            let scroll_frac = (f32::from(scroll_y) / max_scroll).clamp(0.0, 1.0);
+            let start_line = if total_lines > max_rows {
+                ((total_lines - max_rows) as f32 * scroll_frac).round() as usize
+            } else {
+                0
+            };
+            let end_line = (start_line + max_rows).min(total_lines);
+            let editor = self.editor.read(cx);
+            let mut rows = Vec::with_capacity(end_line - start_line);
+            for li in start_line..end_line {
+                if let Some(text) = editor.buffer.line_text(li) {
+                    let line = text.trim_end_matches(&['\r', '\n'][..]);
+                    let trimmed = line.trim_start();
+                    if !trimmed.is_empty() {
+                        let indent: usize = line[..line.len() - trimmed.len()]
+                            .chars()
+                            .map(|c| if c == '\t' { 4 } else { 1 })
+                            .sum();
+                        let len = trimmed.chars().count();
+                        let is_comment = trimmed.starts_with("//")
+                            || trimmed.starts_with('#')
+                            || trimmed.starts_with("/*")
+                            || trimmed.starts_with('*')
+                            || trimmed.starts_with("<!--");
+                        rows.push(MinimapLine {
+                            line_idx: li,
+                            indent: indent.min(u16::MAX as usize) as u16,
+                            len: len.min(u16::MAX as usize) as u16,
+                            is_comment,
+                        });
+                    }
+                }
+            }
+            (start_line, rows)
+        } else {
+            (0, Vec::new())
+        };
+
         let layout = EditorLayout {
             bounds,
             gutter_width,
+            right_strip_width,
             text_origin_x,
             line_height,
             total_lines,
@@ -520,6 +590,8 @@ impl Element for EditorElement {
             diag_inline,
             blame_inline,
             error_lens_enabled,
+            minimap_lines,
+            minimap_start_line,
             scroll_y,
             scroll_x,
             is_focused,
@@ -556,13 +628,14 @@ impl Element for EditorElement {
         let layout = &prepaint.layout;
         let line_height = layout.line_height;
         let gutter_width = layout.gutter_width;
+        let right_strip_width = layout.right_strip_width;
 
         window.paint_quad(fill(bounds, hsla(theme.editor_bg)));
 
         let text_area_bounds = Bounds::new(
             point(bounds.origin.x + gutter_width, bounds.origin.y),
             size(
-                (bounds.size.width - gutter_width).max(px(0.0)),
+                (bounds.size.width - gutter_width - right_strip_width).max(px(0.0)),
                 bounds.size.height,
             ),
         );
@@ -764,7 +837,81 @@ impl Element for EditorElement {
             },
         );
 
-        // Vertical scrollbar thumb
+        // Right-hand minimap (zoom-out code + Git change markers) & clickable vertical scrollbar
+        let strip_x = bounds.origin.x + bounds.size.width - right_strip_width;
+        let strip_bounds = Bounds::new(
+            point(strip_x, bounds.origin.y),
+            size(right_strip_width, bounds.size.height),
+        );
+        let is_minimap = f32::from(right_strip_width) > VERTICAL_SCROLLBAR_WIDTH_PX + 1.0;
+
+        if is_minimap {
+            window.paint_quad(fill(strip_bounds, hsla(theme.sidebar_bg).opacity(0.45)));
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(strip_x, bounds.origin.y),
+                    size(px(1.0), bounds.size.height),
+                ),
+                hsla(theme.panel_border).opacity(0.65),
+            ));
+
+            // Paint zoomed-out code bars inside the minimap.
+            let code_x = f32::from(strip_x) + 8.0;
+            let max_bar_w = (f32::from(right_strip_width) - 12.0).max(8.0);
+            let fg_code = hsla(theme.editor_fg).opacity(0.28);
+            let fg_comment = hsla(theme.muted_fg).opacity(0.20);
+            for row in &prepaint.minimap_lines {
+                let rel = row.line_idx.saturating_sub(prepaint.minimap_start_line);
+                let y = bounds.origin.y + px(4.0 + rel as f32 * MINIMAP_LINE_STEP_PX);
+                if y + px(1.5) > bounds.origin.y + bounds.size.height {
+                    break;
+                }
+                let indent_px = (row.indent as f32 * 0.55).min(max_bar_w * 0.65);
+                let bar_w = (row.len as f32 * 0.55)
+                    .max(2.0)
+                    .min((max_bar_w - indent_px).max(2.0));
+                let bar = Bounds::new(
+                    point(px(code_x + indent_px), y),
+                    size(px(bar_w), px(1.4)),
+                );
+                window.paint_quad(fill(bar, if row.is_comment { fg_comment } else { fg_code }));
+            }
+        }
+
+        // Paint whole-file Git change ticks along the left edge of the minimap / scrollbar.
+        if !prepaint.git_markers.is_empty() && layout.total_lines > 0 && bounds.size.height > px(0.0) {
+            let total_f = layout.total_lines as f32;
+            let track_h = f32::from(bounds.size.height);
+            let marker_w = if is_minimap { px(4.0) } else { px(3.0) };
+            let marker_x = strip_x + px(2.0);
+            for (&line_idx, &mark) in &prepaint.git_markers {
+                let y_frac = (line_idx as f32 / total_f).clamp(0.0, 1.0);
+                let y = bounds.origin.y + px((y_frac * track_h).min((track_h - 3.0).max(0.0)));
+                let color = match mark {
+                    GutterMark::Added => gpui::Hsla::from(rgb(0x587c0c)),
+                    GutterMark::Modified => gpui::Hsla::from(rgb(0x0c7d9d)),
+                    GutterMark::Deleted => gpui::Hsla::from(rgb(0x94151b)),
+                };
+                window.paint_quad(fill(
+                    Bounds::new(point(marker_x, y), size(marker_w, px(3.0))),
+                    color.opacity(0.9),
+                ));
+            }
+        }
+
+        // Paint primary cursor indicator tick on the minimap.
+        if is_minimap && layout.total_lines > 0 && bounds.size.height > px(0.0) {
+            let y_frac = (prepaint.primary_line as f32 / layout.total_lines as f32).clamp(0.0, 1.0);
+            let y = bounds.origin.y
+                + px((y_frac * f32::from(bounds.size.height))
+                    .min((f32::from(bounds.size.height) - 2.0).max(0.0)));
+            window.paint_quad(fill(
+                Bounds::new(point(strip_x + px(1.0), y), size(right_strip_width - px(1.0), px(2.0))),
+                hsla(theme.tab_active_top_border).opacity(0.75),
+            ));
+        }
+
+        // Vertical scrollbar / minimap viewport slider thumb
         let content_height = px(TOP_PADDING_PX * 2.0) + line_height * (layout.total_lines as f32);
         if content_height > bounds.size.height && bounds.size.height > px(0.0) {
             let ratio = f32::from(bounds.size.height) / f32::from(content_height);
@@ -774,17 +921,19 @@ impl Element for EditorElement {
             let track_travel = f32::from(bounds.size.height - thumb_height).max(0.0);
             let thumb_y = bounds.origin.y + px(track_travel * scroll_frac);
             let thumb_bounds = Bounds::new(
-                point(
-                    bounds.origin.x + bounds.size.width - px(SCROLLBAR_WIDTH_PX),
-                    thumb_y,
-                ),
-                size(px(SCROLLBAR_WIDTH_PX), thumb_height),
+                point(strip_x, thumb_y),
+                size(right_strip_width, thumb_height),
             );
-            window.paint_quad(fill(thumb_bounds, hsla(theme.scrollbar_thumb)));
+            let thumb_color = if is_minimap {
+                hsla(theme.scrollbar_thumb).opacity(0.28)
+            } else {
+                hsla(theme.scrollbar_thumb)
+            };
+            window.paint_quad(fill(thumb_bounds, thumb_color));
         }
 
         // Horizontal scrollbar track and thumb (non-wrapped long lines).
-        let viewport_width = (bounds.size.width - gutter_width).max(px(0.0));
+        let viewport_width = (bounds.size.width - gutter_width - right_strip_width).max(px(0.0));
         let total_content_width = layout.content_width.max(viewport_width);
         if total_content_width > viewport_width + px(1.0)
             && viewport_width > px(0.0)

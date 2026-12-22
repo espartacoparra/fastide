@@ -442,4 +442,46 @@ mod tests {
             ResolveOutcome::Matched("workbench.action.toggleSidebarVisibility".to_string())
         );
     }
+
+    #[test]
+    fn ctrl_j_launches_agent_and_ctrl_shift_colon_opens_terminal() {
+        let km = Keymap::from_preset(Preset::Vscode);
+        let mut resolver = KeymapResolver::new();
+        let ctx = ContextMap::new();
+
+        let ctrl_j = KeyChord::parse("ctrl+j").unwrap();
+        assert_eq!(
+            resolver.resolve(&km, ctrl_j, &ctx),
+            ResolveOutcome::Matched("agents.launch".to_string())
+        );
+
+        let ctrl_shift_colon = KeyChord::parse("ctrl+shift+:").unwrap();
+        assert_eq!(
+            resolver.resolve(&km, ctrl_shift_colon, &ctx),
+            ResolveOutcome::Matched("workbench.action.terminal.new".to_string())
+        );
+
+        let ctrl_shift_semi = KeyChord::parse("ctrl+shift+;").unwrap();
+        assert_eq!(
+            resolver.resolve(&km, ctrl_shift_semi, &ctx),
+            ResolveOutcome::Matched("workbench.action.terminal.new".to_string())
+        );
+
+        let ctrl_shift_l = KeyChord::parse("ctrl+shift+l").unwrap();
+        assert_eq!(
+            resolver.resolve(&km, ctrl_shift_l.clone(), &ctx),
+            ResolveOutcome::Matched("workbench.view.agents".to_string())
+        );
+        let in_editor = ctx_with(&[("editorTextFocus", true)], &[]);
+        assert_eq!(
+            resolver.resolve(&km, ctrl_shift_l, &in_editor),
+            ResolveOutcome::Matched("workbench.view.agents".to_string())
+        );
+
+        let ctrl_t = KeyChord::parse("ctrl+t").unwrap();
+        assert_eq!(
+            resolver.resolve(&km, ctrl_t, &ctx),
+            ResolveOutcome::Matched("workbench.action.terminal.launch".to_string())
+        );
+    }
 }

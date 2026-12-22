@@ -68,7 +68,9 @@ impl Workbench {
             || self.execute_git_command(cmd_id, window, cx)
             || self.execute_editor_command(cmd_id, window, cx)
             || self.execute_lsp_command(cmd_id, window, cx);
-        if !handled {
+        if handled {
+            self.notify_tutorial_command(cmd_id);
+        } else {
             self.notice = Some(format!("Command: {cmd_id}"));
             cx.notify();
         }
@@ -109,6 +111,9 @@ impl Workbench {
             }
             "workbench.action.selectKeymap" => {
                 self.open_palette(PaletteMode::KeymapPreset, window, cx);
+            }
+            "workbench.action.selectLanguage" => {
+                self.open_palette(PaletteMode::LanguagePicker, window, cx);
             }
             "workbench.action.focusFirstEditorGroup" => {
                 self.focus_active_editor(window, cx);
@@ -178,6 +183,9 @@ impl Workbench {
             "workbench.action.terminal.new" => {
                 self.spawn_terminal_tab(window, cx);
             }
+            "workbench.action.terminal.launch" => {
+                self.launch_terminal_flow(window, cx);
+            }
             "workbench.action.terminal.kill" => {
                 self.kill_terminal(self.active_terminal, window, cx);
             }
@@ -202,13 +210,17 @@ impl Workbench {
             "workbench.view.agents" => {
                 self.show_agents_panel(cx);
             }
+            "agents.launch" => {
+                self.launch_agent_flow(window, cx);
+            }
+            "workbench.action.startTutorial" => {
+                self.open_tutorial(cx);
+            }
             "agents.toggleRemoteWeb" => {
                 self.toggle_agent_web(cx);
             }
             "workbench.view.scm" => {
-                self.right_open = true;
-                self.refresh_git(cx);
-                cx.notify();
+                self.open_git_side(window, cx);
             }
             "errorLens.toggle" => {
                 self.settings.error_lens_enabled = !self.settings.error_lens_enabled;

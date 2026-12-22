@@ -3,7 +3,7 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 
@@ -226,7 +226,7 @@ const EXIT_UNKNOWN: i32 = i32::MIN;
 pub struct TerminalSession {
     title: String,
     master: Box<dyn MasterPty + Send>,
-    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    write_tx: mpsc::SyncSender<Vec<u8>>,
     child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
     parser: Arc<Mutex<vt100::Parser>>,
     dirty: Arc<AtomicBool>,
@@ -519,21 +519,33 @@ impl TerminalSession {
             .master
             .try_clone_reader()
             .map_err(|e| format!("pty reader failed: {e}"))?;
-        let writer = Arc::new(Mutex::new(
-            pair.master
-                .take_writer()
-                .map_err(|e| format!("pty writer failed: {e}"))?,
-        ));
+        let mut pty_writer = pair
+            .master
+            .take_writer()
+            .map_err(|e| format!("pty writer failed: {e}"))?;
+
+        let (write_tx, write_rx) = mpsc::sync_channel::<Vec<u8>>(256);
+        let alive = Arc::new(AtomicBool::new(true));
+        let alive_writer = Arc::clone(&alive);
+        thread::spawn(move || {
+            while let Ok(chunk) = write_rx.recv() {
+                if !alive_writer.load(Ordering::Acquire) {
+                    break;
+                }
+                if pty_writer.write_all(&chunk).is_err() || pty_writer.flush().is_err() {
+                    break;
+                }
+            }
+        });
 
         let parser = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, 2_000)));
         let dirty = Arc::new(AtomicBool::new(true));
-        let alive = Arc::new(AtomicBool::new(true));
         let start_instant = Instant::now();
         let last_output_ms = Arc::new(AtomicU64::new(NO_OUTPUT_MS));
         let exit_code = Arc::new(AtomicI32::new(EXIT_UNKNOWN));
 
         let parser_bg = Arc::clone(&parser);
-        let writer_bg = Arc::clone(&writer);
+        let write_tx_bg = write_tx.clone();
         let dirty_bg = Arc::clone(&dirty);
         let alive_bg = Arc::clone(&alive);
         let child_bg = Arc::clone(&child);
@@ -574,11 +586,8 @@ impl TerminalSession {
                             }
                         }
                         if !replies.is_empty() {
-                            if let Ok(mut w) = writer_bg.lock() {
-                                for reply in &replies {
-                                    let _ = w.write_all(reply);
-                                }
-                                let _ = w.flush();
+                            for reply in replies.drain(..) {
+                                let _ = write_tx_bg.try_send(reply);
                             }
                         }
                         dirty_bg.store(true, Ordering::Release);
@@ -596,7 +605,7 @@ impl TerminalSession {
         Ok(Self {
             title,
             master: pair.master,
-            writer,
+            write_tx,
             child,
             parser,
             dirty,
@@ -613,6 +622,14 @@ impl TerminalSession {
 
     pub fn title(&self) -> &str {
         &self.title
+    }
+
+    pub fn set_title(&mut self, title: impl Into<String>) {
+        let trimmed = title.into();
+        let trimmed = trimmed.trim();
+        if !trimmed.is_empty() {
+            self.title = trimmed.to_string();
+        }
     }
 
     pub fn size(&self) -> (u16, u16) {
@@ -883,20 +900,21 @@ impl TerminalSession {
     }
 
     pub fn write_input(&mut self, bytes: &[u8]) -> Result<(), String> {
+        if !self.is_alive() {
+            return Err("terminal process has exited".to_string());
+        }
         if self.scroll_offset != 0 {
             self.scroll_offset = 0;
             if let Ok(mut p) = self.parser.lock() {
                 p.set_scrollback(0);
             }
         }
-        let mut writer = self
-            .writer
-            .lock()
-            .map_err(|_| "pty writer lock poisoned".to_string())?;
-        writer
-            .write_all(bytes)
-            .and_then(|()| writer.flush())
-            .map_err(|e| format!("pty write failed: {e}"))
+        self.write_tx
+            .try_send(bytes.to_vec())
+            .map_err(|err| match err {
+                mpsc::TrySendError::Full(_) => "pty input queue full".to_string(),
+                mpsc::TrySendError::Disconnected(_) => "pty writer closed".to_string(),
+            })
     }
 
     /// Scrolls the scrollback view; positive `delta` moves towards older output.

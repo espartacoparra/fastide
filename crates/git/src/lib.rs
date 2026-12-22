@@ -1124,6 +1124,191 @@ pub fn gutter_markers_from_baseline(
     }
 }
 
+/// A contiguous changed block between a cached `HEAD` baseline and the current buffer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GutterHunk {
+    pub kind: GutterMark,
+    /// 0-based start line in the current buffer (inclusive).
+    pub new_start: usize,
+    /// Number of lines covered in the current buffer (`0` for a pure deletion).
+    pub new_count: usize,
+    /// 0-based start line in the original `HEAD` text.
+    pub old_start: usize,
+    /// Original lines from `HEAD` before the modification or deletion (empty for pure additions).
+    pub old_lines: Vec<String>,
+}
+
+impl GutterHunk {
+    /// Returns `true` if clicking gutter line `line_idx` (0-based) targets this hunk.
+    pub fn contains_line(&self, line_idx: usize) -> bool {
+        if self.new_count == 0 {
+            line_idx == self.new_start
+        } else {
+            line_idx >= self.new_start && line_idx < self.new_start + self.new_count
+        }
+    }
+}
+
+/// Computes contiguous [`GutterHunk`] blocks (including original `HEAD` lines) comparing
+/// in-memory `current` text against a cached [`GutterBaseline`].
+pub fn gutter_hunks_from_baseline(baseline: &GutterBaseline, current: &str) -> Vec<GutterHunk> {
+    let mut hunks = Vec::new();
+    match baseline {
+        GutterBaseline::Untracked => {
+            if current.len() <= MAX_UNTRACKED_READ_BYTES as usize {
+                let count = current.lines().count().min(20_000);
+                if count > 0 {
+                    hunks.push(GutterHunk {
+                        kind: GutterMark::Added,
+                        new_start: 0,
+                        new_count: count,
+                        old_start: 0,
+                        old_lines: Vec::new(),
+                    });
+                }
+            }
+            hunks
+        }
+        GutterBaseline::Head(base) => {
+            if base == current {
+                return hunks;
+            }
+            let old: Vec<&str> = base.lines().collect();
+            let new: Vec<&str> = current.lines().collect();
+
+            let mut prefix = 0;
+            let min_len = old.len().min(new.len());
+            while prefix < min_len && old[prefix] == new[prefix] {
+                prefix += 1;
+            }
+
+            let mut suffix = 0;
+            while suffix < (old.len() - prefix).min(new.len() - prefix)
+                && old[old.len() - 1 - suffix] == new[new.len() - 1 - suffix]
+            {
+                suffix += 1;
+            }
+
+            let a = &old[prefix..old.len() - suffix];
+            let b = &new[prefix..new.len() - suffix];
+
+            if a.is_empty() && b.is_empty() {
+                return hunks;
+            }
+            if a.is_empty() {
+                hunks.push(GutterHunk {
+                    kind: GutterMark::Added,
+                    new_start: prefix,
+                    new_count: b.len().min(20_000),
+                    old_start: prefix,
+                    old_lines: Vec::new(),
+                });
+                return hunks;
+            }
+            if b.is_empty() {
+                hunks.push(GutterHunk {
+                    kind: GutterMark::Deleted,
+                    new_start: prefix,
+                    new_count: 0,
+                    old_start: prefix,
+                    old_lines: a.iter().take(400).map(|s| (*s).to_string()).collect(),
+                });
+                return hunks;
+            }
+
+            let ops = myers_diff_ops(a, b, 1024);
+            let Some(ops) = ops else {
+                hunks.push(GutterHunk {
+                    kind: GutterMark::Modified,
+                    new_start: prefix,
+                    new_count: b.len().min(20_000),
+                    old_start: prefix,
+                    old_lines: a.iter().take(400).map(|s| (*s).to_string()).collect(),
+                });
+                return hunks;
+            };
+
+            let mut old_idx = 0usize;
+            let mut new_idx = 0usize;
+            let mut hunk_old_start = 0usize;
+            let mut hunk_old = 0usize;
+            let mut hunk_new_start = 0usize;
+            let mut hunk_new = 0usize;
+
+            let flush_hunk = |hunks: &mut Vec<GutterHunk>,
+                              hunk_old_start: usize,
+                              hunk_old: &mut usize,
+                              hunk_new_start: usize,
+                              hunk_new: &mut usize| {
+                if *hunk_old == 0 && *hunk_new == 0 {
+                    return;
+                }
+                let kind = if *hunk_new == 0 {
+                    GutterMark::Deleted
+                } else if *hunk_old == 0 {
+                    GutterMark::Added
+                } else {
+                    GutterMark::Modified
+                };
+                let old_lines = a[hunk_old_start..hunk_old_start + *hunk_old]
+                    .iter()
+                    .take(400)
+                    .map(|s| (*s).to_string())
+                    .collect();
+                hunks.push(GutterHunk {
+                    kind,
+                    new_start: prefix + hunk_new_start,
+                    new_count: *hunk_new,
+                    old_start: prefix + hunk_old_start,
+                    old_lines,
+                });
+                *hunk_old = 0;
+                *hunk_new = 0;
+            };
+
+            for op in ops {
+                match op {
+                    DiffOp::Equal => {
+                        flush_hunk(
+                            &mut hunks,
+                            hunk_old_start,
+                            &mut hunk_old,
+                            hunk_new_start,
+                            &mut hunk_new,
+                        );
+                        old_idx += 1;
+                        new_idx += 1;
+                    }
+                    DiffOp::Delete => {
+                        if hunk_old == 0 && hunk_new == 0 {
+                            hunk_old_start = old_idx;
+                            hunk_new_start = new_idx;
+                        }
+                        hunk_old += 1;
+                        old_idx += 1;
+                    }
+                    DiffOp::Insert => {
+                        if hunk_old == 0 && hunk_new == 0 {
+                            hunk_old_start = old_idx;
+                            hunk_new_start = new_idx;
+                        }
+                        hunk_new += 1;
+                        new_idx += 1;
+                    }
+                }
+            }
+            flush_hunk(
+                &mut hunks,
+                hunk_old_start,
+                &mut hunk_old,
+                hunk_new_start,
+                &mut hunk_new,
+            );
+            hunks
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DiffOp {
     Equal,
@@ -1830,5 +2015,33 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(rel, "src/main.rs");
+    }
+
+    #[test]
+    fn gutter_hunks_from_baseline_captures_original_lines_for_modify_delete_and_add() {
+        let base = GutterBaseline::Head("a\nb\nc\nd\ne\nf\n".to_string());
+        // Modify `b` -> `B1`, `B2`; delete `d`; add `G` at end.
+        let current = "a\nB1\nB2\nc\ne\nf\nG\n";
+        let hunks = gutter_hunks_from_baseline(&base, current);
+        assert_eq!(hunks.len(), 3);
+
+        assert_eq!(hunks[0].kind, GutterMark::Modified);
+        assert_eq!(hunks[0].new_start, 1);
+        assert_eq!(hunks[0].new_count, 2);
+        assert_eq!(hunks[0].old_lines, vec!["b"]);
+        assert!(hunks[0].contains_line(1));
+        assert!(hunks[0].contains_line(2));
+        assert!(!hunks[0].contains_line(3));
+
+        assert_eq!(hunks[1].kind, GutterMark::Deleted);
+        assert_eq!(hunks[1].new_start, 4);
+        assert_eq!(hunks[1].new_count, 0);
+        assert_eq!(hunks[1].old_lines, vec!["d"]);
+        assert!(hunks[1].contains_line(4));
+
+        assert_eq!(hunks[2].kind, GutterMark::Added);
+        assert_eq!(hunks[2].new_start, 6);
+        assert_eq!(hunks[2].new_count, 1);
+        assert!(hunks[2].old_lines.is_empty());
     }
 }

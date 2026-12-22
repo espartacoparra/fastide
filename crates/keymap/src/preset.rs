@@ -55,12 +55,12 @@ pub(crate) fn preset_bindings(preset: Preset) -> Vec<RawBinding> {
         ("ctrl+:", "workbench.action.terminal.toggleTerminal", None),
         (
             "ctrl+shift+:",
-            "workbench.action.terminal.toggleTerminal",
+            "workbench.action.terminal.new",
             None,
         ),
         (
             "ctrl+shift+;",
-            "workbench.action.terminal.toggleTerminal",
+            "workbench.action.terminal.new",
             None,
         ),
         (
@@ -69,14 +69,17 @@ pub(crate) fn preset_bindings(preset: Preset) -> Vec<RawBinding> {
             None,
         ),
         ("ctrl+`", "workbench.action.terminal.toggleTerminal", None),
-        // Layout-friendly alternatives: backtick is a dead key on es/latam/fr layouts.
-        ("ctrl+j", "workbench.action.togglePanel", None),
+        // Ctrl+T launches a terminal (workspace picker -> name modal).
+        ("{m}+t", "workbench.action.terminal.launch", None),
+        // Ctrl+J launches an agent (workspace picker -> agent picker -> name modal).
+        ("ctrl+j", "agents.launch", None),
         ("ctrl+ñ", "workbench.action.terminal.toggleTerminal", None),
         ("ctrl+shift+`", "workbench.action.terminal.new", None),
         ("ctrl+shift+ñ", "workbench.action.terminal.new", None),
         ("{m}+shift+e", "workbench.view.explorer", None),
         ("{m}+shift+f", "workbench.view.search", None),
         ("{m}+shift+g", "workbench.view.scm", None),
+        ("{m}+shift+l", "workbench.view.agents", None),
         ("{m}+shift+m", "workbench.actions.view.problems", None),
         ("{m}+=", "workbench.action.zoomIn", None),
         ("{m}+-", "workbench.action.zoomOut", None),
@@ -200,11 +203,6 @@ pub(crate) fn preset_bindings(preset: Preset) -> Vec<RawBinding> {
         (
             "{m}+d",
             "editor.action.addSelectionToNextFindMatch",
-            Some("editorTextFocus"),
-        ),
-        (
-            "{m}+shift+l",
-            "editor.action.selectHighlights",
             Some("editorTextFocus"),
         ),
         ("{m}+f2", "editor.action.changeAll", Some("editorTextFocus")),

@@ -20,6 +20,9 @@ pub struct Settings {
     pub error_lens_enabled: bool,
     pub agent_web_port: u16,
     pub agent_web_bind_lan: bool,
+    pub show_welcome_tutorial: bool,
+    pub tutorial_language: String,
+    pub ui_language: String,
 }
 
 /// Default switchable UI style id (`"workbench.uiStyle"`).
@@ -41,6 +44,9 @@ impl Default for Settings {
             error_lens_enabled: true,
             agent_web_port: 7842,
             agent_web_bind_lan: true,
+            show_welcome_tutorial: true,
+            tutorial_language: "en".to_string(),
+            ui_language: "en".to_string(),
         }
     }
 }
@@ -140,6 +146,33 @@ impl Settings {
         {
             self.agent_web_bind_lan = v;
         }
+        if let Some(v) = obj
+            .get("workbench.showWelcomeTutorial")
+            .and_then(Value::as_bool)
+        {
+            self.show_welcome_tutorial = v;
+        }
+        if let Some(v) = obj
+            .get("workbench.tutorialLanguage")
+            .and_then(Value::as_str)
+        {
+            let trimmed = v.trim();
+            if trimmed.eq_ignore_ascii_case("es") {
+                self.tutorial_language = "es".to_string();
+            } else if trimmed.eq_ignore_ascii_case("en") {
+                self.tutorial_language = "en".to_string();
+            }
+        }
+        if let Some(v) = obj.get("workbench.language").and_then(Value::as_str) {
+            let trimmed = v.trim();
+            if trimmed.eq_ignore_ascii_case("es") {
+                self.ui_language = "es".to_string();
+                self.tutorial_language = "es".to_string();
+            } else if trimmed.eq_ignore_ascii_case("en") {
+                self.ui_language = "en".to_string();
+                self.tutorial_language = "en".to_string();
+            }
+        }
 
         Ok(())
     }
@@ -233,6 +266,29 @@ impl Settings {
     /// Updates `"editor.formatOnSave"` in `settings.json`, creating the file from
     /// the default template if it does not yet exist.
     pub fn persist_format_on_save(path: &Path, enabled: bool) {
+        Self::persist_bool_setting(path, "editor.formatOnSave", enabled);
+    }
+
+    /// Updates `"workbench.showWelcomeTutorial"` in `settings.json`, creating the
+    /// file from the default template if it does not yet exist.
+    pub fn persist_show_welcome_tutorial(path: &Path, show: bool) {
+        Self::persist_bool_setting(path, "workbench.showWelcomeTutorial", show);
+    }
+
+    /// Updates `"workbench.tutorialLanguage"` in `settings.json`, creating the
+    /// file from the default template if it does not yet exist.
+    pub fn persist_tutorial_language(path: &Path, lang: &str) {
+        Self::persist_language_key(path, "workbench.tutorialLanguage", lang);
+    }
+
+    /// Updates `"workbench.language"` (and keeps `"workbench.tutorialLanguage"` in sync)
+    /// in `settings.json`, creating the file from the default template if it does not yet exist.
+    pub fn persist_ui_language(path: &Path, lang: &str) {
+        let normalized = if lang.trim().eq_ignore_ascii_case("es") {
+            "es"
+        } else {
+            "en"
+        };
         let raw =
             std::fs::read_to_string(path).unwrap_or_else(|_| Self::default_template().to_string());
         let Ok(mut val) = serde_json::from_str::<Value>(&strip_jsonc(&raw)) else {
@@ -241,7 +297,49 @@ impl Settings {
         let Some(obj) = val.as_object_mut() else {
             return;
         };
-        obj.insert("editor.formatOnSave".to_string(), Value::Bool(enabled));
+        obj.insert(
+            "workbench.language".to_string(),
+            Value::String(normalized.to_string()),
+        );
+        obj.insert(
+            "workbench.tutorialLanguage".to_string(),
+            Value::String(normalized.to_string()),
+        );
+        if let Ok(pretty) = serde_json::to_string_pretty(&val) {
+            let _ = crate::write_text_atomic(path, &format!("{pretty}\n"));
+        }
+    }
+
+    fn persist_language_key(path: &Path, key: &str, lang: &str) {
+        let normalized = if lang.trim().eq_ignore_ascii_case("es") {
+            "es"
+        } else {
+            "en"
+        };
+        let raw =
+            std::fs::read_to_string(path).unwrap_or_else(|_| Self::default_template().to_string());
+        let Ok(mut val) = serde_json::from_str::<Value>(&strip_jsonc(&raw)) else {
+            return;
+        };
+        let Some(obj) = val.as_object_mut() else {
+            return;
+        };
+        obj.insert(key.to_string(), Value::String(normalized.to_string()));
+        if let Ok(pretty) = serde_json::to_string_pretty(&val) {
+            let _ = crate::write_text_atomic(path, &format!("{pretty}\n"));
+        }
+    }
+
+    fn persist_bool_setting(path: &Path, key: &str, enabled: bool) {
+        let raw =
+            std::fs::read_to_string(path).unwrap_or_else(|_| Self::default_template().to_string());
+        let Ok(mut val) = serde_json::from_str::<Value>(&strip_jsonc(&raw)) else {
+            return;
+        };
+        let Some(obj) = val.as_object_mut() else {
+            return;
+        };
+        obj.insert(key.to_string(), Value::Bool(enabled));
         if let Ok(pretty) = serde_json::to_string_pretty(&val) {
             let _ = crate::write_text_atomic(path, &format!("{pretty}\n"));
         }
@@ -637,5 +735,54 @@ mod tests {
             s.apply_jsonc(bad).unwrap();
             assert_eq!(s.agent_web_port, 8088, "bad input: {bad}");
         }
+    }
+
+    #[test]
+    fn tutorial_settings_default_parse_and_persist_roundtrip() {
+        let mut s = Settings::default();
+        assert!(s.show_welcome_tutorial);
+        assert_eq!(s.tutorial_language, "en");
+
+        s.apply_jsonc(
+            r#"{
+                "workbench.showWelcomeTutorial": false,
+                "workbench.tutorialLanguage": "ES",
+            }"#,
+        )
+        .unwrap();
+        assert!(!s.show_welcome_tutorial);
+        assert_eq!(s.tutorial_language, "es");
+
+        // Invalid language or non-bool values leave existing settings untouched.
+        s.apply_jsonc(
+            r#"{
+                "workbench.showWelcomeTutorial": "no",
+                "workbench.tutorialLanguage": "fr",
+            }"#,
+        )
+        .unwrap();
+        assert!(!s.show_welcome_tutorial);
+        assert_eq!(s.tutorial_language, "es");
+
+        let path = std::env::temp_dir().join(format!(
+            "fastide-settings-tutorial-test-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        Settings::persist_show_welcome_tutorial(&path, false);
+        Settings::persist_tutorial_language(&path, "es");
+
+        let mut reloaded = Settings::default();
+        reloaded.apply_file(&path).unwrap();
+        assert!(!reloaded.show_welcome_tutorial);
+        assert_eq!(reloaded.tutorial_language, "es");
+
+        Settings::persist_show_welcome_tutorial(&path, true);
+        let mut reloaded2 = Settings::default();
+        reloaded2.apply_file(&path).unwrap();
+        assert!(reloaded2.show_welcome_tutorial);
+        assert_eq!(reloaded2.tutorial_language, "es");
+
+        let _ = std::fs::remove_file(&path);
     }
 }

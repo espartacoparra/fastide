@@ -6,8 +6,8 @@ use std::panic::Location;
 use std::rc::Rc;
 
 use gpui::{
-    div, fill, point, px, rgb, size, App, Bounds, ContentMask, Context, CursorStyle, Div, Element,
-    ElementId, FontStyle, FontWeight, GlobalElementId, Hsla, InspectorElementId,
+    div, fill, point, px, rgb, size, AnyElement, App, Bounds, ContentMask, Context, CursorStyle,
+    Div, Element, ElementId, FontStyle, FontWeight, GlobalElementId, Hsla, InspectorElementId,
     InteractiveElement, IntoElement, KeyDownEvent, LayoutId, Modifiers, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, ScrollDelta,
     ScrollEvent, ShapedLine, SharedString, Style, Styled, TextAlign, TextRun, UnderlineStyle,
@@ -540,7 +540,11 @@ impl Workbench {
             .ensure_workspace(workspace_display_name(root), root.to_path_buf())
     }
 
-    fn activate_project_workspace(&mut self, root: &std::path::Path, cx: &mut Context<Self>) -> u64 {
+    pub(super) fn activate_project_workspace(
+        &mut self,
+        root: &std::path::Path,
+        cx: &mut Context<Self>,
+    ) -> u64 {
         let id = self.ensure_project_workspace(root);
         self.select_agent_workspace(id, cx);
         id
@@ -577,8 +581,45 @@ impl Workbench {
         cx.notify();
     }
 
-    /// Spawns a new shell terminal inside the agent workspace that owns `root`, selecting that
-    /// workspace so its existing agents/terminals stay visible in the shared tab list.
+    /// Opens the Quick Open–style modal to name a standalone terminal (no agent workspace).
+    pub(super) fn begin_standalone_terminal_launch(
+        &mut self,
+        cwd: Option<std::path::PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let default_name = format!("Terminal {}", self.terminals.len() + 1);
+        let mut value = super::text_input::TextInputState::from_text(default_name);
+        value.select_all();
+        self.palette_open = false;
+        self.explorer_prompt = Some(super::ExplorerPrompt::NameNewTerminal { cwd, value });
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    /// Confirms the standalone terminal naming modal, spawning the PTY and applying the title.
+    pub(super) fn finish_standalone_terminal_launch(
+        &mut self,
+        cwd: Option<std::path::PathBuf>,
+        input: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prev_len = self.terminals.len();
+        self.spawn_terminal_in_dir(cwd.as_deref(), window, cx);
+        if self.terminals.len() > prev_len {
+            if let Some(session) = self.terminals.get_mut(self.active_terminal) {
+                let trimmed = input.trim();
+                if !trimmed.is_empty() {
+                    session.set_title(trimmed);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Spawns a new shell terminal inside the agent workspace that owns `root`, asking the user
+    /// for a name first in a Quick Open–style modal so tabs stay easy to distinguish.
     pub(super) fn spawn_new_terminal_in_project(
         &mut self,
         root: &std::path::Path,
@@ -592,14 +633,237 @@ impl Workbench {
             .workspaces()
             .iter()
             .any(|ws| ws.id == workspace_id);
-        if has_workspace && self.spawn_workspace_shell_terminal(Some(&cwd), window, cx) {
-            self.terminal_open = true;
-            self.focus_terminal(window, cx);
-            self.sync_terminal_sizes(window);
-            cx.notify();
+        if has_workspace {
+            self.begin_agent_launch(AgentHarness::Shell, window, cx);
             return;
         }
-        self.spawn_terminal_in_dir(Some(&cwd), window, cx);
+        self.begin_standalone_terminal_launch(Some(cwd), window, cx);
+    }
+
+    /// Quick Open–style top-centered modal for naming a new terminal or agent before launch.
+    pub(super) fn render_launch_name_modal(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(prompt) = &self.explorer_prompt else {
+            return div().into_any_element();
+        };
+        let lang = self.ui_lang();
+        let (icon_glyph, title, context_badge, placeholder, value) = match prompt {
+            super::ExplorerPrompt::NameNewAgent { pending, value } => {
+                let is_shell = pending.harness == AgentHarness::Shell;
+                let glyph = if is_shell {
+                    icons::TERMINAL
+                } else {
+                    icons::AGENTS
+                };
+                let label = if is_shell {
+                    lang.t("New Terminal", "Nueva Terminal").to_string()
+                } else {
+                    match lang {
+                        crate::i18n::UiLang::En => format!("New {} Agent", pending.harness.label()),
+                        crate::i18n::UiLang::Es => {
+                            format!("Nuevo Agente {}", pending.harness.label())
+                        }
+                    }
+                };
+                let ctx_name = workspace_display_name(&pending.cwd);
+                let ph = if is_shell {
+                    lang.t(
+                        "Name this terminal (e.g. build, server, tests)...",
+                        "Nombre de la terminal (ej. build, servidor, tests)...",
+                    )
+                } else {
+                    lang.t("Name this agent session...", "Nombre de la sesión del agente...")
+                };
+                (glyph, label, ctx_name, ph, value)
+            }
+            super::ExplorerPrompt::NameNewTerminal { cwd, value } => {
+                let ctx_name = cwd
+                    .as_deref()
+                    .map(workspace_display_name)
+                    .unwrap_or_else(|| lang.t("Standalone", "Independiente").to_string());
+                (
+                    icons::TERMINAL,
+                    lang.t("New Terminal", "Nueva Terminal").to_string(),
+                    ctx_name,
+                    lang.t(
+                        "Name this terminal (e.g. build, server, tests)...",
+                        "Nombre de la terminal (ej. build, servidor, tests)...",
+                    ),
+                    value,
+                )
+            }
+            _ => return div().into_any_element(),
+        };
+
+        let t = &self.theme;
+        let tokens = self.ui_tokens();
+        let metrics = self.ui_metrics();
+
+        div()
+            .id("launch-name-backdrop")
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .size_full()
+            .bg(tokens.backdrop)
+            .flex()
+            .justify_center()
+            .items_start()
+            .pt(px(56.0))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _e, w, cx| {
+                    cx.stop_propagation();
+                    this.explorer_prompt = None;
+                    this.restore_previous_focus(w, cx);
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("launch-name-modal")
+                    .w(px(520.0))
+                    .p(px(14.0))
+                    .bg(tokens.surface_elevated)
+                    .rounded(px(metrics.overlay_radius))
+                    .border_1()
+                    .border_color(tokens.border_strong)
+                    .shadow(crate::theme::overlay_shadow(tokens.is_light))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_this, _e, _w, cx| {
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        icons::icon(icon_glyph, 15.0).text_color(tokens.accent),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(13.5))
+                                            .text_color(tokens.fg_primary)
+                                            .child(title),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .px(px(7.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .bg(tokens.input_bg)
+                                    .border_1()
+                                    .border_color(tokens.border_subtle)
+                                    .text_size(px(11.0))
+                                    .text_color(tokens.fg_muted)
+                                    .child(context_badge),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .rounded(px(4.0))
+                            .bg(tokens.input_bg)
+                            .border_1()
+                            .border_color(tokens.accent)
+                            .text_size(px(13.0))
+                            .text_color(tokens.fg_primary)
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .overflow_hidden()
+                                    .child(value.render_inline(
+                                        true,
+                                        placeholder,
+                                        tokens.fg_primary,
+                                        tokens.fg_muted,
+                                        hsla(t.selection_bg),
+                                        tokens.fg_primary,
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(tokens.fg_muted)
+                                    .child(lang.t(
+                                        "Press Enter to open · Esc to cancel",
+                                        "Enter para abrir · Esc para cancelar",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .id("launch-name-cancel")
+                                            .px(px(10.0))
+                                            .py(px(4.0))
+                                            .rounded(px(4.0))
+                                            .bg(tokens.input_bg)
+                                            .border_1()
+                                            .border_color(tokens.border_subtle)
+                                            .text_size(px(11.5))
+                                            .text_color(tokens.fg_secondary)
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(tokens.hover_bg))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _e, w, cx| {
+                                                    cx.stop_propagation();
+                                                    this.explorer_prompt = None;
+                                                    this.focus_active_editor(w, cx);
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(lang.t("Cancel", "Cancelar")),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("launch-name-confirm")
+                                            .px(px(12.0))
+                                            .py(px(4.0))
+                                            .rounded(px(4.0))
+                                            .bg(tokens.accent)
+                                            .text_size(px(11.5))
+                                            .text_color(tokens.accent_fg)
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _e, w, cx| {
+                                                    cx.stop_propagation();
+                                                    this.confirm_explorer_prompt(w, cx);
+                                                }),
+                                            )
+                                            .child(lang.t("Open", "Abrir")),
+                                    ),
+                            ),
+                    ),
+            )
+            .into_any_element()
     }
 
     /// `+` in the terminal header: names and launches a shell in the chosen project's workspace.
@@ -636,7 +900,11 @@ impl Workbench {
                 {
                     self.begin_agent_launch(AgentHarness::Shell, window, cx);
                 }
-                _ => self.spawn_terminal_in_dir(None, window, cx),
+                PendingRootAction::OpenTerminal if !self.terminals.is_empty() => {
+                    self.terminal_open = true;
+                    self.focus_terminal(window, cx);
+                }
+                _ => self.begin_standalone_terminal_launch(None, window, cx),
             },
         }
     }
@@ -679,13 +947,17 @@ impl Workbench {
         }
     }
 
-    /// Removes terminal `idx` from the tab list and keeps `agent_terminals` in step.
+    /// Removes terminal `idx` from the tab list and keeps `agent_terminals` and
+    /// `active_terminal` pointing to the same live session.
     /// Returns the agent that was bound to it, if any. Callers decide that agent's fate.
     pub(super) fn remove_terminal_slot(&mut self, idx: usize) -> Option<u64> {
         if idx >= self.terminals.len() {
             return None;
         }
         self.terminals.remove(idx);
+        if idx < self.active_terminal {
+            self.active_terminal -= 1;
+        }
         shift_agent_terminals_after_removal(&mut self.agent_terminals, idx)
     }
 

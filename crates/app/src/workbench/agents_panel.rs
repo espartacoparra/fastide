@@ -1103,9 +1103,6 @@ impl Workbench {
             .child(self.render_remote_web_card(cx))
             .child(self.render_agent_workspaces(cx))
             .child(self.render_quick_launch(cx));
-        if let Some(prompt) = self.render_new_agent_prompt() {
-            section = section.child(prompt);
-        }
         if counts.blocked > 0 {
             section = section.child(self.render_blocked_jump(counts.blocked, cx));
         }
@@ -1742,59 +1739,6 @@ impl Workbench {
             }
             _ => None,
         }
-    }
-
-    /// Naming prompt for a terminal or agent waiting to start; `None` otherwise.
-    fn render_new_agent_prompt(&self) -> Option<Div> {
-        let Some(ExplorerPrompt::NameNewAgent { pending, value }) = &self.explorer_prompt else {
-            return None;
-        };
-        let t = &self.theme;
-        let tokens = self.ui_tokens();
-        Some(
-            div()
-                .mx(px(10.0))
-                .my(px(6.0))
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .flex_shrink_0()
-                .child(
-                    div()
-                        .text_size(px(10.0))
-                        .text_color(tokens.fg_muted)
-                        .child(format!(
-                            "Name the new {} · Enter to start · Esc to cancel",
-                            pending.harness.label()
-                        )),
-                )
-                .child(
-                    div()
-                        .px(px(8.0))
-                        .py(px(4.0))
-                        .flex()
-                        .items_center()
-                        .bg(tokens.input_bg)
-                        .border_1()
-                        .border_color(tokens.accent)
-                        .text_size(px(12.0))
-                        .text_color(tokens.fg_primary)
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .child(value.render_inline(
-                                    true,
-                                    "",
-                                    tokens.fg_primary,
-                                    tokens.fg_muted,
-                                    hsla(t.selection_bg),
-                                    tokens.fg_primary,
-                                )),
-                        ),
-                ),
-        )
     }
 
     /// Agent list of every workspace in stable creation order.
