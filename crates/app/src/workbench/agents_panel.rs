@@ -7,11 +7,12 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use agent_web::{
-    screen_to_web, AgentWebServer, WebAgent, WebCommand, WebConfig, WebSnapshot, WebWorkspace,
+    screen_to_web, AgentWebServer, EditorSaveOutcome, WebAgent, WebCommand, WebConfig,
+    WebEditorContent, WebEditorTab, WebSnapshot, WebWorkspace,
 };
 use gpui::{
-    div, px, ClipboardItem, Context, CursorStyle, Div, Hsla, InteractiveElement, MouseButton,
-    ParentElement, Stateful, StatefulInteractiveElement, Styled, Window,
+    div, px, ClipboardItem, Context, CursorStyle, Div, Entity, Hsla, InteractiveElement,
+    MouseButton, ParentElement, Stateful, StatefulInteractiveElement, Styled, Window,
 };
 use terminal::TerminalSession;
 use workspace::{
@@ -23,6 +24,7 @@ use super::text_input::TextInputState;
 use super::{
     ExplorerPrompt, LeftPanel, PaletteMode, PendingAgentLaunch, Workbench, TABS_BAR_HEIGHT,
 };
+use crate::editor::EditorView;
 use crate::icons;
 use crate::theme::{hsla, UiTokens};
 
@@ -30,6 +32,10 @@ use crate::theme::{hsla, UiTokens};
 const AGENT_DETAIL_CHARS: usize = 38;
 /// Trailing screen lines handed to the status classifier (its prompt scan window).
 const STATUS_SCAN_LINES: usize = 4;
+/// Maximum bytes of an open editor's text served to remote web clients.
+const WEB_EDITOR_CONTENT_MAX_BYTES: usize = 512 * 1024;
+/// First synthetic web workspace id; open Workbench roots get `base + index`.
+const WEB_ROOT_WORKSPACE_ID_BASE: u64 = 1_000_000;
 
 /// Display name of a workspace root: its folder name, or the full path for filesystem roots.
 pub(super) fn workspace_display_name(root: &Path) -> String {
@@ -1307,12 +1313,7 @@ impl Workbench {
         match AgentWebServer::start(config) {
             Ok(server) => {
                 let url = server.lan_url();
-                let snapshot = build_agent_web_snapshot(
-                    &self.agent_manager,
-                    &self.agent_terminals,
-                    &self.terminals,
-                );
-                server.update_snapshot(snapshot);
+                self.push_agent_web_state(&server, cx);
                 self.agent_web = Some(server);
                 self.agent_web_error = None;
                 self.agent_web_dirty = false;
@@ -1408,7 +1409,101 @@ impl Workbench {
                         }
                     }
                 }
+                WebCommand::FocusEditor { editor_id } => {
+                    if let Some(idx) = self
+                        .tabs
+                        .iter()
+                        .position(|tab| tab.entity_id().as_u64() == editor_id)
+                    {
+                        self.active_tab = idx;
+                        if self.diff_open {
+                            self.close_git_diff();
+                        }
+                        if self.git_graph_open {
+                            self.close_git_graph();
+                        }
+                        self.focus_active_editor(window, cx);
+                        ui_changed = true;
+                    }
+                }
+                WebCommand::SaveEditor {
+                    request_id,
+                    editor_id,
+                    content,
+                    base_version,
+                    force,
+                    save_to_disk,
+                } => {
+                    let outcome = match self
+                        .tabs
+                        .iter()
+                        .find(|tab| tab.entity_id().as_u64() == editor_id)
+                        .cloned()
+                    {
+                        None => EditorSaveOutcome::NotFound,
+                        Some(editor) => editor.update(cx, |view, cx| {
+                            if view.is_read_only() {
+                                return EditorSaveOutcome::ReadOnly;
+                            }
+                            let current = view.edit_version();
+                            if !force && current != base_version {
+                                return EditorSaveOutcome::Conflict {
+                                    current_version: current,
+                                };
+                            }
+                            view.replace_document_text(&content, false, cx);
+                            if save_to_disk {
+                                view.save_file(window, cx);
+                                if let Some(msg) = view.status_message().filter(|m| {
+                                    m.starts_with("Save failed") || m.starts_with("No file path")
+                                }) {
+                                    return EditorSaveOutcome::Error(msg.to_owned());
+                                }
+                            }
+                            EditorSaveOutcome::Saved {
+                                content_version: view.edit_version(),
+                                dirty: view.is_dirty(),
+                                line_count: view.line_count(),
+                            }
+                        }),
+                    };
+                    if let Some(server) = &self.agent_web {
+                        server.resolve_editor_save(request_id, outcome);
+                    }
+                    ui_changed = true;
+                }
+                WebCommand::NotifyFileSaved { path } => {
+                    let saved = PathBuf::from(&path);
+                    let mut clean_matches: Vec<Entity<EditorView>> = Vec::new();
+                    for tab in &self.tabs {
+                        let view = tab.read(cx);
+                        if !view.is_dirty()
+                            && view
+                                .file_path()
+                                .is_some_and(|p| same_file_path(p, &saved))
+                        {
+                            clean_matches.push(tab.clone());
+                        }
+                    }
+                    for tab in clean_matches {
+                        tab.update(cx, |view, cx| {
+                            view.reload_from_disk_if_clean(cx);
+                        });
+                    }
+                    self.refresh_git_for_path(&saved, cx);
+                    ui_changed = true;
+                }
+                WebCommand::NotifyGitChanged { repo_root } => {
+                    self.refresh_git_for_path(Path::new(&repo_root), cx);
+                    ui_changed = true;
+                }
             }
+        }
+
+        let editor_fp = self.web_editor_fingerprint(cx);
+        if editor_fp != self.agent_web_editor_fingerprint {
+            self.agent_web_editor_fingerprint = editor_fp;
+            self.agent_web_dirty = true;
         }
 
         if state_changed || command_ran {
@@ -1425,18 +1520,116 @@ impl Workbench {
                 && (command_ran
                     || self.agent_web_last_push.elapsed() >= Duration::from_millis(80))
             {
-                let snapshot = build_agent_web_snapshot(
-                    &self.agent_manager,
-                    &self.agent_terminals,
-                    &self.terminals,
-                );
-                server.update_snapshot(snapshot);
+                self.push_agent_web_state(server, cx);
                 self.agent_web_dirty = false;
                 self.agent_web_last_push = Instant::now();
             }
         }
 
         ui_changed
+    }
+
+    /// Fast fingerprint of open editor tabs (entity id, edit version, dirty flag, cursor,
+    /// active tab, and workspace roots count) so typing in fastIde triggers live remote pushes.
+    fn web_editor_fingerprint(&self, cx: &Context<Self>) -> u64 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let mut h = DefaultHasher::new();
+        self.active_tab.hash(&mut h);
+        self.tabs.len().hash(&mut h);
+        for tab in &self.tabs {
+            tab.entity_id().as_u64().hash(&mut h);
+            let view = tab.read(cx);
+            view.edit_version().hash(&mut h);
+            view.is_dirty().hash(&mut h);
+            view.cursor_line_col().hash(&mut h);
+        }
+        h.finish()
+    }
+
+    /// Publishes the workspace/agent snapshot plus open editor tabs and their live contents.
+    fn push_agent_web_state(&self, server: &AgentWebServer, cx: &Context<Self>) {
+        let (editors, active_editor_id, contents) = self.collect_web_editor_state(cx);
+        let roots = self.workspace_roots();
+        let snapshot = build_agent_web_snapshot(
+            &self.agent_manager,
+            &self.agent_terminals,
+            &self.terminals,
+            editors,
+            active_editor_id,
+            &roots,
+        );
+        server.update_snapshot(snapshot);
+        server.update_editor_contents(contents);
+    }
+
+    /// Reads metadata and capped text of every open editor tab for the remote web server.
+    /// Returns tab metadata, the active tab's id, and full content keyed by tab id.
+    pub(super) fn collect_web_editor_state(
+        &self,
+        cx: &Context<Self>,
+    ) -> (
+        Vec<WebEditorTab>,
+        Option<u64>,
+        HashMap<u64, WebEditorContent>,
+    ) {
+        let roots = self.workspace_roots();
+        let mut metas = Vec::with_capacity(self.tabs.len());
+        let mut contents = HashMap::with_capacity(self.tabs.len());
+        for tab in &self.tabs {
+            let view = tab.read(cx);
+            let id = tab.entity_id().as_u64();
+            let title = view.title();
+            let path = view.file_path().map(|p| p.display().to_string());
+            let relative_path = view
+                .file_path()
+                .and_then(|p| web_relative_path(p, &roots));
+            let dirty = view.is_dirty();
+            let read_only = view.is_read_only();
+            let language = view.language_label().to_owned();
+            let line_count = view.line_count();
+            let (cursor_line, cursor_col) = view.cursor_line_col();
+            let content_version = view.edit_version();
+            let (content, truncated) =
+                truncate_to_char_boundary(view.buffer_text(), WEB_EDITOR_CONTENT_MAX_BYTES);
+
+            metas.push(WebEditorTab {
+                id,
+                title: title.clone(),
+                path: path.clone(),
+                relative_path,
+                dirty,
+                read_only,
+                language: language.clone(),
+                line_count,
+                cursor_line,
+                cursor_col,
+                content_version,
+            });
+            contents.insert(
+                id,
+                WebEditorContent {
+                    id,
+                    title,
+                    path,
+                    dirty,
+                    read_only,
+                    language,
+                    line_count,
+                    cursor_line,
+                    cursor_col,
+                    content_version,
+                    content,
+                    truncated,
+                },
+            );
+        }
+        let active = self
+            .tabs
+            .get(self.active_tab)
+            .map(|tab| tab.entity_id().as_u64());
+        (metas, active, contents)
     }
 
     /// Workspaces section: one row per workspace (click to switch, edit to rename, `×` to close
@@ -2031,12 +2224,53 @@ fn agent_status_key(status: AgentStatus) -> &'static str {
     }
 }
 
+/// Returns `text` cut to at most `max_bytes` on a UTF-8 boundary, and whether it was cut.
+fn truncate_to_char_boundary(mut text: String, max_bytes: usize) -> (String, bool) {
+    if text.len() <= max_bytes {
+        return (text, false);
+    }
+    let mut end = max_bytes;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    (text, true)
+}
+
+/// `/`-separated path of `path` relative to the deepest workspace root containing it.
+fn web_relative_path(path: &Path, roots: &[PathBuf]) -> Option<String> {
+    roots
+        .iter()
+        .filter_map(|root| path.strip_prefix(root).ok().map(|rel| (root, rel)))
+        .max_by_key(|(root, _)| root.components().count())
+        .map(|(_, rel)| {
+            rel.components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/")
+        })
+}
+
+/// Whether two paths name the same file, comparing canonical forms when both resolve.
+fn same_file_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 fn build_agent_web_snapshot(
     manager: &AgentManagerState,
     agent_terminals: &HashMap<u64, usize>,
     terminals: &[terminal::TerminalSession],
+    editors: Vec<WebEditorTab>,
+    active_editor_id: Option<u64>,
+    extra_roots: &[PathBuf],
 ) -> WebSnapshot {
-    let workspaces = manager
+    let mut workspaces: Vec<WebWorkspace> = manager
         .workspaces()
         .iter()
         .map(|ws| WebWorkspace {
@@ -2046,6 +2280,18 @@ fn build_agent_web_snapshot(
             active_agent_id: ws.active_agent_id,
         })
         .collect();
+    // Open Workbench roots without an agent workspace stay reachable for file/git browsing.
+    for (idx, root) in extra_roots.iter().enumerate() {
+        if manager.workspaces().iter().any(|ws| ws.cwd == *root) {
+            continue;
+        }
+        workspaces.push(WebWorkspace {
+            id: WEB_ROOT_WORKSPACE_ID_BASE + idx as u64,
+            name: workspace_display_name(root),
+            cwd: root.display().to_string(),
+            active_agent_id: None,
+        });
+    }
 
     let agents = manager
         .agents()
@@ -2079,8 +2325,10 @@ fn build_agent_web_snapshot(
         revision: 0,
         active_workspace_id: manager.active_workspace_id(),
         active_agent_id: manager.active_agent().map(|a| a.id),
+        active_editor_id,
         workspaces,
         agents,
+        editors,
     }
 }
 
@@ -2325,7 +2573,7 @@ mod tests {
         let agent_id = manager.add_agent(ws_id, AgentHarness::Pi, PathBuf::from("/proj/api"));
         manager.update_status(agent_id, AgentStatus::Blocked);
 
-        let snap = build_agent_web_snapshot(&manager, &HashMap::new(), &[]);
+        let snap = build_agent_web_snapshot(&manager, &HashMap::new(), &[], Vec::new(), None, &[]);
         assert_eq!(snap.active_workspace_id, Some(ws_id));
         assert_eq!(snap.active_agent_id, Some(agent_id));
         assert_eq!(snap.workspaces.len(), 1);
@@ -2338,5 +2586,69 @@ mod tests {
         assert!(snap.agents[0].needs_attention);
         assert!(!snap.agents[0].alive);
         assert!(snap.agents[0].screen.is_none());
+    }
+
+    #[test]
+    fn build_agent_web_snapshot_adds_open_roots_and_editors_without_duplicates() {
+        let mut manager = AgentManagerState::new();
+        manager.create_workspace("api", PathBuf::from("/proj/api"));
+        let roots = [PathBuf::from("/proj/api"), PathBuf::from("/proj/web")];
+        let editor = WebEditorTab {
+            id: 7,
+            title: "lib.rs".to_owned(),
+            path: Some("/proj/web/src/lib.rs".to_owned()),
+            relative_path: Some("src/lib.rs".to_owned()),
+            dirty: true,
+            read_only: false,
+            language: "Rust".to_owned(),
+            line_count: 3,
+            cursor_line: 2,
+            cursor_col: 4,
+            content_version: 9,
+        };
+
+        let snap = build_agent_web_snapshot(
+            &manager,
+            &HashMap::new(),
+            &[],
+            vec![editor.clone()],
+            Some(7),
+            &roots,
+        );
+
+        // The `/proj/api` root is already an agent workspace; only `/proj/web` is added.
+        assert_eq!(snap.workspaces.len(), 2);
+        assert_eq!(snap.workspaces[1].id, WEB_ROOT_WORKSPACE_ID_BASE + 1);
+        assert_eq!(snap.workspaces[1].name, "web");
+        assert_eq!(snap.workspaces[1].cwd, "/proj/web");
+        assert_eq!(snap.editors, vec![editor]);
+        assert_eq!(snap.active_editor_id, Some(7));
+    }
+
+    #[test]
+    fn web_relative_path_uses_deepest_matching_root() {
+        let roots = [PathBuf::from("/proj"), PathBuf::from("/proj/web")];
+        assert_eq!(
+            web_relative_path(Path::new("/proj/web/src/a.ts"), &roots).as_deref(),
+            Some("src/a.ts")
+        );
+        assert_eq!(web_relative_path(Path::new("/other/a.ts"), &roots), None);
+    }
+
+    #[test]
+    fn truncate_to_char_boundary_never_splits_a_utf8_sequence() {
+        assert_eq!(
+            truncate_to_char_boundary("abc".to_owned(), 10),
+            ("abc".to_owned(), false)
+        );
+        // "é" is two bytes; cutting at byte 1 must back off to byte 0.
+        assert_eq!(
+            truncate_to_char_boundary("éa".to_owned(), 1),
+            (String::new(), true)
+        );
+        assert_eq!(
+            truncate_to_char_boundary("aé".to_owned(), 2),
+            ("a".to_owned(), true)
+        );
     }
 }

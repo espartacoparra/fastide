@@ -1049,6 +1049,655 @@
       flex-shrink: 0;
     }
 
+    /* View switcher */
+    .view-switch {
+      display: flex;
+      align-items: center;
+      padding: 8px 14px;
+      background: var(--bg);
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+
+    .view-switch::-webkit-scrollbar { display: none; }
+
+    .segmented {
+      display: flex;
+      width: 100%;
+      max-width: 560px;
+      gap: 2px;
+      padding: 2px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+    }
+
+    .view-tab {
+      flex: 1 0 auto;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      border-radius: var(--radius-sm);
+      padding: 6px 12px;
+      min-height: 32px;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background 0.12s ease, color 0.12s ease;
+    }
+
+    .view-tab:hover { color: var(--fg-strong); background: var(--surface-hover); }
+
+    .view-tab[aria-selected="true"] {
+      background: var(--accent-soft);
+      color: #8cc4ff;
+      font-weight: 600;
+      box-shadow: inset 0 0 0 1px rgba(47, 129, 247, 0.45);
+    }
+
+    .tab-count {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 700;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: var(--surface-elevated);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+
+    .view-tab[aria-selected="true"] .tab-count {
+      color: var(--fg-strong);
+      border-color: rgba(47, 129, 247, 0.4);
+    }
+
+    .view {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .view-toolbar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 14px;
+      background: var(--bg);
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+      flex-wrap: wrap;
+    }
+
+    .view-select,
+    .view-input {
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-sm);
+      padding: 5px 8px;
+      min-height: 30px;
+      font-size: 13px;
+      color: var(--fg);
+      outline: none;
+      min-width: 0;
+    }
+
+    .view-select { max-width: 220px; }
+    .view-input { flex: 1; min-width: 140px; }
+    .view-select:focus,
+    .view-input:focus { border-color: var(--accent); }
+
+    .view-status {
+      padding: 8px 14px;
+      font-size: 12.5px;
+      color: var(--muted);
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+
+    .view-status.error { color: var(--failed); }
+
+    .list-scroll {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      -webkit-overflow-scrolling: touch;
+    }
+
+    .empty-note {
+      padding: 28px 16px;
+      text-align: center;
+      color: var(--muted);
+      font-size: 13px;
+      line-height: 1.5;
+    }
+
+    .pill-warn {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--blocked-soft);
+      color: var(--blocked);
+      border: 1px solid rgba(240, 180, 41, 0.35);
+      white-space: nowrap;
+    }
+
+    /* Files view */
+    .crumbs {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 2px;
+      padding: 6px 14px;
+      border-bottom: 1px solid var(--border);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      flex-shrink: 0;
+    }
+
+    .crumb {
+      background: none;
+      border: none;
+      color: var(--accent-hover);
+      cursor: pointer;
+      padding: 2px 4px;
+      border-radius: 4px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+    }
+
+    .crumb:hover { background: var(--surface-hover); }
+    .crumb-up { color: var(--muted); }
+    .crumb-sep { color: var(--muted-dim); }
+
+    .fs-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      width: 100%;
+      background: none;
+      border: none;
+      border-bottom: 1px solid var(--border);
+      padding: 8px 14px;
+      text-align: left;
+      cursor: pointer;
+      color: var(--fg);
+    }
+
+    .fs-row:hover { background: var(--surface); }
+
+    .fs-name {
+      flex: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-family: var(--font-mono);
+      font-size: 13px;
+    }
+
+    .fs-dir .fs-name { color: var(--fg-strong); font-weight: 600; }
+
+    .fs-size {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--muted);
+      flex-shrink: 0;
+    }
+
+    .badge.dir { color: var(--accent-hover); border-color: rgba(47, 129, 247, 0.4); }
+
+    /* Editor view */
+    .ed-tabs {
+      display: flex;
+      align-items: flex-end;
+      gap: 2px;
+      padding: 4px 6px 0;
+      background: var(--sidebar);
+      border-bottom: 1px solid var(--border);
+      overflow-x: auto;
+      flex-shrink: 0;
+      scrollbar-width: none;
+    }
+
+    .ed-tabs::-webkit-scrollbar { display: none; }
+
+    .ed-tab-wrap {
+      display: inline-flex;
+      align-items: center;
+      flex-shrink: 0;
+      max-width: 260px;
+    }
+
+    .ed-tab {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+      padding: 6px 10px;
+      background: transparent;
+      border: 1px solid transparent;
+      border-bottom: none;
+      border-radius: var(--radius-sm) var(--radius-sm) 0 0;
+      color: var(--muted);
+      font-size: 12.5px;
+      white-space: nowrap;
+      cursor: pointer;
+    }
+
+    .ed-tab:hover { color: var(--fg); background: var(--surface); }
+
+    .ed-tab[aria-selected="true"] {
+      background: var(--bg);
+      color: var(--fg-strong);
+      border-color: var(--border);
+    }
+
+    .ed-tab-name {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .ed-dot {
+      color: var(--blocked);
+      font-size: 10px;
+      line-height: 1;
+    }
+
+    .ed-disk { color: var(--accent-hover); border-color: rgba(47, 129, 247, 0.4); }
+
+    .ed-tab-close {
+      background: none;
+      border: none;
+      color: var(--muted-dim);
+      cursor: pointer;
+      padding: 0 6px 0 0;
+      font-size: 15px;
+      line-height: 1;
+      min-height: 28px;
+    }
+
+    .ed-tab-close:hover { color: var(--fg-strong); }
+
+    .ed-workspace {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .ed-toolbar { justify-content: space-between; }
+
+    .ed-title {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+      flex-wrap: wrap;
+    }
+
+    .ed-path {
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      color: var(--fg-strong);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 60vw;
+      min-width: 0;
+    }
+
+    .ed-meta {
+      font-size: 11.5px;
+      color: var(--muted);
+      white-space: nowrap;
+    }
+
+    .ed-actions {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex-wrap: wrap;
+    }
+
+    .ed-save { min-height: 30px; padding: 5px 14px; }
+
+    .ed-banner {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+      padding: 8px 14px;
+      font-size: 12.5px;
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+
+    .ed-banner-text { flex: 1; min-width: 180px; line-height: 1.4; }
+    .ed-banner.warn { background: var(--blocked-soft); color: var(--blocked); }
+    .ed-banner.conflict { background: var(--failed-soft); color: #fecaca; }
+
+    .ed-notice {
+      padding: 6px 14px;
+      font-size: 12px;
+      color: var(--muted);
+      border-bottom: 1px solid var(--border);
+      background: rgba(255, 255, 255, 0.02);
+      flex-shrink: 0;
+    }
+
+    .ed-body {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      background: var(--terminal-bg);
+    }
+
+    .ed-gutter {
+      flex-shrink: 0;
+      padding: 10px 8px 10px 10px;
+      text-align: right;
+      color: var(--muted-dim);
+      background: var(--sidebar);
+      border-right: 1px solid var(--border);
+      font-family: var(--font-mono);
+      font-size: var(--editor-font, 13px);
+      line-height: 1.5;
+      white-space: pre;
+      overflow: hidden;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+
+    .ed-textarea {
+      flex: 1;
+      min-width: 0;
+      min-height: 0;
+      margin: 0;
+      padding: 10px 12px;
+      border: none;
+      outline: none;
+      resize: none;
+      background: var(--terminal-bg);
+      color: var(--fg);
+      font-family: var(--font-mono);
+      font-size: var(--editor-font, 13px);
+      line-height: 1.5;
+      tab-size: 4;
+      white-space: pre;
+      overflow: auto;
+      -webkit-overflow-scrolling: touch;
+    }
+
+    .ed-textarea.wrap {
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+
+    .ed-textarea:read-only { opacity: 0.85; }
+
+    /* Git view */
+    .commit-bar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      padding: 8px 14px;
+      background: var(--sidebar);
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+
+    .commit-bar input {
+      flex: 1;
+      min-width: 180px;
+      min-height: 34px;
+      padding: 7px 10px;
+      background: var(--bg);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-md);
+      color: var(--fg-strong);
+      outline: none;
+      font-size: 13.5px;
+    }
+
+    .commit-bar input:focus {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px var(--accent-soft);
+    }
+
+    .commit-bar .btn-primary { min-height: 34px; padding: 7px 14px; }
+
+    .branch-pill {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      background: var(--accent-soft);
+      border: 1px solid rgba(47, 129, 247, 0.4);
+      color: #8cc4ff;
+      white-space: nowrap;
+    }
+
+    .git-split {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      overflow-y: auto;
+      -webkit-overflow-scrolling: touch;
+    }
+
+    .git-lists {
+      flex: none;
+      max-height: 40vh;
+      overflow-y: auto;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .git-diff {
+      flex: none;
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      min-height: 260px;
+      height: 55vh;
+    }
+
+    .git-section > summary {
+      list-style: none;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 7px 12px;
+      background: var(--sidebar);
+      border-bottom: 1px solid var(--border);
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+      cursor: pointer;
+      position: sticky;
+      top: 0;
+      z-index: 1;
+    }
+
+    .git-section > summary::-webkit-details-marker { display: none; }
+
+    .git-section > summary::before {
+      content: "▾";
+      font-size: 10px;
+    }
+
+    .git-section:not([open]) > summary::before { content: "▸"; }
+
+    .git-count {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      padding: 0 6px;
+      border-radius: 999px;
+      background: var(--surface-elevated);
+      color: var(--fg);
+    }
+
+    .git-row-wrap {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding-right: 8px;
+      border-bottom: 1px solid rgba(44, 44, 52, 0.6);
+    }
+
+    .git-row {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 7px 10px 7px 12px;
+      background: none;
+      border: none;
+      color: var(--fg);
+      text-align: left;
+      cursor: pointer;
+      font-size: 12.5px;
+    }
+
+    .git-row:hover { background: var(--surface); }
+    .git-row.selected { background: var(--accent-soft); }
+
+    .git-path {
+      flex: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-family: var(--font-mono);
+    }
+
+    .git-dir { color: var(--muted); }
+
+    .git-act {
+      width: 26px;
+      height: 26px;
+      flex-shrink: 0;
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-sm);
+      background: var(--surface-elevated);
+      color: var(--fg);
+      cursor: pointer;
+      font-size: 15px;
+      line-height: 1;
+    }
+
+    .git-act:hover:not(:disabled) { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .git-act:disabled { opacity: 0.4; cursor: not-allowed; }
+
+    .st {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      width: 16px;
+      text-align: center;
+      flex-shrink: 0;
+      color: var(--muted);
+    }
+
+    .st-M { color: var(--blocked); }
+    .st-A { color: var(--working); }
+    .st-D { color: var(--failed); }
+    .st-R { color: var(--accent-hover); }
+    .st-U { color: var(--muted); }
+
+    .git-empty {
+      padding: 10px 12px;
+      font-size: 12px;
+      color: var(--muted-dim);
+    }
+
+    .git-diff-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 12px;
+      background: var(--sidebar);
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+      min-width: 0;
+    }
+
+    .git-diff-head .ed-path { max-width: 100%; }
+
+    .diff-body {
+      flex: 1;
+      min-height: 0;
+      overflow: auto;
+      background: var(--terminal-bg);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 1.45;
+      padding: 6px 0;
+      -webkit-overflow-scrolling: touch;
+    }
+
+    .diff-line {
+      white-space: pre;
+      padding: 0 14px;
+      min-height: 1.45em;
+      color: var(--fg);
+    }
+
+    .diff-line.add { background: rgba(86, 211, 100, 0.12); color: #7ee787; }
+    .diff-line.del { background: rgba(248, 113, 113, 0.12); color: #ffa198; }
+    .diff-line.hunk { background: var(--accent-soft); color: #8cc4ff; }
+    .diff-line.meta { color: var(--muted-dim); }
+
+    .diff-note {
+      padding: 8px 14px;
+      font-family: var(--font-sans);
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    @media (min-width: 900px) {
+      .git-split {
+        flex-direction: row;
+        overflow: hidden;
+      }
+
+      .git-lists {
+        flex: 0 0 340px;
+        max-height: none;
+        border-bottom: none;
+        border-right: 1px solid var(--border);
+        min-height: 0;
+      }
+
+      .git-diff {
+        flex: 1;
+        height: auto;
+        min-height: 0;
+      }
+    }
+
+    @media (max-width: 767px) {
+      .view-switch { padding: 6px 10px; }
+      .view-tab { padding: 6px 8px; font-size: 12.5px; }
+      .view-toolbar { padding: 6px 10px; }
+      .ed-path { max-width: 100%; }
+    }
+
     /* Toast */
     #toast {
       position: fixed;
@@ -1183,6 +1832,16 @@
         <span id="conn-pill" class="conn-pill" role="status">Connecting</span>
       </header>
 
+      <nav class="view-switch" aria-label="Views">
+        <div class="segmented" role="tablist">
+          <button class="view-tab active" type="button" role="tab" data-view="agents" aria-selected="true">Agents</button>
+          <button class="view-tab" type="button" role="tab" data-view="editor" aria-selected="false">Editor <span id="editor-count" class="tab-count hidden">0</span></button>
+          <button class="view-tab" type="button" role="tab" data-view="files" aria-selected="false">Files</button>
+          <button class="view-tab" type="button" role="tab" data-view="git" aria-selected="false">Git <span id="git-count" class="tab-count hidden">0</span></button>
+        </div>
+      </nav>
+
+      <div id="agents-view" class="view">
       <div class="term-toolbar" role="toolbar" aria-label="Terminal controls">
         <div class="toolbar-group">
           <button id="wrap-btn" class="mini-btn active" type="button" aria-pressed="true">Wrap</button>
@@ -1225,6 +1884,83 @@
           <button id="send-btn" class="btn-primary" type="submit">Send</button>
         </form>
       </div>
+      </div>
+
+      <section id="editor-view" class="view hidden" aria-label="Editor">
+        <div id="ed-tabs" class="ed-tabs" aria-label="Open editors"></div>
+        <div id="ed-empty" class="empty-note">No editor open. Pick a tab from fastIde or open a file from Files.</div>
+        <div id="ed-workspace" class="ed-workspace hidden">
+          <div class="view-toolbar ed-toolbar">
+            <div class="ed-title">
+              <span id="ed-path" class="ed-path"></span>
+              <span id="ed-lang" class="badge"></span>
+              <span id="ed-lines" class="ed-meta"></span>
+              <span id="ed-pill" class="pill-warn hidden">Unsaved edits</span>
+            </div>
+            <div class="ed-actions">
+              <button id="ed-wrap" class="mini-btn active" type="button" aria-pressed="true">Wrap</button>
+              <button id="ed-font-dec" class="mini-btn" type="button" aria-label="Decrease editor font size">A-</button>
+              <span id="ed-font-readout" class="font-readout">13</span>
+              <button id="ed-font-inc" class="mini-btn" type="button" aria-label="Increase editor font size">A+</button>
+              <button id="ed-reload" class="mini-btn" type="button">Reload</button>
+              <button id="ed-discard" class="mini-btn danger hidden" type="button">Discard</button>
+              <button id="ed-save" class="btn-primary ed-save" type="button" title="Save (Ctrl+S / Cmd+S)">Save</button>
+            </div>
+          </div>
+          <div id="ed-banner" class="ed-banner hidden" role="alert"></div>
+          <div id="ed-notice" class="ed-notice hidden"></div>
+          <div class="ed-body">
+            <div id="ed-gutter" class="ed-gutter" aria-hidden="true"></div>
+            <textarea id="ed-textarea" class="ed-textarea" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" aria-label="File content"></textarea>
+          </div>
+        </div>
+      </section>
+
+      <section id="files-view" class="view hidden" aria-label="Workspace files">
+        <div class="view-toolbar">
+          <select id="fs-ws" class="view-select" aria-label="Workspace"></select>
+          <button id="fs-refresh" class="mini-btn" type="button">Refresh</button>
+          <input id="fs-filter" class="view-input" type="search" placeholder="Filter files…" aria-label="Filter files" autocomplete="off" autocapitalize="off" spellcheck="false" />
+        </div>
+        <nav id="fs-crumbs" class="crumbs" aria-label="Path"></nav>
+        <div id="fs-status" class="view-status hidden"></div>
+        <div id="fs-list" class="list-scroll"></div>
+      </section>
+
+      <section id="git-view" class="view hidden" aria-label="Git changes">
+        <div class="view-toolbar">
+          <select id="git-ws" class="view-select" aria-label="Workspace"></select>
+          <select id="git-repo" class="view-select hidden" aria-label="Repository"></select>
+          <span id="git-branch" class="branch-pill hidden"></span>
+          <button id="git-refresh" class="mini-btn" type="button">Refresh</button>
+        </div>
+        <form id="git-commit-form" class="commit-bar">
+          <input id="git-msg" type="text" placeholder="Commit message…" aria-label="Commit message" autocomplete="off" />
+          <button id="git-commit" class="btn-primary" type="submit" disabled>Commit</button>
+          <button id="git-stage-all" class="mini-btn" type="button">Stage All</button>
+          <button id="git-unstage-all" class="mini-btn" type="button">Unstage All</button>
+        </form>
+        <div id="git-status" class="view-status hidden"></div>
+        <div class="git-split">
+          <div class="git-lists">
+            <details id="git-staged-sec" class="git-section" open>
+              <summary>Staged Changes <span id="git-staged-count" class="git-count">0</span></summary>
+              <div id="git-staged"></div>
+            </details>
+            <details id="git-changes-sec" class="git-section" open>
+              <summary>Changes <span id="git-changes-count" class="git-count">0</span></summary>
+              <div id="git-changes"></div>
+            </details>
+          </div>
+          <div class="git-diff">
+            <div class="git-diff-head">
+              <span id="git-diff-title" class="ed-path">Select a file to view its diff</span>
+              <button id="git-open-file" class="mini-btn" type="button" disabled>Open in Editor</button>
+            </div>
+            <div id="git-diff-body" class="diff-body"></div>
+          </div>
+        </div>
+      </section>
     </main>
   </div>
 
@@ -1536,6 +2272,7 @@
         if (pendingCloseAgentId !== agent.id) resetCloseConfirm();
         selectedAgentId = agent.id;
         autoFollow = true;
+        showView("agents");
         jumpBottom.classList.add("hidden");
         apiPost(`/api/agents/${agent.id}/action`, { action: "focus" });
         render();
@@ -2166,6 +2903,1173 @@
         await apiPost(`/api/agents/${a.id}/input`, { text, enter: true });
       };
 
+      /* ===== Views: Agents / Editor / Files / Git ===== */
+
+      const VIEW_NAMES = ["agents", "editor", "files", "git"];
+      const TAB_INDENT = "    ";
+      const DIFF_LINE_LIMIT = 4000;
+      const EDITOR_PREFS = {
+        fontSize: "fastide.web.editorFontSize",
+        wrap: "fastide.web.editorWrap"
+      };
+
+      let currentView = "agents";
+      let editorFontSize = loadNumber(EDITOR_PREFS.fontSize, 13, 9, 20);
+      let editorWrap = loadBool(EDITOR_PREFS.wrap, true);
+
+      // Editor tabs: key -> tab. Keys: "ed:<editorId>" (fastIde) or "wf:<wsId>:<path>" (workspace file)
+      const tabs = new Map();
+      let activeTabKey = null;
+      let edBoundKey = null;
+      let edBoundRev = -1;
+      let edGutterCount = -1;
+
+      const files = { path: "", entries: [], truncated: false, loading: false, error: null };
+      let filesWsId = null;
+      let filesSeq = 0;
+
+      const git = { loaded: false, loading: false, error: null, repos: [], repoId: null, sel: null, busy: false };
+      let gitWsId = null;
+      let gitSeq = 0;
+      let diffSeq = 0;
+
+      const viewBtns = Array.from(document.querySelectorAll(".view-tab"));
+      const editorCountEl = $("editor-count");
+      const gitCountEl = $("git-count");
+
+      const edTabsEl = $("ed-tabs");
+      const edEmpty = $("ed-empty");
+      const edWorkspace = $("ed-workspace");
+      const edPath = $("ed-path");
+      const edLang = $("ed-lang");
+      const edLines = $("ed-lines");
+      const edPill = $("ed-pill");
+      const edWrapBtn = $("ed-wrap");
+      const edFontDec = $("ed-font-dec");
+      const edFontInc = $("ed-font-inc");
+      const edFontReadout = $("ed-font-readout");
+      const edReload = $("ed-reload");
+      const edDiscard = $("ed-discard");
+      const edSave = $("ed-save");
+      const edBanner = $("ed-banner");
+      const edNotice = $("ed-notice");
+      const edGutter = $("ed-gutter");
+      const edTextarea = $("ed-textarea");
+
+      const fsWs = $("fs-ws");
+      const fsRefresh = $("fs-refresh");
+      const fsFilter = $("fs-filter");
+      const fsCrumbs = $("fs-crumbs");
+      const fsStatus = $("fs-status");
+      const fsList = $("fs-list");
+
+      const gitWs = $("git-ws");
+      const gitRepo = $("git-repo");
+      const gitBranch = $("git-branch");
+      const gitRefresh = $("git-refresh");
+      const gitCommitForm = $("git-commit-form");
+      const gitMsg = $("git-msg");
+      const gitCommit = $("git-commit");
+      const gitStageAll = $("git-stage-all");
+      const gitUnstageAll = $("git-unstage-all");
+      const gitStatusEl = $("git-status");
+      const gitStagedEl = $("git-staged");
+      const gitChangesEl = $("git-changes");
+      const gitStagedCount = $("git-staged-count");
+      const gitChangesCount = $("git-changes-count");
+      const gitDiffTitle = $("git-diff-title");
+      const gitOpenFile = $("git-open-file");
+      const gitDiffBody = $("git-diff-body");
+
+      const enc = encodeURIComponent;
+
+      // JSON API helper: never toasts; callers inspect ok/status/data (409 conflicts need the body).
+      async function api(url, options = {}) {
+        let res;
+        try {
+          res = await fetch(url, options);
+        } catch (_) {
+          throw new Error("Cannot reach fastIde server");
+        }
+        if (res.status === 401) {
+          showAuth("Session expired. Enter PIN again.");
+          return { ok: false, status: 401, data: null };
+        }
+        let data = null;
+        try { data = await res.json(); } catch (_) {}
+        return { ok: res.ok, status: res.status, data };
+      }
+
+      function jsonOpts(method, body) {
+        return { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
+      }
+
+      function errorMessage(r) {
+        return (r.data && r.data.error) || `Request failed (${r.status})`;
+      }
+
+      function makeButton(label, onClick, className = "mini-btn", title = "") {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = className;
+        btn.textContent = label;
+        if (title) {
+          btn.title = title;
+          btn.setAttribute("aria-label", title);
+        }
+        btn.onclick = onClick;
+        return btn;
+      }
+
+      function basename(p) {
+        return String(p || "").split("/").pop();
+      }
+
+      function joinPath(dir, name) {
+        return dir ? `${dir}/${name}` : name;
+      }
+
+      function humanSize(bytes) {
+        if (!Number.isFinite(bytes)) return "";
+        if (bytes < 1024) return `${bytes} B`;
+        const units = ["KB", "MB", "GB"];
+        let v = bytes / 1024;
+        let i = 0;
+        while (v >= 1024 && i < units.length - 1) {
+          v /= 1024;
+          i++;
+        }
+        return `${v.toFixed(v < 10 ? 1 : 0)} ${units[i]}`;
+      }
+
+      function countLines(text) {
+        return text ? text.split("\n").length : 1;
+      }
+
+      function statusLetter(code) {
+        const c = String(code || "").trim();
+        if (c === "??") return "U";
+        if (!c) return "M";
+        return c[0];
+      }
+
+      function diffLineClass(line) {
+        if (line.startsWith("diff --git") || line.startsWith("index ") || line.startsWith("--- ") ||
+            line.startsWith("+++ ") || line.startsWith("new file") || line.startsWith("deleted file") ||
+            line.startsWith("similarity") || line.startsWith("rename ")) return "meta";
+        if (line.startsWith("@@")) return "hunk";
+        if (line.startsWith("+")) return "add";
+        if (line.startsWith("-")) return "del";
+        return "ctx";
+      }
+
+      function applyEditorPrefs() {
+        document.documentElement.style.setProperty("--editor-font", `${editorFontSize}px`);
+        edFontReadout.textContent = String(editorFontSize);
+        edWrapBtn.classList.toggle("active", editorWrap);
+        edWrapBtn.setAttribute("aria-pressed", String(editorWrap));
+      }
+
+      function showView(name) {
+        if (!VIEW_NAMES.includes(name)) return;
+        currentView = name;
+        for (const v of VIEW_NAMES) {
+          $(`${v}-view`).classList.toggle("hidden", v !== name);
+        }
+        for (const btn of viewBtns) {
+          const on = btn.dataset.view === name;
+          btn.classList.toggle("active", on);
+          btn.setAttribute("aria-selected", String(on));
+        }
+        if (name === "editor") enterEditor();
+        if (name === "files") loadFiles();
+        if (name === "git") loadGit();
+      }
+
+      // ---- Editor tabs ----
+
+      function newTab(props) {
+        return Object.assign({
+          kind: "editor",
+          key: "",
+          editorId: null,
+          wsId: null,
+          path: "",
+          title: "",
+          fullPath: "",
+          meta: null,
+          gone: false,
+          loaded: false,
+          loading: false,
+          saving: false,
+          loadError: null,
+          conflict: null,
+          version: null,
+          mtime: null,
+          readOnly: false,
+          binary: false,
+          truncated: false,
+          language: "",
+          base: "",
+          draft: "",
+          rev: 0
+        }, props);
+      }
+
+      function activeTab() {
+        return activeTabKey ? tabs.get(activeTabKey) || null : null;
+      }
+
+      function tabDirty(tab) {
+        return tab.loaded && tab.draft !== tab.base;
+      }
+
+      function isReadOnly(tab) {
+        return !!(tab.readOnly || (tab.meta && tab.meta.read_only));
+      }
+
+      function canEdit(tab) {
+        return tab.loaded && !isReadOnly(tab) && !tab.binary && !tab.truncated && !tab.gone;
+      }
+
+      function isStale(tab) {
+        return tab.kind === "editor" && tab.loaded && !!tab.meta && tab.meta.content_version !== tab.version;
+      }
+
+      function tabTitle(tab) {
+        return tab.kind === "file" ? basename(tab.path) : (tab.title || "Editor");
+      }
+
+      function tabPath(tab) {
+        return tab.kind === "file" ? tab.path : tab.fullPath;
+      }
+
+      function tabLanguage(tab) {
+        return tab.language || (tab.meta && tab.meta.language) || "";
+      }
+
+      function orderedTabs() {
+        const out = [];
+        const seen = new Set();
+        for (const e of (state.editors || [])) {
+          const t = tabs.get(`ed:${e.id}`);
+          if (t) {
+            out.push(t);
+            seen.add(t.key);
+          }
+        }
+        for (const t of tabs.values()) {
+          if (!seen.has(t.key)) out.push(t);
+        }
+        return out;
+      }
+
+      function pickDefaultKey() {
+        const pref = state.active_editor_id != null ? `ed:${state.active_editor_id}` : null;
+        if (pref && tabs.has(pref)) return pref;
+        const first = orderedTabs()[0];
+        return first ? first.key : null;
+      }
+
+      function reconcileEditorTabs() {
+        const editors = Array.isArray(state.editors) ? state.editors : [];
+        const live = new Set();
+        for (const e of editors) {
+          const key = `ed:${e.id}`;
+          live.add(key);
+          let tab = tabs.get(key);
+          if (!tab) {
+            tab = newTab({ kind: "editor", key, editorId: e.id });
+            tabs.set(key, tab);
+          }
+          tab.gone = false;
+          tab.meta = e;
+          tab.title = e.title || "";
+          tab.fullPath = e.relative_path || e.path || e.title || "";
+        }
+        for (const [key, tab] of Array.from(tabs.entries())) {
+          if (tab.kind === "editor" && !live.has(key)) {
+            tab.gone = true;
+            tab.meta = null;
+            if (!tabDirty(tab) && !tab.saving) tabs.delete(key);
+          }
+        }
+        if (activeTabKey && !tabs.has(activeTabKey)) activeTabKey = null;
+        if (!activeTabKey) activeTabKey = pickDefaultKey();
+      }
+
+      function setTabContent(tab, content) {
+        tab.base = content;
+        tab.draft = content;
+        tab.rev += 1;
+      }
+
+      async function loadTab(tab) {
+        if (tab.loading || tab.saving) return;
+        tab.loading = true;
+        tab.loadError = null;
+        renderEditorView();
+        try {
+          if (tab.kind === "editor") {
+            const r = await api(`/api/editors/${tab.editorId}`);
+            if (!r.ok) throw new Error(errorMessage(r));
+            const d = r.data;
+            tab.version = d.content_version;
+            tab.readOnly = !!d.read_only;
+            tab.truncated = !!d.truncated;
+            tab.binary = false;
+            tab.language = d.language || "";
+            setTabContent(tab, typeof d.content === "string" ? d.content : "");
+          } else {
+            const r = await api(`/api/workspaces/${tab.wsId}/file?path=${enc(tab.path)}`);
+            if (!r.ok) throw new Error(errorMessage(r));
+            const d = r.data;
+            tab.mtime = d.mtime_ms;
+            tab.binary = !!d.binary;
+            tab.truncated = !!d.truncated;
+            tab.readOnly = false;
+            tab.language = d.language || "";
+            setTabContent(tab, !d.binary && typeof d.content === "string" ? d.content : "");
+          }
+          tab.loaded = true;
+          tab.conflict = null;
+        } catch (err) {
+          tab.loadError = err.message || "Could not load file";
+          showToast(tab.loadError, true);
+        } finally {
+          tab.loading = false;
+        }
+        renderEditorView();
+      }
+
+      function reloadTab(tab) {
+        if (tabDirty(tab) && !window.confirm("Discard unsaved edits and reload the latest version?")) return;
+        tab.conflict = null;
+        loadTab(tab);
+      }
+
+      async function saveTab(tab, force = false) {
+        if (!tab || tab.saving || !canEdit(tab)) return;
+        if (!force && !tabDirty(tab)) return;
+        const content = tab.draft;
+        const hasConflict = !!(force && tab.conflict);
+        tab.saving = true;
+        renderEditorView();
+        try {
+          if (tab.kind === "editor") {
+            const base = hasConflict && tab.conflict.current != null ? tab.conflict.current : tab.version;
+            const r = await api(`/api/editors/${tab.editorId}/save`, jsonOpts("POST", {
+              content,
+              base_version: base,
+              force,
+              save_to_disk: true
+            }));
+            if (r.status === 409) {
+              const current = r.data && r.data.current_version != null ? r.data.current_version : tab.version;
+              tab.conflict = { current };
+            } else if (!r.ok) {
+              throw new Error(errorMessage(r));
+            } else {
+              tab.version = r.data.content_version;
+              tab.base = content;
+              tab.conflict = null;
+              showToast("Saved to fastIde");
+            }
+          } else {
+            const expected = hasConflict && tab.conflict.current != null ? tab.conflict.current : tab.mtime;
+            const r = await api(`/api/workspaces/${tab.wsId}/file`, jsonOpts("POST", {
+              path: tab.path,
+              content,
+              expected_mtime_ms: expected,
+              force
+            }));
+            if (r.status === 409) {
+              const current = r.data && r.data.current_mtime_ms != null ? r.data.current_mtime_ms : tab.mtime;
+              tab.conflict = { current };
+            } else if (!r.ok) {
+              throw new Error(errorMessage(r));
+            } else {
+              tab.mtime = r.data.mtime_ms;
+              tab.base = content;
+              tab.conflict = null;
+              showToast(`Saved ${basename(tab.path)}`);
+            }
+          }
+        } catch (err) {
+          showToast(err.message || "Save failed", true);
+        } finally {
+          tab.saving = false;
+        }
+        renderEditorView();
+        autoRefreshActiveTab();
+      }
+
+      function autoRefreshActiveTab() {
+        const tab = activeTab();
+        if (currentView !== "editor" || !tab || tab.loading || tab.saving) return;
+        if (isStale(tab) && !tabDirty(tab)) loadTab(tab);
+      }
+
+      function openEditorTab(key) {
+        const tab = tabs.get(key);
+        if (!tab) return;
+        activeTabKey = key;
+        if (tab.kind === "editor" && !tab.gone) {
+          apiPost(`/api/editors/${tab.editorId}/focus`, {}, { silent: true });
+        }
+        const refresh = !tab.loaded
+          || (tab.kind === "file" && !tabDirty(tab))
+          || (isStale(tab) && !tabDirty(tab));
+        if (refresh) loadTab(tab);
+        else renderEditorView();
+      }
+
+      function enterEditor() {
+        if (!activeTab()) activeTabKey = pickDefaultKey();
+        const tab = activeTab();
+        if (!tab) {
+          renderEditorView();
+          return;
+        }
+        if (!tab.loaded || (isStale(tab) && !tabDirty(tab))) loadTab(tab);
+        else renderEditorView();
+      }
+
+      function closeFileTab(tab) {
+        if (tabDirty(tab) && !window.confirm(`Discard unsaved edits to ${basename(tab.path)}?`)) return;
+        tabs.delete(tab.key);
+        if (activeTabKey === tab.key) activeTabKey = null;
+        if (currentView === "editor") enterEditor();
+        else renderEditorView();
+      }
+
+      function openWorkspaceFile(wsId, relPath) {
+        const key = `wf:${wsId}:${relPath}`;
+        if (!tabs.has(key)) {
+          tabs.set(key, newTab({ kind: "file", key, wsId, path: relPath }));
+        }
+        showView("editor");
+        openEditorTab(key);
+      }
+
+      function reloadOrConfirm(tab) {
+        reloadTab(tab);
+      }
+
+      function renderEditorTabStrip() {
+        edTabsEl.textContent = "";
+        for (const tab of orderedTabs()) {
+          const wrap = document.createElement("div");
+          wrap.className = "ed-tab-wrap";
+
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "ed-tab";
+          btn.setAttribute("aria-selected", String(tab.key === activeTabKey));
+          btn.title = tabPath(tab) || tabTitle(tab);
+
+          if (tabDirty(tab) || (tab.meta && tab.meta.dirty)) {
+            const dot = document.createElement("span");
+            dot.className = "ed-dot";
+            dot.textContent = "●";
+            dot.setAttribute("aria-label", "unsaved changes");
+            btn.appendChild(dot);
+          }
+
+          const name = document.createElement("span");
+          name.className = "ed-tab-name";
+          name.textContent = tabTitle(tab);
+          btn.appendChild(name);
+
+          const lang = tabLanguage(tab);
+          if (lang) {
+            const langBadge = document.createElement("span");
+            langBadge.className = "badge";
+            langBadge.textContent = lang;
+            btn.appendChild(langBadge);
+          }
+
+          if (tab.kind === "file") {
+            const disk = document.createElement("span");
+            disk.className = "badge ed-disk";
+            disk.textContent = "DISK";
+            disk.title = "Workspace file";
+            btn.appendChild(disk);
+          }
+
+          if (tab.gone) {
+            const closed = document.createElement("span");
+            closed.className = "badge";
+            closed.textContent = "CLOSED";
+            btn.appendChild(closed);
+          }
+
+          btn.onclick = () => openEditorTab(tab.key);
+          wrap.appendChild(btn);
+
+          if (tab.kind === "file") {
+            wrap.appendChild(makeButton("×", () => closeFileTab(tab), "ed-tab-close", `Close ${tabTitle(tab)}`));
+          }
+          edTabsEl.appendChild(wrap);
+        }
+      }
+
+      function renderEditorGutter(count) {
+        edGutter.classList.toggle("hidden", editorWrap);
+        if (editorWrap || count === edGutterCount) return;
+        edGutterCount = count;
+        const parts = [];
+        for (let i = 1; i <= count; i++) parts.push(String(i));
+        edGutter.textContent = parts.join("\n");
+        edGutter.scrollTop = edTextarea.scrollTop;
+      }
+
+      function renderEditorNotice(tab) {
+        let msg = "";
+        if (tab.gone) msg = "Closed in fastIde. Unsaved edits are kept here but cannot be saved.";
+        else if (tab.binary) msg = "Binary file — editing is disabled.";
+        else if (tab.truncated) msg = "File is larger than 512 KB — showing a read-only preview.";
+        else if (isReadOnly(tab)) msg = "Read-only in fastIde.";
+        edNotice.textContent = msg;
+        edNotice.classList.toggle("hidden", !msg);
+      }
+
+      function renderEditorBanner(tab) {
+        edBanner.textContent = "";
+        edBanner.classList.remove("warn", "conflict");
+        const dirty = tabDirty(tab);
+        let text = "";
+        let kind = "";
+        const actions = [];
+
+        if (tab.conflict) {
+          kind = "conflict";
+          text = tab.kind === "editor"
+            ? "Conflict: this editor changed in fastIde since you loaded it."
+            : "Conflict: this file changed on disk since you loaded it.";
+          actions.push(makeButton("Reload Latest", () => reloadOrConfirm(tab), "mini-btn"));
+          actions.push(makeButton("Force Overwrite", () => {
+            if (window.confirm("Overwrite the latest version with your edits?")) saveTab(tab, true);
+          }, "mini-btn danger"));
+        } else if (isStale(tab) && dirty) {
+          kind = "warn";
+          text = "Changed in fastIde — Reload or Save to overwrite.";
+          actions.push(makeButton("Reload", () => reloadOrConfirm(tab), "mini-btn"));
+        } else if (tab.loadError) {
+          kind = "conflict";
+          text = tab.loadError;
+          actions.push(makeButton("Retry", () => loadTab(tab), "mini-btn"));
+        }
+
+        if (!kind) {
+          edBanner.classList.add("hidden");
+          return;
+        }
+        const msg = document.createElement("span");
+        msg.className = "ed-banner-text";
+        msg.textContent = text;
+        edBanner.append(msg, ...actions);
+        edBanner.classList.add(kind);
+        edBanner.classList.remove("hidden");
+      }
+
+      function updateEditorBadge() {
+        const n = tabs.size;
+        editorCountEl.textContent = String(n);
+        editorCountEl.classList.toggle("hidden", n === 0);
+      }
+
+      function renderEditorView() {
+        renderEditorTabStrip();
+        updateEditorBadge();
+        const tab = activeTab();
+        edEmpty.classList.toggle("hidden", !!tab);
+        edWorkspace.classList.toggle("hidden", !tab);
+        if (!tab) {
+          edBoundKey = null;
+          return;
+        }
+
+        const dirty = tabDirty(tab);
+        const editable = canEdit(tab);
+        const lang = tabLanguage(tab);
+        const lineCount = countLines(tab.draft);
+
+        edPath.textContent = tabPath(tab) || tabTitle(tab);
+        edPath.title = tabPath(tab) || tabTitle(tab);
+        edLang.textContent = lang;
+        edLang.classList.toggle("hidden", !lang);
+        edLines.textContent = `${lineCount} line${lineCount === 1 ? "" : "s"}`;
+        edPill.classList.toggle("hidden", !dirty);
+        edDiscard.classList.toggle("hidden", !dirty);
+        edDiscard.disabled = tab.saving || !dirty;
+        edReload.disabled = tab.loading || tab.saving;
+        edSave.disabled = !editable || !dirty || tab.saving;
+        edSave.textContent = tab.saving ? "Saving…" : "Save";
+
+        if (edBoundKey !== tab.key || edBoundRev !== tab.rev) {
+          edTextarea.value = tab.draft;
+          edBoundKey = tab.key;
+          edBoundRev = tab.rev;
+          edGutterCount = -1;
+        }
+        edTextarea.readOnly = !editable;
+        edTextarea.classList.toggle("wrap", editorWrap);
+        renderEditorGutter(lineCount);
+        renderEditorNotice(tab);
+        renderEditorBanner(tab);
+      }
+
+      // ---- Files view ----
+
+      function fillSelect(sel, items, currentValue) {
+        const sig = JSON.stringify(items.map((i) => [i.value, i.label]));
+        if (sel.dataset.sig !== sig) {
+          sel.dataset.sig = sig;
+          sel.textContent = "";
+          for (const item of items) {
+            const opt = document.createElement("option");
+            opt.value = String(item.value);
+            opt.textContent = item.label;
+            sel.appendChild(opt);
+          }
+        }
+        sel.value = currentValue == null ? "" : String(currentValue);
+      }
+
+      function syncWorkspaceSelectors() {
+        const wss = state.workspaces || [];
+        const valid = (id) => id != null && wss.some((w) => w.id === id);
+        const fallback = valid(state.active_workspace_id)
+          ? state.active_workspace_id
+          : (wss[0] ? wss[0].id : null);
+
+        if (!valid(filesWsId)) {
+          filesWsId = fallback;
+          files.path = "";
+          files.entries = [];
+          if (currentView === "files") loadFiles();
+        }
+        if (!valid(gitWsId)) {
+          gitWsId = fallback;
+          git.repos = [];
+          git.loaded = false;
+          git.repoId = null;
+          git.sel = null;
+          clearDiffPane();
+          if (currentView === "git") loadGit();
+        }
+
+        const items = wss.map((w) => ({ value: w.id, label: w.name }));
+        fillSelect(fsWs, items, filesWsId);
+        fillSelect(gitWs, items, gitWsId);
+      }
+
+      function navigateFiles(path) {
+        files.path = path;
+        loadFiles();
+      }
+
+      async function loadFiles() {
+        const seq = ++filesSeq;
+        const wsId = filesWsId;
+        if (wsId == null) {
+          files.entries = [];
+          files.truncated = false;
+          files.error = null;
+          files.loading = false;
+          renderFiles();
+          return;
+        }
+        files.loading = true;
+        files.error = null;
+        renderFiles();
+        try {
+          const r = await api(`/api/workspaces/${wsId}/files?path=${enc(files.path)}`);
+          if (seq !== filesSeq) return;
+          if (!r.ok) throw new Error(errorMessage(r));
+          files.entries = Array.isArray(r.data.entries) ? r.data.entries : [];
+          files.truncated = !!r.data.truncated;
+        } catch (err) {
+          if (seq !== filesSeq) return;
+          files.entries = [];
+          files.truncated = false;
+          files.error = err.message || "Could not list files";
+        }
+        files.loading = false;
+        renderFiles();
+      }
+
+      function renderFiles() {
+        // Breadcrumbs
+        fsCrumbs.textContent = "";
+        const segs = files.path ? files.path.split("/").filter(Boolean) : [];
+        if (segs.length) {
+          fsCrumbs.appendChild(makeButton("..", () => navigateFiles(segs.slice(0, -1).join("/")), "crumb crumb-up", "Up one level"));
+        }
+        const ws = (state.workspaces || []).find((w) => w.id === filesWsId);
+        fsCrumbs.appendChild(makeButton(ws ? ws.name : "/", () => navigateFiles(""), "crumb"));
+        const acc = [];
+        for (const seg of segs) {
+          acc.push(seg);
+          const target = acc.join("/");
+          const sep = document.createElement("span");
+          sep.className = "crumb-sep";
+          sep.textContent = "/";
+          fsCrumbs.appendChild(sep);
+          fsCrumbs.appendChild(makeButton(seg, () => navigateFiles(target), "crumb"));
+        }
+
+        // Status
+        let msg = "";
+        let isErr = false;
+        if (filesWsId == null) msg = "No workspaces open in fastIde.";
+        else if (files.error) { msg = files.error; isErr = true; }
+        else if (files.loading) msg = "Loading…";
+        else if (files.truncated) msg = "Listing truncated. Use the filter to narrow results.";
+        fsStatus.textContent = msg;
+        fsStatus.classList.toggle("error", isErr);
+        fsStatus.classList.toggle("hidden", !msg);
+
+        // List
+        fsList.textContent = "";
+        const q = fsFilter.value.trim().toLowerCase();
+        const rows = files.entries.filter((e) => !q || String(e.name || "").toLowerCase().includes(q));
+        if (!rows.length && !files.loading && !files.error && filesWsId != null) {
+          const empty = document.createElement("div");
+          empty.className = "empty-note";
+          empty.textContent = q ? "No entries match the filter." : "This folder is empty.";
+          fsList.appendChild(empty);
+        }
+        for (const e of rows) {
+          const rel = e.path || joinPath(files.path, e.name);
+          const row = document.createElement("button");
+          row.type = "button";
+          row.className = "fs-row" + (e.is_dir ? " fs-dir" : "");
+
+          const badge = document.createElement("span");
+          const badgeText = e.is_dir ? "DIR" : (e.badge || "");
+          badge.className = "badge" + (e.is_dir ? " dir" : "");
+          badge.textContent = badgeText;
+          badge.classList.toggle("hidden", !badgeText);
+
+          const name = document.createElement("span");
+          name.className = "fs-name";
+          name.textContent = e.name;
+
+          const size = document.createElement("span");
+          size.className = "fs-size";
+          size.textContent = e.is_dir ? "" : humanSize(e.size);
+
+          row.append(badge, name, size);
+          row.onclick = () => {
+            if (e.is_dir) navigateFiles(rel);
+            else openWorkspaceFile(filesWsId, rel);
+          };
+          fsList.appendChild(row);
+        }
+      }
+
+      // ---- Git view ----
+
+      function activeGitRepo() {
+        return git.repos.find((r) => r.id === git.repoId) || git.repos[0] || null;
+      }
+
+      function clearDiffPane(message = "Select a file to view its diff.") {
+        gitDiffTitle.textContent = "Diff";
+        setDiffMessage(message);
+        gitOpenFile.disabled = true;
+      }
+
+      function setDiffMessage(message) {
+        gitDiffBody.textContent = "";
+        const note = document.createElement("div");
+        note.className = "diff-note";
+        note.textContent = message;
+        gitDiffBody.appendChild(note);
+      }
+
+      function renderDiffText(text) {
+        gitDiffBody.textContent = "";
+        if (!text || !text.trim()) {
+          setDiffMessage("No textual changes to show.");
+          return;
+        }
+        const lines = String(text).split("\n");
+        if (lines.length && lines[lines.length - 1] === "") lines.pop();
+        const limit = Math.min(lines.length, DIFF_LINE_LIMIT);
+        for (let i = 0; i < limit; i++) {
+          const line = lines[i];
+          const el = document.createElement("div");
+          el.className = `diff-line ${diffLineClass(line)}`;
+          el.textContent = line || " ";
+          gitDiffBody.appendChild(el);
+        }
+        if (lines.length > limit) {
+          setDiffMessage(`Showing first ${limit} of ${lines.length} lines.`);
+        }
+      }
+
+      async function loadGitDiff() {
+        const seq = ++diffSeq;
+        const sel = git.sel;
+        const wsId = gitWsId;
+        if (!sel || wsId == null) {
+          clearDiffPane();
+          return;
+        }
+        gitDiffTitle.textContent = `${sel.staged ? "Staged" : "Changes"} · ${sel.path}`;
+        gitOpenFile.disabled = sel.code === "D" || git.busy;
+        setDiffMessage("Loading diff…");
+        try {
+          const r = await api(`/api/workspaces/${wsId}/git/diff?repo=${enc(sel.repoId)}&path=${enc(sel.path)}&staged=${sel.staged ? 1 : 0}`);
+          if (seq !== diffSeq) return;
+          if (!r.ok) throw new Error(errorMessage(r));
+          renderDiffText(r.data.diff || "");
+        } catch (err) {
+          if (seq !== diffSeq) return;
+          setDiffMessage(err.message || "Could not load diff.");
+        }
+      }
+
+      function selectGitFile(repo, file, staged) {
+        git.sel = { repoId: repo.id, path: file.path, code: file.code, staged };
+        renderGit();
+        loadGitDiff();
+      }
+
+      function revalidateGitSelection() {
+        const sel = git.sel;
+        if (!sel) return;
+        const repo = git.repos.find((r) => r.id === sel.repoId);
+        if (!repo) {
+          git.sel = null;
+          clearDiffPane();
+          return;
+        }
+        const order = sel.staged ? [["staged", true], ["unstaged", false]] : [["unstaged", false], ["staged", true]];
+        for (const [listName, staged] of order) {
+          const found = (repo[listName] || []).find((f) => f.path === sel.path);
+          if (found) {
+            git.sel = { repoId: repo.id, path: found.path, code: found.code, staged };
+            loadGitDiff();
+            return;
+          }
+        }
+        git.sel = null;
+        clearDiffPane();
+      }
+
+      async function loadGit() {
+        const seq = ++gitSeq;
+        const wsId = gitWsId;
+        if (wsId == null) {
+          git.repos = [];
+          git.loaded = false;
+          git.loading = false;
+          git.error = null;
+          renderGit();
+          return;
+        }
+        git.loading = true;
+        renderGit();
+        try {
+          const r = await api(`/api/workspaces/${wsId}/git/status`);
+          if (seq !== gitSeq) return;
+          if (!r.ok) throw new Error(errorMessage(r));
+          git.repos = Array.isArray(r.data.repos) ? r.data.repos : [];
+          git.loaded = true;
+          git.error = null;
+          git.loading = false;
+          if (!git.repos.some((x) => x.id === git.repoId)) {
+            git.repoId = git.repos.length ? git.repos[0].id : null;
+          }
+          revalidateGitSelection();
+        } catch (err) {
+          if (seq !== gitSeq) return;
+          git.repos = [];
+          git.loaded = false;
+          git.loading = false;
+          git.error = err.message || "Could not load Git status";
+        }
+        renderGit();
+      }
+
+      async function gitAction(action, extra = {}) {
+        const repo = activeGitRepo();
+        if (!repo || gitWsId == null || git.busy) return false;
+        git.busy = true;
+        renderGit();
+        let ok = false;
+        try {
+          const r = await api(`/api/workspaces/${gitWsId}/git/action`, jsonOpts("POST", Object.assign({ repo: repo.id, action }, extra)));
+          if (!r.ok) throw new Error(errorMessage(r));
+          ok = true;
+          showToast((r.data && r.data.message) || "Done");
+        } catch (err) {
+          showToast(err.message || "Git action failed", true);
+        } finally {
+          git.busy = false;
+        }
+        await loadGit();
+        return ok;
+      }
+
+      function updateCommitButton() {
+        const repo = activeGitRepo();
+        gitCommit.disabled = git.busy || !repo || !(repo.staged || []).length || !gitMsg.value.trim();
+      }
+
+      function buildGitRows(container, list, repo, staged) {
+        container.textContent = "";
+        if (!repo) return;
+        if (!list.length) {
+          const empty = document.createElement("div");
+          empty.className = "git-empty";
+          empty.textContent = staged ? "No staged changes." : "No changes.";
+          container.appendChild(empty);
+          return;
+        }
+        for (const f of list) {
+          const wrap = document.createElement("div");
+          wrap.className = "git-row-wrap";
+
+          const isSel = !!git.sel && git.sel.repoId === repo.id && git.sel.path === f.path && git.sel.staged === staged;
+          const main = document.createElement("button");
+          main.type = "button";
+          main.className = "git-row" + (isSel ? " selected" : "");
+          main.title = f.orig_path ? `${f.orig_path} → ${f.path}` : f.path;
+
+          const letter = statusLetter(f.code);
+          const st = document.createElement("span");
+          st.className = `st st-${letter}`;
+          st.textContent = letter;
+
+          const pathEl = document.createElement("span");
+          pathEl.className = "git-path";
+          const dirText = f.dir_name ? `${f.dir_name}/` : "";
+          if (dirText) {
+            const dir = document.createElement("span");
+            dir.className = "git-dir";
+            dir.textContent = dirText;
+            pathEl.appendChild(dir);
+          }
+          pathEl.appendChild(document.createTextNode(f.file_name || basename(f.path)));
+
+          main.append(st, pathEl);
+          main.onclick = () => selectGitFile(repo, f, staged);
+
+          const act = document.createElement("button");
+          act.type = "button";
+          act.className = "git-act";
+          act.textContent = staged ? "-" : "+";
+          act.title = staged ? "Unstage" : "Stage";
+          act.setAttribute("aria-label", `${staged ? "Unstage" : "Stage"} ${f.path}`);
+          act.disabled = git.busy;
+          act.onclick = (e) => {
+            e.stopPropagation();
+            gitAction(staged ? "unstage" : "stage", { path: f.path });
+          };
+
+          wrap.append(main, act);
+          container.appendChild(wrap);
+        }
+      }
+
+      function renderGitStatus() {
+        let msg = "";
+        let isErr = false;
+        if (gitWsId == null) msg = "No workspaces open in fastIde.";
+        else if (git.error) { msg = git.error; isErr = true; }
+        else if (git.loading && !git.loaded) msg = "Loading changes…";
+        else if (git.loaded && !git.repos.length) msg = "No Git repositories found in this workspace.";
+        gitStatusEl.textContent = msg;
+        gitStatusEl.classList.toggle("error", isErr);
+        gitStatusEl.classList.toggle("hidden", !msg);
+      }
+
+      function updateGitBadge() {
+        if (!git.loaded) {
+          gitCountEl.classList.add("hidden");
+          return;
+        }
+        const seen = new Set();
+        for (const r of git.repos) {
+          for (const f of [...(r.staged || []), ...(r.unstaged || [])]) {
+            seen.add(`${r.id}\u0000${f.path}`);
+          }
+        }
+        gitCountEl.textContent = String(seen.size);
+        gitCountEl.classList.remove("hidden");
+      }
+
+      function renderGit() {
+        const repo = activeGitRepo();
+        fillSelect(gitRepo, git.repos.map((r) => ({ value: r.id, label: r.name || String(r.id) })), repo ? repo.id : null);
+        gitRepo.classList.toggle("hidden", git.repos.length < 2);
+
+        if (repo) {
+          let text = repo.branch || "(detached)";
+          if (repo.ahead) text += ` ↑${repo.ahead}`;
+          if (repo.behind) text += ` ↓${repo.behind}`;
+          gitBranch.textContent = text;
+          gitBranch.classList.remove("hidden");
+        } else {
+          gitBranch.classList.add("hidden");
+        }
+
+        const staged = repo ? (repo.staged || []) : [];
+        const unstaged = repo ? (repo.unstaged || []) : [];
+        gitStagedCount.textContent = String(staged.length);
+        gitChangesCount.textContent = String(unstaged.length);
+        buildGitRows(gitStagedEl, staged, repo, true);
+        buildGitRows(gitChangesEl, unstaged, repo, false);
+
+        gitStageAll.disabled = git.busy || !unstaged.length;
+        gitUnstageAll.disabled = git.busy || !staged.length;
+        gitRefresh.disabled = git.loading || git.busy;
+        updateCommitButton();
+        gitOpenFile.disabled = !git.sel || git.sel.code === "D" || git.busy;
+        renderGitStatus();
+        updateGitBadge();
+      }
+
+      // ---- Wiring ----
+
+      function onStateChanged() {
+        reconcileEditorTabs();
+        syncWorkspaceSelectors();
+        autoRefreshActiveTab();
+        renderEditorView();
+        updateGitBadge();
+      }
+
+      viewBtns.forEach((btn) => {
+        btn.onclick = () => showView(btn.dataset.view);
+      });
+
+      applyEditorPrefs();
+      edTextarea.readOnly = true;
+      renderEditorView();
+      clearDiffPane();
+      renderGit();
+
+      edWrapBtn.onclick = () => {
+        editorWrap = !editorWrap;
+        saveStorage(EDITOR_PREFS.wrap, String(editorWrap));
+        applyEditorPrefs();
+        renderEditorView();
+      };
+
+      edFontDec.onclick = () => {
+        editorFontSize = Math.max(9, editorFontSize - 1);
+        saveStorage(EDITOR_PREFS.fontSize, String(editorFontSize));
+        applyEditorPrefs();
+      };
+
+      edFontInc.onclick = () => {
+        editorFontSize = Math.min(20, editorFontSize + 1);
+        saveStorage(EDITOR_PREFS.fontSize, String(editorFontSize));
+        applyEditorPrefs();
+      };
+
+      edReload.onclick = () => {
+        const tab = activeTab();
+        if (tab) reloadTab(tab);
+      };
+
+      edDiscard.onclick = () => {
+        const tab = activeTab();
+        if (!tab || !tabDirty(tab) || tab.saving) return;
+        if (!window.confirm("Discard unsaved edits?")) return;
+        tab.draft = tab.base;
+        tab.rev += 1;
+        renderEditorView();
+      };
+
+      edSave.onclick = () => saveTab(activeTab());
+
+      edTextarea.addEventListener("input", () => {
+        const tab = activeTab();
+        if (!tab || !canEdit(tab)) return;
+        tab.draft = edTextarea.value;
+        renderEditorView();
+      });
+
+      edTextarea.addEventListener("scroll", () => {
+        edGutter.scrollTop = edTextarea.scrollTop;
+      });
+
+      edTextarea.addEventListener("keydown", (e) => {
+        if (e.key !== "Tab" || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return;
+        const tab = activeTab();
+        if (!tab || !canEdit(tab)) return;
+        e.preventDefault();
+        edTextarea.setRangeText(TAB_INDENT, edTextarea.selectionStart, edTextarea.selectionEnd, "end");
+        tab.draft = edTextarea.value;
+        renderEditorView();
+      });
+
+      document.addEventListener("keydown", (e) => {
+        if (currentView !== "editor") return;
+        if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "s") {
+          e.preventDefault();
+          const tab = activeTab();
+          if (tab) saveTab(tab);
+        }
+      });
+
+      fsWs.onchange = () => {
+        const ws = (state.workspaces || []).find((w) => String(w.id) === fsWs.value);
+        if (!ws) return;
+        filesWsId = ws.id;
+        files.path = "";
+        files.entries = [];
+        loadFiles();
+      };
+      fsRefresh.onclick = () => loadFiles();
+      fsFilter.addEventListener("input", () => renderFiles());
+
+      gitWs.onchange = () => {
+        const ws = (state.workspaces || []).find((w) => String(w.id) === gitWs.value);
+        if (!ws) return;
+        gitWsId = ws.id;
+        git.repos = [];
+        git.loaded = false;
+        git.error = null;
+        git.repoId = null;
+        git.sel = null;
+        clearDiffPane();
+        loadGit();
+      };
+      gitRepo.onchange = () => {
+        const repo = git.repos.find((r) => String(r.id) === gitRepo.value);
+        if (!repo) return;
+        git.repoId = repo.id;
+        git.sel = null;
+        clearDiffPane();
+        renderGit();
+      };
+      gitRefresh.onclick = () => loadGit();
+      gitMsg.addEventListener("input", () => updateCommitButton());
+      gitCommitForm.onsubmit = async (e) => {
+        e.preventDefault();
+        const message = gitMsg.value.trim();
+        if (!message || git.busy) return;
+        const ok = await gitAction("commit", { message });
+        if (ok) gitMsg.value = "";
+        updateCommitButton();
+      };
+      gitStageAll.onclick = () => gitAction("stage_all");
+      gitUnstageAll.onclick = () => gitAction("unstage_all");
+      gitOpenFile.onclick = () => {
+        if (git.sel && gitWsId != null) {
+          const wsPath = git.sel.repoId ? `${git.sel.repoId}/${git.sel.path}` : git.sel.path;
+          openWorkspaceFile(gitWsId, wsPath);
+        }
+      };
+
       function connectSse() {
         if (eventSource) eventSource.close();
         connPill.textContent = "Connecting";
@@ -2180,6 +4084,7 @@
           try {
             state = JSON.parse(ev.data);
             render();
+            onStateChanged();
           } catch (_) {}
         });
         eventSource.onerror = async () => {
@@ -2207,6 +4112,7 @@
             state = await res.json();
             showApp();
             render();
+            onStateChanged();
             connectSse();
             return;
           }

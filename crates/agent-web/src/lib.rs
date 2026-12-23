@@ -2,12 +2,15 @@
 //! desktop browser over HTTP + Server-Sent Events (SSE). Zero async runtime dependencies.
 
 mod http;
+mod workspace_api;
 
 use std::collections::hash_map::RandomState;
+use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -80,13 +83,80 @@ pub struct WebAgent {
     pub screen: Option<WebScreen>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebEditorTab {
+    pub id: u64,
+    pub title: String,
+    pub path: Option<String>,
+    pub relative_path: Option<String>,
+    pub dirty: bool,
+    pub read_only: bool,
+    pub language: String,
+    pub line_count: usize,
+    pub cursor_line: usize,
+    pub cursor_col: usize,
+    pub content_version: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebEditorContent {
+    pub id: u64,
+    pub title: String,
+    pub path: Option<String>,
+    pub dirty: bool,
+    pub read_only: bool,
+    pub language: String,
+    pub line_count: usize,
+    pub cursor_line: usize,
+    pub cursor_col: usize,
+    pub content_version: u64,
+    pub content: String,
+    pub truncated: bool,
+}
+
+impl WebEditorContent {
+    pub fn to_json_value(&self) -> Value {
+        json!({
+            "id": self.id,
+            "title": self.title,
+            "path": self.path,
+            "dirty": self.dirty,
+            "read_only": self.read_only,
+            "language": self.language,
+            "line_count": self.line_count,
+            "cursor_line": self.cursor_line,
+            "cursor_col": self.cursor_col,
+            "content_version": self.content_version,
+            "content": self.content,
+            "truncated": self.truncated,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditorSaveOutcome {
+    Saved {
+        content_version: u64,
+        dirty: bool,
+        line_count: usize,
+    },
+    Conflict {
+        current_version: u64,
+    },
+    NotFound,
+    ReadOnly,
+    Error(String),
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WebSnapshot {
     pub revision: u64,
     pub active_workspace_id: Option<u64>,
     pub active_agent_id: Option<u64>,
+    pub active_editor_id: Option<u64>,
     pub workspaces: Vec<WebWorkspace>,
     pub agents: Vec<WebAgent>,
+    pub editors: Vec<WebEditorTab>,
 }
 
 impl WebSnapshot {
@@ -154,12 +224,33 @@ impl WebSnapshot {
                 })
             })
             .collect();
+        let editors: Vec<Value> = self
+            .editors
+            .iter()
+            .map(|ed| {
+                json!({
+                    "id": ed.id,
+                    "title": ed.title,
+                    "path": ed.path,
+                    "relative_path": ed.relative_path,
+                    "dirty": ed.dirty,
+                    "read_only": ed.read_only,
+                    "language": ed.language,
+                    "line_count": ed.line_count,
+                    "cursor_line": ed.cursor_line,
+                    "cursor_col": ed.cursor_col,
+                    "content_version": ed.content_version,
+                })
+            })
+            .collect();
         json!({
             "revision": self.revision,
             "active_workspace_id": self.active_workspace_id,
             "active_agent_id": self.active_agent_id,
+            "active_editor_id": self.active_editor_id,
             "workspaces": workspaces,
             "agents": agents,
+            "editors": editors,
         })
         .to_string()
     }
@@ -192,6 +283,23 @@ pub enum WebCommand {
     ScrollAgent {
         agent_id: u64,
         delta: isize,
+    },
+    FocusEditor {
+        editor_id: u64,
+    },
+    SaveEditor {
+        request_id: u64,
+        editor_id: u64,
+        content: String,
+        base_version: u64,
+        force: bool,
+        save_to_disk: bool,
+    },
+    NotifyFileSaved {
+        path: String,
+    },
+    NotifyGitChanged {
+        repo_root: String,
     },
 }
 
@@ -316,6 +424,10 @@ pub(crate) struct SharedState {
     pub(crate) pin: String,
     pub(crate) token: String,
     pub(crate) snapshot_json: RwLock<(u64, Arc<String>)>,
+    pub(crate) workspaces: RwLock<HashMap<u64, PathBuf>>,
+    pub(crate) editor_contents: RwLock<HashMap<u64, Arc<WebEditorContent>>>,
+    pub(crate) pending_editor_saves: Mutex<HashMap<u64, SyncSender<EditorSaveOutcome>>>,
+    pub(crate) next_request_id: AtomicU64,
     pub(crate) revision_notify: (Mutex<u64>, Condvar),
     pub(crate) shutdown: AtomicBool,
     pub(crate) clients: AtomicUsize,
@@ -357,6 +469,10 @@ impl AgentWebServer {
             pin,
             token,
             snapshot_json: RwLock::new((0, initial_json)),
+            workspaces: RwLock::new(HashMap::new()),
+            editor_contents: RwLock::new(HashMap::new()),
+            pending_editor_saves: Mutex::new(HashMap::new()),
+            next_request_id: AtomicU64::new(1),
             revision_notify: (Mutex::new(0), Condvar::new()),
             shutdown: AtomicBool::new(false),
             clients: AtomicUsize::new(0),
@@ -414,6 +530,14 @@ impl AgentWebServer {
 
     /// Publishes a fresh snapshot and wakes all connected SSE clients.
     pub fn update_snapshot(&self, mut snapshot: WebSnapshot) {
+        let ws_map: HashMap<u64, PathBuf> = snapshot
+            .workspaces
+            .iter()
+            .map(|ws| (ws.id, PathBuf::from(&ws.cwd)))
+            .collect();
+        if let Ok(mut guard) = self.shared.workspaces.write() {
+            *guard = ws_map;
+        }
         let rev = self.next_revision.fetch_add(1, Ordering::Relaxed);
         snapshot.revision = rev;
         let encoded = Arc::new(snapshot.to_json_string());
@@ -424,6 +548,26 @@ impl AgentWebServer {
         if let Ok(mut notified) = lock.lock() {
             *notified = rev;
             cvar.notify_all();
+        }
+    }
+
+    /// Replaces the cached live editor contents served by `GET /api/editors/<id>`.
+    pub fn update_editor_contents(&self, contents: HashMap<u64, WebEditorContent>) {
+        let mapped: HashMap<u64, Arc<WebEditorContent>> = contents
+            .into_iter()
+            .map(|(id, c)| (id, Arc::new(c)))
+            .collect();
+        if let Ok(mut guard) = self.shared.editor_contents.write() {
+            *guard = mapped;
+        }
+    }
+
+    /// Completes a pending `WebCommand::SaveEditor` request from a web client.
+    pub fn resolve_editor_save(&self, request_id: u64, outcome: EditorSaveOutcome) {
+        if let Ok(mut pending) = self.shared.pending_editor_saves.lock() {
+            if let Some(tx) = pending.remove(&request_id) {
+                let _ = tx.send(outcome);
+            }
         }
     }
 
@@ -556,6 +700,7 @@ mod tests {
             }]],
             cursor: (0, 7),
             scrollback: 12,
+            viewport_top: 0,
         };
         let web = screen_to_web(&screen, (24, 80));
         assert_eq!(web.lines, 24);
@@ -642,6 +787,7 @@ mod tests {
             revision: 0,
             active_workspace_id: Some(1),
             active_agent_id: Some(42),
+            active_editor_id: None,
             workspaces: vec![WebWorkspace {
                 id: 1,
                 name: "fastIde".to_owned(),
@@ -662,6 +808,7 @@ mod tests {
                 alive: true,
                 screen: None,
             }],
+            editors: vec![],
         });
 
         let state_resp = http_request(
@@ -766,6 +913,7 @@ mod tests {
             revision: 0,
             active_workspace_id: Some(1),
             active_agent_id: Some(42),
+            active_editor_id: None,
             workspaces: vec![],
             agents: vec![WebAgent {
                 id: 42,
@@ -781,6 +929,7 @@ mod tests {
                 alive: true,
                 screen: None,
             }],
+            editors: vec![],
         });
 
         event_line.clear();
@@ -830,6 +979,7 @@ mod tests {
                 revision: 0,
                 active_workspace_id: Some(1),
                 active_agent_id: Some(1),
+                active_editor_id: None,
                 workspaces: vec![],
                 agents: vec![WebAgent {
                     id: 1,
@@ -845,6 +995,7 @@ mod tests {
                     alive: true,
                     screen: None,
                 }],
+                editors: vec![],
             });
         }
         assert!(
@@ -897,5 +1048,397 @@ mod tests {
         assert!(resp.starts_with("HTTP/1.1 429 "), "{resp}");
 
         server.stop();
+    }
+
+    fn temp_workspace(tag: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "fastide-agent-web-{tag}-{}-{n}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn parse_json_body(resp: &str) -> Value {
+        let (_, body) = resp.split_once("\r\n\r\n").expect("valid HTTP response");
+        serde_json::from_str(body).expect("valid JSON body")
+    }
+
+    #[test]
+    fn workspace_files_browse_read_write_conflict_and_traversal_guard() {
+        let root = temp_workspace("files");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/hello world.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(root.join("bin.dat"), b"\x00\x01\x02\x03").unwrap();
+
+        let mut server = AgentWebServer::start(WebConfig {
+            port: 0,
+            bind_lan: false,
+        })
+        .unwrap();
+        let port = server.port();
+        let cookie = format!("fastide_web={}", server.token());
+
+        server.update_snapshot(WebSnapshot {
+            active_workspace_id: Some(7),
+            workspaces: vec![WebWorkspace {
+                id: 7,
+                name: "demo".to_owned(),
+                cwd: root.display().to_string(),
+                active_agent_id: None,
+            }],
+            ..WebSnapshot::default()
+        });
+
+        // Unauthenticated requests are rejected.
+        let unauth = http_request(
+            port,
+            "GET /api/workspaces/7/files HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(unauth.starts_with("HTTP/1.1 401 "), "{unauth}");
+
+        // List root directory.
+        let list_resp = http_request(
+            port,
+            &format!(
+                "GET /api/workspaces/7/files HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        assert!(list_resp.starts_with("HTTP/1.1 200 "), "{list_resp}");
+        let list_json = parse_json_body(&list_resp);
+        let entries = list_json["entries"].as_array().unwrap();
+        assert_eq!(entries[0]["name"], "src");
+        assert_eq!(entries[0]["is_dir"], true);
+
+        // Read file with percent-encoded space and slash.
+        let read_resp = http_request(
+            port,
+            &format!(
+                "GET /api/workspaces/7/file?path=src%2Fhello%20world.rs HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        assert!(read_resp.starts_with("HTTP/1.1 200 "), "{read_resp}");
+        let read_json = parse_json_body(&read_resp);
+        assert_eq!(read_json["content"], "fn main() {}\n");
+        assert_eq!(read_json["binary"], false);
+        let mtime = read_json["mtime_ms"].as_u64().unwrap();
+
+        // Binary file is flagged without raw binary dump.
+        let bin_resp = http_request(
+            port,
+            &format!(
+                "GET /api/workspaces/7/file?path=bin.dat HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        assert!(bin_resp.starts_with("HTTP/1.1 200 "), "{bin_resp}");
+        assert_eq!(parse_json_body(&bin_resp)["binary"], true);
+
+        // Path traversal is forbidden on both read and write.
+        let trav_resp = http_request(
+            port,
+            &format!(
+                "GET /api/workspaces/7/file?path=..%2Fetc%2Fpasswd HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        assert!(trav_resp.starts_with("HTTP/1.1 403 "), "{trav_resp}");
+
+        let trav_write = r#"{"path":"../escape.txt","content":"nope"}"#;
+        let trav_write_resp = http_request(
+            port,
+            &format!(
+                "POST /api/workspaces/7/file HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                trav_write.len(),
+                trav_write
+            ),
+        );
+        assert!(
+            trav_write_resp.starts_with("HTTP/1.1 403 "),
+            "{trav_write_resp}"
+        );
+
+        // Conflict check rejects stale mtime without overwriting.
+        let stale_body = json!({
+            "path": "src/hello world.rs",
+            "content": "fn stale() {}\n",
+            "expected_mtime_ms": mtime.saturating_sub(5_000),
+        })
+        .to_string();
+        let conflict_resp = http_request(
+            port,
+            &format!(
+                "POST /api/workspaces/7/file HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                stale_body.len(),
+                stale_body
+            ),
+        );
+        assert!(conflict_resp.starts_with("HTTP/1.1 409 "), "{conflict_resp}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("src/hello world.rs")).unwrap(),
+            "fn main() {}\n"
+        );
+
+        // Valid save succeeds and emits NotifyFileSaved.
+        let save_body = json!({
+            "path": "src/hello world.rs",
+            "content": "fn updated() {}\n",
+            "expected_mtime_ms": mtime,
+        })
+        .to_string();
+        let save_resp = http_request(
+            port,
+            &format!(
+                "POST /api/workspaces/7/file HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                save_body.len(),
+                save_body
+            ),
+        );
+        assert!(save_resp.starts_with("HTTP/1.1 200 "), "{save_resp}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("src/hello world.rs")).unwrap(),
+            "fn updated() {}\n"
+        );
+        let cmds = server.drain_commands();
+        assert!(matches!(
+            cmds.last(),
+            Some(WebCommand::NotifyFileSaved { .. })
+        ));
+
+        server.stop();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn editor_content_fetch_and_synchronous_save_with_conflict() {
+        let mut server = AgentWebServer::start(WebConfig {
+            port: 0,
+            bind_lan: false,
+        })
+        .unwrap();
+        let port = server.port();
+        let cookie = format!("fastide_web={}", server.token());
+
+        let mut contents = HashMap::new();
+        contents.insert(
+            99,
+            WebEditorContent {
+                id: 99,
+                title: "lib.rs".to_owned(),
+                path: Some("/proj/src/lib.rs".to_owned()),
+                dirty: true,
+                read_only: false,
+                language: "Rust".to_owned(),
+                line_count: 1,
+                cursor_line: 1,
+                cursor_col: 1,
+                content_version: 5,
+                content: "pub fn old() {}".to_owned(),
+                truncated: false,
+            },
+        );
+        server.update_editor_contents(contents);
+
+        let get_resp = http_request(
+            port,
+            &format!(
+                "GET /api/editors/99 HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        assert!(get_resp.starts_with("HTTP/1.1 200 "), "{get_resp}");
+        let doc = parse_json_body(&get_resp);
+        assert_eq!(doc["content"], "pub fn old() {}");
+        assert_eq!(doc["content_version"], 5);
+
+        // Spawn a client thread sending POST /api/editors/99/save while main thread drains & resolves.
+        let cookie_clone = cookie.clone();
+        let client_handle = thread::spawn(move || {
+            let body = r#"{"content":"pub fn new() {}","base_version":5,"save_to_disk":true}"#;
+            http_request(
+                port,
+                &format!(
+                    "POST /api/editors/99/save HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie_clone}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                ),
+            )
+        });
+
+        let mut handled = false;
+        for _ in 0..100 {
+            for cmd in server.drain_commands() {
+                if let WebCommand::SaveEditor {
+                    request_id,
+                    editor_id,
+                    content,
+                    base_version,
+                    ..
+                } = cmd
+                {
+                    assert_eq!(editor_id, 99);
+                    assert_eq!(content, "pub fn new() {}");
+                    assert_eq!(base_version, 5);
+                    server.resolve_editor_save(
+                        request_id,
+                        EditorSaveOutcome::Saved {
+                            content_version: 6,
+                            dirty: false,
+                            line_count: 1,
+                        },
+                    );
+                    handled = true;
+                }
+            }
+            if handled {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(handled, "SaveEditor command was not received");
+        let save_resp = client_handle.join().unwrap();
+        assert!(save_resp.starts_with("HTTP/1.1 200 "), "{save_resp}");
+        assert_eq!(parse_json_body(&save_resp)["content_version"], 6);
+
+        // Verify 409 Conflict resolution.
+        let conflict_handle = thread::spawn(move || {
+            let body = r#"{"content":"stale","base_version":5}"#;
+            http_request(
+                port,
+                &format!(
+                    "POST /api/editors/99/save HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                ),
+            )
+        });
+        let mut handled_conflict = false;
+        for _ in 0..100 {
+            for cmd in server.drain_commands() {
+                if let WebCommand::SaveEditor { request_id, .. } = cmd {
+                    server.resolve_editor_save(
+                        request_id,
+                        EditorSaveOutcome::Conflict { current_version: 6 },
+                    );
+                    handled_conflict = true;
+                }
+            }
+            if handled_conflict {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(handled_conflict);
+        let conflict_resp = conflict_handle.join().unwrap();
+        assert!(conflict_resp.starts_with("HTTP/1.1 409 "), "{conflict_resp}");
+        assert_eq!(parse_json_body(&conflict_resp)["current_version"], 6);
+
+        server.stop();
+    }
+
+    #[test]
+    fn workspace_git_status_diff_stage_unstage_and_commit() {
+        let root = temp_workspace("git");
+        let repo = git::GitRepo::init(&root).expect("git init");
+        let run_git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run_git(&["config", "user.name", "Test User"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        std::fs::write(root.join("note.txt"), "line1\n").unwrap();
+        repo.stage_all().unwrap();
+        repo.commit("initial", false).unwrap();
+
+        // Modify tracked file and create an untracked file.
+        std::fs::write(root.join("note.txt"), "line1\nline2\n").unwrap();
+        std::fs::write(root.join("new.txt"), "hello\n").unwrap();
+
+        let mut server = AgentWebServer::start(WebConfig {
+            port: 0,
+            bind_lan: false,
+        })
+        .unwrap();
+        let port = server.port();
+        let cookie = format!("fastide_web={}", server.token());
+
+        server.update_snapshot(WebSnapshot {
+            active_workspace_id: Some(3),
+            workspaces: vec![WebWorkspace {
+                id: 3,
+                name: "repo".to_owned(),
+                cwd: root.display().to_string(),
+                active_agent_id: None,
+            }],
+            ..WebSnapshot::default()
+        });
+
+        // Status returns both unstaged changes.
+        let status_resp = http_request(
+            port,
+            &format!(
+                "GET /api/workspaces/3/git/status HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        assert!(status_resp.starts_with("HTTP/1.1 200 "), "{status_resp}");
+        let status_json = parse_json_body(&status_resp);
+        let repos = status_json["repos"].as_array().unwrap();
+        assert_eq!(repos.len(), 1);
+        assert_eq!(repos[0]["unstaged"].as_array().unwrap().len(), 2);
+
+        // Diff for modified file contains +line2.
+        let diff_resp = http_request(
+            port,
+            &format!(
+                "GET /api/workspaces/3/git/diff?repo=&path=note.txt&staged=0 HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        assert!(diff_resp.starts_with("HTTP/1.1 200 "), "{diff_resp}");
+        let diff_json = parse_json_body(&diff_resp);
+        assert!(
+            diff_json["diff"].as_str().unwrap().contains("+line2"),
+            "{diff_json}"
+        );
+
+        // Stage note.txt, then commit it.
+        let stage_body = r#"{"repo":"","action":"stage","path":"note.txt"}"#;
+        let stage_resp = http_request(
+            port,
+            &format!(
+                "POST /api/workspaces/3/git/action HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                stage_body.len(),
+                stage_body
+            ),
+        );
+        assert!(stage_resp.starts_with("HTTP/1.1 200 "), "{stage_resp}");
+
+        let commit_body = r#"{"repo":"","action":"commit","message":"update note"}"#;
+        let commit_resp = http_request(
+            port,
+            &format!(
+                "POST /api/workspaces/3/git/action HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                commit_body.len(),
+                commit_body
+            ),
+        );
+        assert!(commit_resp.starts_with("HTTP/1.1 200 "), "{commit_resp}");
+
+        // Only untracked new.txt remains unstaged.
+        let after_resp = http_request(
+            port,
+            &format!(
+                "GET /api/workspaces/3/git/status HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        let after_json = parse_json_body(&after_resp);
+        let unstaged = after_json["repos"][0]["unstaged"].as_array().unwrap();
+        assert_eq!(unstaged.len(), 1);
+        assert_eq!(unstaged[0]["path"], "new.txt");
+
+        server.stop();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

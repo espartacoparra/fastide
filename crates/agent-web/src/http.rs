@@ -3,7 +3,9 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -11,14 +13,17 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use workspace::AgentHarness;
 
-use crate::{SharedState, WebCommand};
+use crate::workspace_api::{self, ApiError, MAX_FILE_WRITE_BYTES};
+use crate::{EditorSaveOutcome, SharedState, WebCommand};
 
 const INDEX_HTML: &str = include_str!("assets/index.html");
 const COOKIE_NAME: &str = "fastide_web";
 const MAX_BODY_BYTES: usize = 64 * 1024;
+const MAX_SAVE_BODY_BYTES: usize = MAX_FILE_WRITE_BYTES + 64 * 1024;
 const MAX_HEADER_LINES: usize = 64;
 const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
 const SSE_HEARTBEAT: Duration = Duration::from_secs(15);
+const EDITOR_SAVE_TIMEOUT: Duration = Duration::from_secs(3);
 
 enum ReadError {
     Malformed,
@@ -206,8 +211,11 @@ pub(crate) fn handle_connection(mut stream: TcpStream, shared: Arc<SharedState>)
             ("POST", path) if path.starts_with("/api/agents/") => {
                 handle_agent_route(&mut stream, path, &req.body, &shared);
             }
-            ("POST", path) if path.starts_with("/api/workspaces/") => {
-                handle_workspace_route(&mut stream, path, &shared);
+            ("GET" | "POST", path) if path.starts_with("/api/editors/") => {
+                handle_editor_route(&mut stream, &req.method, path, &req.body, &shared);
+            }
+            ("GET" | "POST", path) if path.starts_with("/api/workspaces/") => {
+                handle_workspace_route(&mut stream, &req, &shared);
             }
             _ => {
                 write_json(
@@ -384,8 +392,209 @@ fn handle_agent_route(stream: &mut TcpStream, path: &str, body: &[u8], shared: &
     }
 }
 
-fn handle_workspace_route(stream: &mut TcpStream, path: &str, shared: &SharedState) {
-    let rest = &path["/api/workspaces/".len()..];
+fn write_api_error(stream: &mut TcpStream, err: ApiError) {
+    write_json(stream, err.status, err.reason, &err.body.to_string(), None);
+}
+
+fn workspace_root_for(shared: &SharedState, workspace_id: u64) -> Option<PathBuf> {
+    shared
+        .workspaces
+        .read()
+        .ok()
+        .and_then(|map| map.get(&workspace_id).cloned())
+}
+
+fn handle_editor_route(
+    stream: &mut TcpStream,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    shared: &SharedState,
+) {
+    let rest = &path["/api/editors/".len()..];
+    let (id_str, tail) = match rest.split_once('/') {
+        Some((id, t)) => (id, Some(t)),
+        None => (rest, None),
+    };
+    let Ok(editor_id) = id_str.parse::<u64>() else {
+        write_json(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": "Invalid editor id" }).to_string(),
+            None,
+        );
+        return;
+    };
+
+    match (method, tail) {
+        ("GET", None) => {
+            let content = shared
+                .editor_contents
+                .read()
+                .ok()
+                .and_then(|map| map.get(&editor_id).cloned());
+            match content {
+                Some(doc) => {
+                    write_json(stream, 200, "OK", &doc.to_json_value().to_string(), None);
+                }
+                None => {
+                    write_json(
+                        stream,
+                        404,
+                        "Not Found",
+                        &json!({ "error": "Editor tab not found" }).to_string(),
+                        None,
+                    );
+                }
+            }
+        }
+        ("POST", Some("focus")) => {
+            send_cmd(shared, WebCommand::FocusEditor { editor_id });
+            write_json(stream, 200, "OK", &json!({ "ok": true }).to_string(), None);
+        }
+        ("POST", Some("save")) => {
+            let parsed: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+            let Some(content) = parsed.get("content").and_then(Value::as_str) else {
+                write_json(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": "Missing content" }).to_string(),
+                    None,
+                );
+                return;
+            };
+            if content.len() > MAX_FILE_WRITE_BYTES {
+                write_json(
+                    stream,
+                    413,
+                    "Payload Too Large",
+                    &json!({ "error": "Content exceeds 1 MiB save limit" }).to_string(),
+                    None,
+                );
+                return;
+            }
+            let base_version = parsed
+                .get("base_version")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let force = parsed
+                .get("force")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let save_to_disk = parsed
+                .get("save_to_disk")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+
+            let request_id = shared.next_request_id.fetch_add(1, Ordering::Relaxed);
+            let (tx, rx) = mpsc::sync_channel(1);
+            if let Ok(mut pending) = shared.pending_editor_saves.lock() {
+                pending.insert(request_id, tx);
+            }
+            send_cmd(
+                shared,
+                WebCommand::SaveEditor {
+                    request_id,
+                    editor_id,
+                    content: content.to_owned(),
+                    base_version,
+                    force,
+                    save_to_disk,
+                },
+            );
+
+            match rx.recv_timeout(EDITOR_SAVE_TIMEOUT) {
+                Ok(EditorSaveOutcome::Saved {
+                    content_version,
+                    dirty,
+                    line_count,
+                }) => {
+                    write_json(
+                        stream,
+                        200,
+                        "OK",
+                        &json!({
+                            "ok": true,
+                            "content_version": content_version,
+                            "dirty": dirty,
+                            "line_count": line_count,
+                        })
+                        .to_string(),
+                        None,
+                    );
+                }
+                Ok(EditorSaveOutcome::Conflict { current_version }) => {
+                    write_json(
+                        stream,
+                        409,
+                        "Conflict",
+                        &json!({
+                            "error": "Editor buffer changed in fastIde since it was loaded",
+                            "conflict": true,
+                            "current_version": current_version,
+                        })
+                        .to_string(),
+                        None,
+                    );
+                }
+                Ok(EditorSaveOutcome::NotFound) => {
+                    write_json(
+                        stream,
+                        404,
+                        "Not Found",
+                        &json!({ "error": "Editor tab no longer open" }).to_string(),
+                        None,
+                    );
+                }
+                Ok(EditorSaveOutcome::ReadOnly) => {
+                    write_json(
+                        stream,
+                        403,
+                        "Forbidden",
+                        &json!({ "error": "Editor tab is read-only" }).to_string(),
+                        None,
+                    );
+                }
+                Ok(EditorSaveOutcome::Error(msg)) => {
+                    write_json(
+                        stream,
+                        500,
+                        "Internal Server Error",
+                        &json!({ "error": msg }).to_string(),
+                        None,
+                    );
+                }
+                Err(_) => {
+                    if let Ok(mut pending) = shared.pending_editor_saves.lock() {
+                        pending.remove(&request_id);
+                    }
+                    write_json(
+                        stream,
+                        504,
+                        "Gateway Timeout",
+                        &json!({ "error": "Timed out waiting for fastIde to apply edit" })
+                            .to_string(),
+                        None,
+                    );
+                }
+            }
+        }
+        _ => {
+            write_json(
+                stream,
+                404,
+                "Not Found",
+                &json!({ "error": "Not found" }).to_string(),
+                None,
+            );
+        }
+    }
+}
+
+fn handle_workspace_route(stream: &mut TcpStream, req: &HttpRequest, shared: &SharedState) {
+    let rest = &req.path["/api/workspaces/".len()..];
     let Some((id_str, tail)) = rest.split_once('/') else {
         write_json(
             stream,
@@ -406,17 +615,115 @@ fn handle_workspace_route(stream: &mut TcpStream, path: &str, shared: &SharedSta
         );
         return;
     };
-    if tail == "select" {
+
+    if req.method == "POST" && tail == "select" {
         send_cmd(shared, WebCommand::SelectWorkspace { workspace_id });
         write_json(stream, 200, "OK", &json!({ "ok": true }).to_string(), None);
-    } else {
+        return;
+    }
+
+    let Some(root) = workspace_root_for(shared, workspace_id) else {
         write_json(
             stream,
             404,
             "Not Found",
-            &json!({ "error": "Not found" }).to_string(),
+            &json!({ "error": "Workspace not found" }).to_string(),
             None,
         );
+        return;
+    };
+
+    match (req.method.as_str(), tail) {
+        ("GET", "files") => {
+            let rel = req.query.get("path").map(String::as_str).unwrap_or("");
+            match workspace_api::list_directory(&root, rel) {
+                Ok(val) => write_json(stream, 200, "OK", &val.to_string(), None),
+                Err(err) => write_api_error(stream, err),
+            }
+        }
+        ("GET", "file") => {
+            let rel = req.query.get("path").map(String::as_str).unwrap_or("");
+            match workspace_api::read_workspace_file(&root, rel) {
+                Ok(val) => write_json(stream, 200, "OK", &val.to_string(), None),
+                Err(err) => write_api_error(stream, err),
+            }
+        }
+        ("POST", "file") => {
+            let parsed: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+            let rel = parsed.get("path").and_then(Value::as_str).unwrap_or("");
+            let Some(content) = parsed.get("content").and_then(Value::as_str) else {
+                write_json(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": "Missing content" }).to_string(),
+                    None,
+                );
+                return;
+            };
+            let expected_mtime_ms = parsed.get("expected_mtime_ms").and_then(Value::as_u64);
+            let force = parsed
+                .get("force")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            match workspace_api::write_workspace_file(&root, rel, content, expected_mtime_ms, force)
+            {
+                Ok((saved_path, val)) => {
+                    send_cmd(
+                        shared,
+                        WebCommand::NotifyFileSaved {
+                            path: saved_path.display().to_string(),
+                        },
+                    );
+                    write_json(stream, 200, "OK", &val.to_string(), None);
+                }
+                Err(err) => write_api_error(stream, err),
+            }
+        }
+        ("GET", "git/status") => match workspace_api::git_status(&root) {
+            Ok(val) => write_json(stream, 200, "OK", &val.to_string(), None),
+            Err(err) => write_api_error(stream, err),
+        },
+        ("GET", "git/diff") => {
+            let repo = req.query.get("repo").map(String::as_str).unwrap_or("");
+            let rel = req.query.get("path").map(String::as_str).unwrap_or("");
+            let staged = matches!(
+                req.query.get("staged").map(String::as_str),
+                Some("1" | "true" | "yes")
+            );
+            match workspace_api::git_diff(&root, repo, rel, staged) {
+                Ok(val) => write_json(stream, 200, "OK", &val.to_string(), None),
+                Err(err) => write_api_error(stream, err),
+            }
+        }
+        ("POST", "git/action") => {
+            let parsed: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+            let repo = parsed.get("repo").and_then(Value::as_str).unwrap_or("");
+            let action = parsed.get("action").and_then(Value::as_str).unwrap_or("");
+            let path = parsed.get("path").and_then(Value::as_str);
+            let message = parsed.get("message").and_then(Value::as_str);
+            match workspace_api::git_action(&root, repo, action, path, message) {
+                Ok((repo_root, val)) => {
+                    send_cmd(
+                        shared,
+                        WebCommand::NotifyGitChanged {
+                            repo_root: repo_root.display().to_string(),
+                        },
+                    );
+                    write_json(stream, 200, "OK", &val.to_string(), None);
+                }
+                Err(err) => write_api_error(stream, err),
+            }
+        }
+        _ => {
+            write_json(
+                stream,
+                404,
+                "Not Found",
+                &json!({ "error": "Not found" }).to_string(),
+                None,
+            );
+        }
     }
 }
 
@@ -550,6 +857,53 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, buf: &mut String) -> Result<usi
     Ok(n)
 }
 
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hex = |b: u8| -> Option<u8> {
+                    match b {
+                        b'0'..=b'9' => Some(b - b'0'),
+                        b'a'..=b'f' => Some(b - b'a' + 10),
+                        b'A'..=b'F' => Some(b - b'A' + 10),
+                        _ => None,
+                    }
+                };
+                if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn max_body_bytes_for(method: &str, path: &str) -> usize {
+    if method == "POST"
+        && ((path.starts_with("/api/workspaces/") && path.ends_with("/file"))
+            || (path.starts_with("/api/editors/") && path.ends_with("/save")))
+    {
+        MAX_SAVE_BODY_BYTES
+    } else {
+        MAX_BODY_BYTES
+    }
+}
+
 fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, ReadError> {
     let mut reader = BufReader::new(stream);
     let mut req_line = String::new();
@@ -567,7 +921,7 @@ fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, ReadError> {
     let mut query = HashMap::new();
     for pair in query_raw.split('&').filter(|s| !s.is_empty()) {
         if let Some((k, v)) = pair.split_once('=') {
-            query.insert(k.to_owned(), v.to_owned());
+            query.insert(percent_decode(k), percent_decode(v));
         }
     }
 
@@ -587,7 +941,7 @@ fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, ReadError> {
         .get("content-length")
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(0);
-    if content_len > MAX_BODY_BYTES {
+    if content_len > max_body_bytes_for(&method, path_raw) {
         return Err(ReadError::PayloadTooLarge);
     }
 

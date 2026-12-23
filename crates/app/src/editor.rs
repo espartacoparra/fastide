@@ -159,6 +159,9 @@ pub struct EditorView {
     pub(crate) insert_spaces: bool,
     pub(crate) trim_trailing_whitespace_on_save: bool,
     pub(crate) edit_version: u64,
+    /// Offset added to the buffer revision so `edit_version()` stays monotonic across
+    /// `reload_from_disk_if_clean`, which swaps in a freshly opened buffer.
+    revision_base: u64,
     pub(crate) theme: Theme,
     pub(crate) error_lens_enabled: bool,
     inline_completions: Vec<lsp_client::CompletionItem>,
@@ -220,6 +223,7 @@ impl EditorView {
             insert_spaces: true,
             trim_trailing_whitespace_on_save: false,
             edit_version: 0,
+            revision_base: 0,
             theme: Theme::dark_plus(),
             error_lens_enabled: true,
             inline_completions: Vec::new(),
@@ -277,6 +281,7 @@ impl EditorView {
             insert_spaces: true,
             trim_trailing_whitespace_on_save: false,
             edit_version: 0,
+            revision_base: 0,
             theme: Theme::dark_plus(),
             error_lens_enabled: false,
             inline_completions: Vec::new(),
@@ -475,7 +480,44 @@ impl EditorView {
     }
 
     pub fn edit_version(&self) -> u64 {
-        self.buffer.revision()
+        self.revision_base.wrapping_add(self.buffer.revision())
+    }
+
+    /// Number of lines in the buffer.
+    pub fn line_count(&self) -> usize {
+        self.buffer.line_count()
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// Re-reads the backing file from disk when the buffer has no unsaved edits.
+    /// Returns `true` when the buffer was replaced. Dirty buffers, buffers without a
+    /// file path, and files that can no longer be opened are left untouched.
+    pub fn reload_from_disk_if_clean(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.buffer.is_dirty() {
+            return false;
+        }
+        let Some(path) = self.file_path.clone() else {
+            return false;
+        };
+        if !path.is_file() {
+            return false;
+        }
+        let Ok(buffer) = Buffer::from_file(&path) else {
+            return false;
+        };
+        // A fresh buffer restarts its revision counter; keep the reported version increasing so
+        // remote clients holding an older `base_version` see a conflict instead of a false match.
+        self.revision_base = self.edit_version().wrapping_add(1);
+        self.buffer = buffer;
+        self.selections.clamp(&self.buffer);
+        // The buffer revision restarted, so force the live git markers to be recomputed.
+        self.git_markers_revision = u64::MAX;
+        self.sync_live_git_markers(cx);
+        cx.notify();
+        true
     }
 
     /// Replaces the entire buffer text (used by async formatters) while clamping
