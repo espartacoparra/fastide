@@ -40,10 +40,25 @@ fn main() {
         .filter(|b| !b.is_empty() && b != "HEAD")
         .unwrap_or_else(|| "main".to_string());
 
+    println!("cargo:rerun-if-env-changed=FASTIDE_RELEASE_TAG");
+    println!("cargo:rerun-if-env-changed=FASTIDE_RELEASE_REPO");
+    let pkg_version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".to_string());
+    let release_tag = std::env::var("FASTIDE_RELEASE_TAG")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| git_stdout(&repo_dir, &["describe", "--tags", "--exact-match", "HEAD"]))
+        .unwrap_or_else(|| format!("v{pkg_version}"));
+    let release_repo = std::env::var("FASTIDE_RELEASE_REPO")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "espartacoparra/fastide".to_string());
+
     println!("cargo:rustc-env=FASTIDE_REPO_DIR={}", repo_dir.display());
     println!("cargo:rustc-env=FASTIDE_GIT_COMMIT={git_commit}");
     println!("cargo:rustc-env=FASTIDE_GIT_BRANCH={git_branch}");
     println!("cargo:rustc-env=FASTIDE_BUILD_PROFILE={profile}");
+    println!("cargo:rustc-env=FASTIDE_RELEASE_TAG={release_tag}");
+    println!("cargo:rustc-env=FASTIDE_RELEASE_REPO={release_repo}");
 }
 
 fn normalize_path(path: &Path) -> PathBuf {

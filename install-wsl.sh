@@ -2,16 +2,19 @@
 set -euo pipefail
 
 # fastIde installer for WSL2 / WSLg (Arch, Ubuntu/Debian, Fedora)
-# Installs all required GPUI build/runtime dependencies (fontconfig, xkbcommon,
-# xcb, wayland, Vulkan D3D12/Mesa drivers, and system fonts), builds fastIde,
-# and installs a WSLg-aware launcher that forces X11 (XWayland) so Windows
-# provides native titlebar, drag, resize, and close controls.
+# Installs required GPUI runtime dependencies (fontconfig, xkbcommon, xcb,
+# wayland, Vulkan D3D12/Mesa drivers, and system fonts), downloads the
+# precompiled fastIde release (no Rust/Cargo required), and installs a
+# WSLg-aware launcher that forces X11 (XWayland) so Windows provides native
+# titlebar, drag, resize, and close controls.
 #
 # Usage:
-#   ./install-wsl.sh              # Install deps, build release, and install
-#   ./install-wsl.sh --debug      # Faster debug build
-#   ./install-wsl.sh --skip-deps  # Skip distro package installation
-#   ./install-wsl.sh --skip-build # Skip cargo build (use existing binary)
+#   ./install-wsl.sh                    # Install runtime deps + latest precompiled release
+#   ./install-wsl.sh --version v0.1.0   # Install a specific release tag
+#   ./install-wsl.sh --skip-deps        # Skip distro package installation
+#   ./install-wsl.sh --from-source      # Install build deps and compile locally with Cargo
+#   ./install-wsl.sh --debug            # Faster debug build (implies --from-source)
+#   ./install-wsl.sh --skip-build       # Skip cargo build (implies --from-source)
 #   PREFIX=/usr/local ./install-wsl.sh
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -19,23 +22,45 @@ PREFIX="${PREFIX:-$HOME/.local}"
 BIN_DIR="$PREFIX/bin"
 
 SKIP_DEPS=0
+FROM_SOURCE=0
 INSTALL_ARGS=()
 
-for arg in "$@"; do
-    case "$arg" in
-        --debug|--release|--skip-build)
-            INSTALL_ARGS+=("$arg")
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --version)
+            if [ $# -lt 2 ]; then
+                echo "Error: --version requires a release tag (e.g. v0.1.0)" >&2
+                exit 1
+            fi
+            INSTALL_ARGS+=("$1" "$2")
+            shift 2
+            ;;
+        --version=*)
+            INSTALL_ARGS+=("$1")
+            shift
+            ;;
+        --from-source|--debug|--skip-build)
+            FROM_SOURCE=1
+            INSTALL_ARGS+=("$1")
+            shift
+            ;;
+        --release)
+            INSTALL_ARGS+=("$1")
+            shift
             ;;
         --skip-deps)
             SKIP_DEPS=1
+            shift
             ;;
         -h|--help)
-            echo "Usage: ./install-wsl.sh [--release | --debug] [--skip-deps] [--skip-build]"
-            echo "Environment: PREFIX (default: \$HOME/.local)"
+            echo "Usage: ./install-wsl.sh [--version <tag>] [--skip-deps] [--from-source [--release | --debug] [--skip-build]]"
+            echo "Environment:"
+            echo "  PREFIX        Install prefix (default: \$HOME/.local)"
+            echo "  FASTIDE_REPO  GitHub repository (default: espartacoparra/fastide)"
             exit 0
             ;;
         *)
-            echo "Unknown option: $arg" >&2
+            echo "Unknown option: $1" >&2
             exit 1
             ;;
     esac
@@ -95,55 +120,91 @@ install_wsl_deps() {
     case "$DISTRO_FAMILY" in
         arch)
             echo "==> Installing Arch Linux WSL/GPUI dependencies via pacman..."
-            $sudo_cmd pacman -S --needed --noconfirm \
-                base-devel \
-                pkgconf \
-                fontconfig \
-                libxkbcommon \
-                libxkbcommon-x11 \
-                libxcb \
-                wayland \
-                vulkan-icd-loader \
-                vulkan-dzn \
-                vulkan-mesa-layers \
-                vulkan-tools \
-                ttf-dejavu \
+            local pkgs=(
+                curl
+                tar
+                fontconfig
+                libxkbcommon
+                libxkbcommon-x11
+                libxcb
+                wayland
+                vulkan-icd-loader
+                vulkan-dzn
+                vulkan-mesa-layers
+                vulkan-tools
+                ttf-dejavu
                 noto-fonts
+            )
+            if [ "$FROM_SOURCE" -eq 1 ]; then
+                pkgs+=(base-devel pkgconf)
+            fi
+            $sudo_cmd pacman -S --needed --noconfirm "${pkgs[@]}"
             ;;
         ubuntu)
             echo "==> Installing Ubuntu/Debian WSL/GPUI dependencies via apt..."
             $sudo_cmd apt-get update
-            $sudo_cmd apt-get install -y \
-                build-essential \
-                pkg-config \
-                libfontconfig1-dev \
-                libxkbcommon-dev \
-                libxkbcommon-x11-dev \
-                libxcb1-dev \
-                libxcb-shape0-dev \
-                libxcb-xfixes0-dev \
-                libwayland-dev \
-                libvulkan-dev \
-                mesa-vulkan-drivers \
-                vulkan-tools \
-                fonts-dejavu \
+            local pkgs=(
+                curl
+                tar
+                ca-certificates
+                libfontconfig1
+                libxkbcommon0
+                libxkbcommon-x11-0
+                libxcb1
+                libxcb-shape0
+                libxcb-xfixes0
+                libwayland-client0
+                libvulkan1
+                mesa-vulkan-drivers
+                vulkan-tools
+                fonts-dejavu
                 fonts-noto
+            )
+            if [ "$FROM_SOURCE" -eq 1 ]; then
+                pkgs+=(
+                    build-essential
+                    pkg-config
+                    libfontconfig1-dev
+                    libxkbcommon-dev
+                    libxkbcommon-x11-dev
+                    libxcb1-dev
+                    libxcb-shape0-dev
+                    libxcb-xfixes0-dev
+                    libwayland-dev
+                    libvulkan-dev
+                )
+            fi
+            $sudo_cmd apt-get install -y "${pkgs[@]}"
             ;;
         fedora)
             echo "==> Installing Fedora WSL/GPUI dependencies via dnf..."
-            $sudo_cmd dnf install -y \
-                gcc \
-                pkgconf-pkg-config \
-                fontconfig-devel \
-                libxkbcommon-devel \
-                libxkbcommon-x11-devel \
-                libxcb-devel \
-                wayland-devel \
-                vulkan-loader-devel \
-                mesa-vulkan-drivers \
-                vulkan-tools \
-                dejavu-sans-fonts \
+            local pkgs=(
+                curl
+                tar
+                fontconfig
+                libxkbcommon
+                libxkbcommon-x11
+                libxcb
+                wayland
+                vulkan-loader
+                mesa-vulkan-drivers
+                vulkan-tools
+                dejavu-sans-fonts
                 dejavu-sans-mono-fonts
+            )
+            if [ "$FROM_SOURCE" -eq 1 ]; then
+                pkgs+=(
+                    gcc
+                    pkgconf-pkg-config
+                    fontconfig-devel
+                    libxkbcommon-devel
+                    libxkbcommon-x11-devel
+                    libxcb-devel
+                    wayland-devel
+                    vulkan-loader-devel
+                )
+            fi
+            $sudo_cmd dnf install -y "${pkgs[@]}"
             ;;
         *)
             echo "Warning: unsupported distribution '$DISTRO_NAME'. Install fontconfig," >&2
@@ -161,7 +222,7 @@ if [ "$SKIP_DEPS" -eq 0 ]; then
     install_wsl_deps
 fi
 
-echo "==> Running Linux build & install..."
+echo "==> Running Linux install..."
 PREFIX="$PREFIX" bash "$SCRIPT_DIR/install.sh" "${INSTALL_ARGS[@]}"
 
 # Wrap the installed binary so WSLg always uses X11 (XWayland) with native

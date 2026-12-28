@@ -147,8 +147,9 @@ pub struct EditorView {
     pub(crate) find_regex: bool,
     pub(crate) focus_handle: FocusHandle,
     pub(crate) scroll_y: Pixels,
-    scroll_target_y: Pixels,
-    scroll_animating: bool,
+    pub(crate) scroll_target_y: Pixels,
+    pub(crate) scroll_animating: bool,
+    scroll_rev: u64,
     pub(crate) scroll_x: Pixels,
     pub(crate) marked_range: Option<Range<usize>>,
     pub(crate) last_layout: Option<EditorLayout>,
@@ -213,6 +214,7 @@ impl EditorView {
             scroll_y: px(0.0),
             scroll_target_y: px(0.0),
             scroll_animating: false,
+            scroll_rev: 0,
             scroll_x: px(0.0),
             marked_range: None,
             last_layout: None,
@@ -271,6 +273,7 @@ impl EditorView {
             scroll_y: px(0.0),
             scroll_target_y: px(0.0),
             scroll_animating: false,
+            scroll_rev: 0,
             scroll_x: px(0.0),
             marked_range: None,
             last_layout: None,
@@ -298,7 +301,13 @@ impl EditorView {
         self.scroll_y
     }
 
-    pub fn sync_scroll_y(&mut self, y: Pixels, cx: &mut Context<Self>) {
+    pub fn scroll_rev(&self) -> u64 {
+        self.scroll_rev
+    }
+
+    /// Applies an external synchronized scroll offset (e.g. from the paired diff pane)
+    /// without bumping `scroll_rev`, preventing clamp-induced feedback loops.
+    pub fn sync_scroll_y(&mut self, y: Pixels, cx: &mut Context<Self>) -> Pixels {
         let clamped = if let Some(layout) = &self.last_layout {
             self.clamp_scroll_value(y, layout.bounds.size.height)
         } else {
@@ -310,20 +319,26 @@ impl EditorView {
             self.scroll_animating = false;
             cx.notify();
         }
+        self.scroll_y
     }
 
     /// Positions the viewport so 0-based `line` is visible near the top, keeping a few
-    /// lines of context above it. Used when opening a diff at its first changed line.
+    /// lines of context above it, and moves the cursor to `line` so keyboard navigation
+    /// continues from the diff location instead of jumping back to line 0.
     pub fn scroll_to_line(&mut self, line: usize, cx: &mut Context<Self>) {
         const CONTEXT_LINES: usize = 3;
         let line_h = LINE_HEIGHT_PX * self.font_scale;
-        let target_line = line.saturating_sub(CONTEXT_LINES);
+        let clamped_line = line.min(self.buffer.line_count().saturating_sub(1));
+        let target_line = clamped_line.saturating_sub(CONTEXT_LINES);
         let target = px((TOP_PADDING_PX + line_h * target_line as f32).max(0.0));
         let clamped = if let Some(layout) = &self.last_layout {
             self.clamp_scroll_value(target, layout.bounds.size.height)
         } else {
             target
         };
+        let offset = self.buffer.offset_at_line_col(clamped_line, 0);
+        self.marked_range = None;
+        self.selections.set_cursor(offset);
         self.scroll_y = clamped;
         self.scroll_target_y = clamped;
         self.scroll_animating = false;
@@ -450,6 +465,9 @@ impl EditorView {
         let frac = ((desired_top - f32::from(bounds.origin.y)) / travel).clamp(0.0, 1.0);
         let max_scroll = f32::from(content_height - bounds.size.height).max(0.0);
         let next_y = px(max_scroll * frac);
+        if (f32::from(self.scroll_y) - f32::from(next_y)).abs() > 0.5 {
+            self.scroll_rev = self.scroll_rev.wrapping_add(1);
+        }
         self.scroll_y = next_y;
         self.scroll_target_y = next_y;
         self.scroll_animating = false;
@@ -1466,6 +1484,8 @@ impl EditorView {
         let line_h = LINE_HEIGHT_PX * self.font_scale;
         let base = if self.scroll_animating {
             self.scroll_target_y
+        } else if let Some(layout) = &self.last_layout {
+            self.clamped_scroll_y(layout.bounds.size.height)
         } else {
             self.scroll_y
         };
@@ -1601,11 +1621,15 @@ impl EditorView {
                             f32::from(ed.scroll_y),
                             f32::from(ed.scroll_target_y),
                         );
+                        let prev_y = ed.scroll_y;
                         ed.scroll_y = px(next);
                         if let Some(layout) = &ed.last_layout {
                             ed.scroll_y = ed.clamped_scroll_y(layout.bounds.size.height);
                         } else {
                             ed.scroll_y = ed.scroll_y.max(px(0.0));
+                        }
+                        if (f32::from(ed.scroll_y) - f32::from(prev_y)).abs() > 0.5 {
+                            ed.scroll_rev = ed.scroll_rev.wrapping_add(1);
                         }
                         if done {
                             ed.scroll_animating = false;
@@ -1672,7 +1696,11 @@ impl EditorView {
             }
             None => compute_cursor_scroll_y(current, primary_line, line_h, viewport_h, content_h),
         };
-        self.scroll_y = self.clamp_scroll_value(px(next), viewport_height);
+        let next_clamped = self.clamp_scroll_value(px(next), viewport_height);
+        if (f32::from(self.scroll_y) - f32::from(next_clamped)).abs() > 0.5 {
+            self.scroll_rev = self.scroll_rev.wrapping_add(1);
+        }
+        self.scroll_y = next_clamped;
         self.scroll_target_y = self.scroll_y;
         self.scroll_animating = false;
     }
@@ -2292,6 +2320,10 @@ impl EditorView {
                 let dx = px(dx_lines * 24.0);
                 let base_y = if self.scroll_animating {
                     self.scroll_target_y
+                } else if let Some(layout) = &self.last_layout {
+                    let clamped = self.clamped_scroll_y(layout.bounds.size.height);
+                    self.scroll_y = clamped;
+                    clamped
                 } else {
                     self.scroll_y
                 };
@@ -2314,7 +2346,12 @@ impl EditorView {
                 let shift_horizontal = event.modifiers.shift && pixels.x == px(0.0);
                 let dx = if shift_horizontal { pixels.y } else { pixels.x };
                 let dy = if shift_horizontal { px(0.0) } else { pixels.y };
-                self.scroll_y -= dy;
+                let prev_y = if let Some(layout) = &self.last_layout {
+                    self.clamped_scroll_y(layout.bounds.size.height)
+                } else {
+                    self.scroll_y.max(px(0.0))
+                };
+                self.scroll_y = prev_y - dy;
                 self.scroll_x = self.clamp_scroll_x(self.scroll_x - dx);
                 if let Some(layout) = &self.last_layout {
                     self.scroll_y = self.clamped_scroll_y(layout.bounds.size.height);
@@ -2322,6 +2359,9 @@ impl EditorView {
                     self.scroll_y = self.scroll_y.max(px(0.0));
                 }
                 self.scroll_target_y = self.scroll_y;
+                if (f32::from(self.scroll_y) - f32::from(prev_y)).abs() > 0.5 {
+                    self.scroll_rev = self.scroll_rev.wrapping_add(1);
+                }
                 cx.notify();
             }
         }
@@ -3172,5 +3212,23 @@ mod tests {
         let (next, done) = step_smooth_scroll(100.0, target);
         assert!(done);
         assert_eq!(next, shrunk_max);
+    }
+
+    #[test]
+    fn cursor_scroll_from_diff_line_does_not_jump_to_top() {
+        let line_h = LINE_HEIGHT_PX;
+        let viewport_h = line_h * 25.0;
+        let content_h = TOP_PADDING_PX * 2.0 + line_h * 300.0;
+        let diff_line = 180usize;
+        let initial_scroll = TOP_PADDING_PX + line_h * (diff_line.saturating_sub(3)) as f32;
+
+        // Moving down one line from the diff line keeps the viewport near the diff,
+        // never jumping back to line 0.
+        let after_down =
+            compute_cursor_scroll_y(initial_scroll, diff_line + 1, line_h, viewport_h, content_h);
+        assert!(
+            (after_down - initial_scroll).abs() <= line_h + 0.1,
+            "expected scroll near {initial_scroll}, got {after_down}"
+        );
     }
 }

@@ -680,6 +680,17 @@ impl Workbench {
     /// Row click / agent tab: selects the agent and shows its terminal.
     pub(super) fn focus_agent(&mut self, agent_id: u64, window: &mut Window, cx: &mut Context<Self>) {
         self.agent_manager.select_agent(agent_id);
+        if let Some(ws) = self.agent_manager.active_workspace() {
+            if let Some(pos) = self
+                .agent_manager
+                .workspace_agents(ws.id)
+                .iter()
+                .position(|a| a.id == agent_id)
+            {
+                // Offset by 1 for the leading workspace label chip in `agent-tabs-strip`.
+                self.agent_tabs_scroll.scroll_to_item(pos + 1);
+            }
+        }
         self.save_session(cx);
         match self.agent_terminals.get(&agent_id).copied() {
             Some(slot) if slot < self.terminals.len() => {
@@ -906,6 +917,17 @@ impl Workbench {
             .flex()
             .items_center()
             .overflow_x_scroll()
+            .track_scroll(&self.agent_tabs_scroll)
+            .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _w, cx| {
+                let delta = event.delta.pixel_delta(px(20.0));
+                let step = if f32::from(delta.x).abs() > 0.1 {
+                    f32::from(delta.x)
+                } else {
+                    f32::from(delta.y)
+                };
+                super::scroll_strip_x(&this.agent_tabs_scroll, step);
+                cx.notify();
+            }))
             .child(
                 div()
                     .h_full()
@@ -996,27 +1018,7 @@ impl Workbench {
             strip = strip.child(tab);
         }
 
-        strip = strip.child(
-            div()
-                .id("agent-tab-new")
-                .h_full()
-                .flex_shrink_0()
-                .px(px(10.0))
-                .flex()
-                .items_center()
-                .cursor(CursorStyle::PointingHand)
-                .text_color(tokens.fg_secondary)
-                .hover(|s| s.bg(tokens.hover_bg).text_color(tokens.fg_primary))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _e, w, cx| {
-                        this.begin_agent_launch(AgentHarness::Shell, w, cx)
-                    }),
-                )
-                .child(icons::icon(icons::ADD, 12.0)),
-        );
-
-        div()
+        let mut bar = div()
             .h(px(TABS_BAR_HEIGHT))
             .w_full()
             .flex_shrink_0()
@@ -1026,7 +1028,75 @@ impl Workbench {
             .border_b_1()
             .border_color(tokens.border_subtle)
             .overflow_hidden()
-            .child(strip)
+            .child(strip);
+
+        if agents.len() > 1 {
+            bar = bar
+                .child(
+                    div()
+                        .id("agent-tabs-scroll-left")
+                        .h_full()
+                        .flex_shrink_0()
+                        .px(px(6.0))
+                        .flex()
+                        .items_center()
+                        .cursor(CursorStyle::PointingHand)
+                        .border_l_1()
+                        .border_color(tokens.border_subtle)
+                        .text_color(tokens.fg_secondary)
+                        .hover(move |s| s.text_color(tokens.fg_primary))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _e, _w, cx| {
+                                super::scroll_strip_x(&this.agent_tabs_scroll, 180.0);
+                                cx.notify();
+                            }),
+                        )
+                        .child(icons::icon(icons::CHEVRON_LEFT, 11.0)),
+                )
+                .child(
+                    div()
+                        .id("agent-tabs-scroll-right")
+                        .h_full()
+                        .flex_shrink_0()
+                        .px(px(6.0))
+                        .flex()
+                        .items_center()
+                        .cursor(CursorStyle::PointingHand)
+                        .text_color(tokens.fg_secondary)
+                        .hover(move |s| s.text_color(tokens.fg_primary))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _e, _w, cx| {
+                                super::scroll_strip_x(&this.agent_tabs_scroll, -180.0);
+                                cx.notify();
+                            }),
+                        )
+                        .child(icons::icon(icons::CHEVRON_RIGHT, 11.0)),
+                );
+        }
+
+        bar.child(
+            div()
+                .id("agent-tab-new")
+                .h_full()
+                .flex_shrink_0()
+                .px(px(10.0))
+                .flex()
+                .items_center()
+                .cursor(CursorStyle::PointingHand)
+                .border_l_1()
+                .border_color(tokens.border_subtle)
+                .text_color(tokens.fg_secondary)
+                .hover(|s| s.bg(tokens.hover_bg).text_color(tokens.fg_primary))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _e, w, cx| {
+                        this.begin_agent_launch(AgentHarness::Shell, w, cx)
+                    }),
+                )
+                .child(icons::icon(icons::ADD, 12.0)),
+        )
     }
 
     /// Left sidebar for `LeftPanel::Agents`: header, workspaces, quick launch, blocked jump,

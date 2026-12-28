@@ -6194,6 +6194,8 @@ impl TuiApp {
         }
         let info = BuildInfo {
             repo_dir: PathBuf::from(env!("FASTIDE_REPO_DIR")),
+            release_repo: env!("FASTIDE_RELEASE_REPO").to_string(),
+            release_tag: env!("FASTIDE_RELEASE_TAG").to_string(),
             built_commit: env!("FASTIDE_GIT_COMMIT").to_string(),
             branch: env!("FASTIDE_GIT_BRANCH").to_string(),
             is_debug: env!("FASTIDE_BUILD_PROFILE") == "debug",
@@ -7774,15 +7776,13 @@ mod update_tests {
 
     fn sample_update() -> UpdateInfo {
         UpdateInfo {
-            repo_dir: PathBuf::from("/nonexistent/fastide"),
-            branch: "main".to_string(),
-            fetch_source: "origin".to_string(),
-            remote_branch: "main".to_string(),
-            current_commit: "1111111aaaa".to_string(),
-            remote_commit: "2222222bbbb".to_string(),
-            commits_behind: 2,
+            release_repo: "espartacoparra/fastide".to_string(),
+            current_tag: "v0.1.0-build.1".to_string(),
+            latest_tag: "v0.1.0-build.2".to_string(),
+            asset_name: "fastide-linux-x86_64.tar.gz".to_string(),
+            asset_url: "https://github.com/espartacoparra/fastide/releases/download/v0.1.0-build.2/fastide-linux-x86_64.tar.gz".to_string(),
+            checksums_url: Some("https://github.com/espartacoparra/fastide/releases/download/v0.1.0-build.2/SHA256SUMS.txt".to_string()),
             summary: Some("Fix bug".to_string()),
-            is_debug: false,
             package_name: "fastide-tui".to_string(),
             bin_name: "fastide-tui".to_string(),
         }
@@ -7881,7 +7881,10 @@ mod update_tests {
                 buf.content()[idx].symbol()
             })
             .collect();
-        assert!(row.contains("Update (2)"), "button row was {row:?}");
+        assert!(
+            row.contains("Update v0.1.0-build.2"),
+            "button row was {row:?}"
+        );
 
         app.update_status = UpdateStatus::UpToDate;
         terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();

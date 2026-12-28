@@ -6,12 +6,12 @@ use std::panic::Location;
 use std::rc::Rc;
 
 use gpui::{
-    div, fill, point, px, rgb, size, AnyElement, App, Bounds, ContentMask, Context, CursorStyle,
-    Div, Element, ElementId, FontStyle, FontWeight, GlobalElementId, Hsla, InspectorElementId,
-    InteractiveElement, IntoElement, KeyDownEvent, LayoutId, Modifiers, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, ScrollDelta,
-    ScrollEvent, ShapedLine, SharedString, Style, Styled, TextAlign, TextRun, UnderlineStyle,
-    Window,
+    div, fill, point, prelude::FluentBuilder, px, rgb, size, AnyElement, App, Bounds, ContentMask,
+    Context, CursorStyle, Div, Element, ElementId, FontStyle, FontWeight, GlobalElementId, Hsla,
+    InspectorElementId, InteractiveElement, IntoElement, KeyDownEvent, LayoutId, Modifiers,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point,
+    ScrollDelta, ScrollEvent, ShapedLine, SharedString, StatefulInteractiveElement, Style, Styled,
+    TextAlign, TextRun, UnderlineStyle, Window,
 };
 use terminal::{
     MouseButtonCode, MouseEventKind, MouseModifiers, TermScreen, TerminalSelection, TerminalSession,
@@ -1377,13 +1377,35 @@ impl Workbench {
             active_ws.as_ref().map(|(id, _)| *id),
             self.terminals.len(),
         );
+        let visible_count = visible_slots.len();
         let workspace_badge = active_ws.map(|(_, name)| name);
 
-        let mut tabs = div().flex().items_center().gap(px(2.0));
+        let mut tabs = div()
+            .id("terminal-tabs-strip")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .overflow_x_scroll()
+            .track_scroll(&self.terminal_tabs_scroll)
+            .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _w, cx| {
+                let delta = event.delta.pixel_delta(px(20.0));
+                let step = if f32::from(delta.x).abs() > 0.1 {
+                    f32::from(delta.x)
+                } else {
+                    f32::from(delta.y)
+                };
+                super::scroll_strip_x(&this.terminal_tabs_scroll, step);
+                cx.notify();
+            }));
+        let badge_offset = usize::from(workspace_badge.is_some());
         if let Some(name) = &workspace_badge {
             tabs = tabs.child(
                 div()
                     .h(px(22.0))
+                    .flex_shrink_0()
                     .px(px(6.0))
                     .mr(px(4.0))
                     .flex()
@@ -1396,11 +1418,12 @@ impl Workbench {
                     .child(truncate_middle(name, 24)),
             );
         }
-        for idx in visible_slots {
+        for (pos, idx) in visible_slots.into_iter().enumerate() {
             let Some(term) = self.terminals.get(idx) else {
                 continue;
             };
             let active = idx == self.active_terminal;
+            let tab_item_idx = pos + badge_offset;
             let tab_label = terminal_tab_label(
                 idx,
                 term.title(),
@@ -1410,6 +1433,7 @@ impl Workbench {
             let mut tab = div()
                 .id(("term-tab", idx))
                 .h(px(22.0))
+                .flex_shrink_0()
                 .px(px(8.0))
                 .flex()
                 .items_center()
@@ -1433,6 +1457,7 @@ impl Workbench {
                     MouseButton::Left,
                     cx.listener(move |this, _e, w, cx| {
                         this.active_terminal = idx;
+                        this.terminal_tabs_scroll.scroll_to_item(tab_item_idx);
                         this.focus_terminal(w, cx);
                     }),
                 );
@@ -1589,11 +1614,16 @@ impl Workbench {
                     .border_color(tokens.border_subtle)
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
                             .flex()
                             .items_center()
                             .gap(px(12.0))
+                            .overflow_hidden()
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .flex()
                                     .items_center()
                                     .gap(px(5.0))
@@ -1610,9 +1640,58 @@ impl Workbench {
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .gap(px(2.0))
+                            .when(visible_count > 1, |row| {
+                                row.child(
+                                    div()
+                                        .id("terminal-tabs-scroll-left")
+                                        .h(px(22.0))
+                                        .px(px(5.0))
+                                        .flex()
+                                        .items_center()
+                                        .rounded(px(metrics.control_radius))
+                                        .cursor(CursorStyle::PointingHand)
+                                        .text_color(tokens.fg_secondary)
+                                        .hover(|s| s.bg(tokens.hover_bg).text_color(tokens.fg_primary))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _e, _w, cx| {
+                                                super::scroll_strip_x(
+                                                    &this.terminal_tabs_scroll,
+                                                    180.0,
+                                                );
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(icons::icon(icons::CHEVRON_LEFT, 11.0)),
+                                )
+                                .child(
+                                    div()
+                                        .id("terminal-tabs-scroll-right")
+                                        .h(px(22.0))
+                                        .px(px(5.0))
+                                        .flex()
+                                        .items_center()
+                                        .rounded(px(metrics.control_radius))
+                                        .cursor(CursorStyle::PointingHand)
+                                        .text_color(tokens.fg_secondary)
+                                        .hover(|s| s.bg(tokens.hover_bg).text_color(tokens.fg_primary))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _e, _w, cx| {
+                                                super::scroll_strip_x(
+                                                    &this.terminal_tabs_scroll,
+                                                    -180.0,
+                                                );
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(icons::icon(icons::CHEVRON_RIGHT, 11.0)),
+                                )
+                            })
                             .child(header_button("terminal-new", icons::ADD).on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _e, w, cx| this.open_terminal_from_header(w, cx)),

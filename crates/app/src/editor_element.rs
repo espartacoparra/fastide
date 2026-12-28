@@ -617,8 +617,15 @@ impl Element for EditorElement {
         window.set_cursor_style(CursorStyle::IBeam, &prepaint.hitbox);
 
         let layout_snapshot = prepaint.layout.clone();
+        let clamped_scroll_y = prepaint.scroll_y;
         self.editor.update(cx, |view, _| {
             view.last_layout = Some(layout_snapshot);
+            if !view.scroll_animating
+                && (f32::from(view.scroll_y) - f32::from(clamped_scroll_y)).abs() > 0.5
+            {
+                view.scroll_y = clamped_scroll_y;
+                view.scroll_target_y = clamped_scroll_y;
+            }
         });
 
         let (theme, diff_line_kinds) = {

@@ -529,6 +529,8 @@ pub struct Workbench {
     tabs: Vec<Entity<EditorView>>,
     active_tab: usize,
     tabs_scroll: gpui::ScrollHandle,
+    terminal_tabs_scroll: gpui::ScrollHandle,
+    agent_tabs_scroll: gpui::ScrollHandle,
     split_editor: Option<Entity<EditorView>>,
     closed_tabs: Vec<PathBuf>,
     zen_restore: Option<(bool, bool, bool)>,
@@ -1018,6 +1020,8 @@ impl Workbench {
             tabs,
             active_tab: restored_active,
             tabs_scroll: gpui::ScrollHandle::new(),
+            terminal_tabs_scroll: gpui::ScrollHandle::new(),
+            agent_tabs_scroll: gpui::ScrollHandle::new(),
             split_editor: None,
             closed_tabs: Vec::new(),
             zen_restore: None,
@@ -5144,9 +5148,7 @@ impl Workbench {
                 } else {
                     f32::from(delta.y)
                 };
-                let cur = this.tabs_scroll.offset();
-                let next_x = (f32::from(cur.x) + step).min(0.0);
-                this.tabs_scroll.set_offset(gpui::point(px(next_x), cur.y));
+                scroll_strip_x(&this.tabs_scroll, step);
                 cx.notify();
             }));
 
@@ -5337,9 +5339,7 @@ impl Workbench {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _e, _w, cx| {
-                                let cur = this.tabs_scroll.offset();
-                                let next_x = (f32::from(cur.x) + 180.0).min(0.0);
-                                this.tabs_scroll.set_offset(gpui::point(px(next_x), cur.y));
+                                scroll_strip_x(&this.tabs_scroll, 180.0);
                                 cx.notify();
                             }),
                         )
@@ -5359,9 +5359,7 @@ impl Workbench {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _e, _w, cx| {
-                                let cur = this.tabs_scroll.offset();
-                                let next_x = f32::from(cur.x) - 180.0;
-                                this.tabs_scroll.set_offset(gpui::point(px(next_x), cur.y));
+                                scroll_strip_x(&this.tabs_scroll, -180.0);
                                 cx.notify();
                             }),
                         )
@@ -7889,6 +7887,24 @@ fn reconcile_discovered_git_repos(
     next
 }
 
+/// Clamps a horizontal strip scroll offset between `-max_offset_x` and `0.0`.
+pub(super) fn clamp_horizontal_scroll_offset(
+    current_x: f32,
+    step: f32,
+    max_offset_x: f32,
+) -> f32 {
+    let min_x = -max_offset_x.max(0.0);
+    (current_x + step).clamp(min_x, 0.0)
+}
+
+/// Applies a horizontal scroll step to a `ScrollHandle`, clamping within content bounds.
+pub(super) fn scroll_strip_x(handle: &gpui::ScrollHandle, step: f32) {
+    let cur = handle.offset();
+    let max_x = f32::from(handle.max_offset().x);
+    let next_x = clamp_horizontal_scroll_offset(f32::from(cur.x), step, max_x);
+    handle.set_offset(gpui::point(px(next_x), cur.y));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8128,5 +8144,13 @@ mod tests {
         let angular = tab_look(TabStyle::Angular, true, &tokens, 0.0);
         assert_eq!(angular.side_border, Some(tokens.border_subtle));
         assert_eq!(angular.top_accent, Some(tokens.accent));
+    }
+
+    #[test]
+    fn horizontal_scroll_offset_clamps_to_content_bounds() {
+        assert_eq!(clamp_horizontal_scroll_offset(0.0, 100.0, 400.0), 0.0);
+        assert_eq!(clamp_horizontal_scroll_offset(0.0, -180.0, 400.0), -180.0);
+        assert_eq!(clamp_horizontal_scroll_offset(-300.0, -180.0, 400.0), -400.0);
+        assert_eq!(clamp_horizontal_scroll_offset(0.0, -180.0, 0.0), 0.0);
     }
 }

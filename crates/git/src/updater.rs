@@ -1,19 +1,22 @@
-//! Self-update checks against the local fastIde Git repository and external
-//! rebuild/relaunch helpers for Linux, WSL, and Windows.
+//! Self-update checks against GitHub Releases and external precompiled
+//! binary download/replace/relaunch helpers for Linux, WSL, and Windows.
 //!
 //! Shared by both the GPUI desktop app (`fastide`) and the terminal app
-//! (`fastide-tui`). All Git checks run off the UI thread, suppress interactive
-//! prompts (`GIT_TERMINAL_PROMPT=0`), suppress console windows on Windows
-//! (`CREATE_NO_WINDOW`), and fall back from SSH remotes to public HTTPS URLs
-//! when SSH authentication is unavailable.
+//! (`fastide-tui`). Users never need Rust, Cargo, or a local Git checkout to
+//! check for or install updates. All network and process calls run off the UI
+//! thread and suppress console windows on Windows (`CREATE_NO_WINDOW`).
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+pub const DEFAULT_RELEASE_REPO: &str = "espartacoparra/fastide";
 
 /// Compile-time metadata embedded by each binary crate's `build.rs`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuildInfo {
     pub repo_dir: PathBuf,
+    pub release_repo: String,
+    pub release_tag: String,
     pub built_commit: String,
     pub branch: String,
     pub is_debug: bool,
@@ -21,18 +24,16 @@ pub struct BuildInfo {
     pub bin_name: String,
 }
 
-/// Details about an available update in the fastIde repository.
+/// Details about a newer precompiled release available on GitHub Releases.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateInfo {
-    pub repo_dir: PathBuf,
-    pub branch: String,
-    pub fetch_source: String,
-    pub remote_branch: String,
-    pub current_commit: String,
-    pub remote_commit: String,
-    pub commits_behind: usize,
+    pub release_repo: String,
+    pub current_tag: String,
+    pub latest_tag: String,
+    pub asset_name: String,
+    pub asset_url: String,
+    pub checksums_url: Option<String>,
     pub summary: Option<String>,
-    pub is_debug: bool,
     pub package_name: String,
     pub bin_name: String,
 }
@@ -40,8 +41,8 @@ pub struct UpdateInfo {
 impl UpdateInfo {
     /// Short label for the UI update button.
     pub fn button_label(&self) -> String {
-        if self.commits_behind > 0 {
-            format!("Update ({})", self.commits_behind)
+        if !self.latest_tag.is_empty() {
+            format!("Update {}", self.latest_tag)
         } else {
             "Update".to_string()
         }
@@ -49,28 +50,20 @@ impl UpdateInfo {
 
     /// Human-readable status notice describing the available update.
     pub fn notice_message(&self) -> String {
-        let short_remote = short_sha(&self.remote_commit);
-        let count = if self.commits_behind == 1 {
-            "1 new commit".to_string()
-        } else if self.commits_behind > 1 {
-            format!("{} new commits", self.commits_behind)
-        } else {
-            "new changes".to_string()
-        };
         match &self.summary {
-            Some(subject) if !subject.is_empty() => format!(
-                "Update available ({count} on {}, {short_remote}): {subject}",
-                self.branch
-            ),
-            _ => format!(
-                "Update available ({count} on {}, {short_remote})",
-                self.branch
-            ),
+            Some(title)
+                if !title.is_empty()
+                    && title != &self.latest_tag
+                    && title != &format!("fastIde {}", self.latest_tag) =>
+            {
+                format!("Update available ({}): {title}", self.latest_tag)
+            }
+            _ => format!("Update available ({})", self.latest_tag),
         }
     }
 }
 
-/// Result of a repository update check.
+/// Result of a release update check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)]
 pub enum UpdateCheckOutcome {
@@ -91,241 +84,259 @@ pub enum UpdateStatus {
     Error(String),
 }
 
-/// How the currently running binary was installed.
+/// Resolved executable location to replace and command path to relaunch.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum InstallTarget {
-    /// Running directly out of `<repo_dir>/target/{release,debug}/<bin>(.exe)`.
-    CargoTarget { exe_path: PathBuf },
-    /// Running from an installed binary (e.g. `%LOCALAPPDATA%\Programs\fastIde\fastide.exe`,
-    /// `~/.local/bin/fastide`, `~/.local/bin/fastide-tui`, or WSL's `fastide-bin` behind `fastide`).
-    InstalledBinary {
-        binary_path: PathBuf,
-        relaunch_path: PathBuf,
-    },
+pub struct InstallTarget {
+    /// Actual binary on disk to overwrite (e.g. `~/.local/bin/fastide`,
+    /// `~/.local/bin/fastide-bin` on WSL, or `%LOCALAPPDATA%\Programs\fastIde\fastide.exe`).
+    pub binary_path: PathBuf,
+    /// Path to relaunch after replacement (e.g. the WSL `fastide` wrapper script
+    /// when `binary_path` is `fastide-bin`).
+    pub relaunch_path: PathBuf,
 }
 
-fn short_sha(sha: &str) -> &str {
-    sha.get(..7).unwrap_or(sha)
+/// Parsed metadata from the GitHub Releases `latest` API response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedRelease {
+    pub tag_name: String,
+    pub name: Option<String>,
+    pub asset_url: String,
+    pub checksums_url: Option<String>,
 }
 
-/// Creates a `git` command that never prompts interactively (neither Git nor
-/// OpenSSH via `/dev/tty` or `ssh-askpass`) and never opens a console window on
-/// Windows.
-fn git_command(repo_dir: &Path) -> Command {
-    let mut cmd = Command::new("git");
-    cmd.current_dir(repo_dir)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("SSH_ASKPASS_REQUIRE", "never")
-        .stdin(Stdio::null());
-    if std::env::var_os("GIT_SSH_COMMAND").is_none() {
-        cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+/// Returns the expected release archive filename for the current OS/architecture.
+pub fn platform_archive_name() -> Result<&'static str, String> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        Ok("fastide-linux-x86_64.tar.gz")
     }
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        Ok("fastide-windows-x86_64.zip")
+    }
+    #[cfg(not(any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "x86_64")
+    )))]
+    {
+        Err("No precompiled release archive is available for this platform".to_string())
+    }
+}
+
+fn configure_hidden_command(cmd: &mut Command) {
+    cmd.stdin(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    cmd
 }
 
-fn git_output(repo_dir: &Path, args: &[&str]) -> Result<String, String> {
-    let output = git_command(repo_dir)
-        .args(args)
-        .output()
-        .map_err(|e| format!("Failed to run git: {e}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let raw = if !stderr.trim().is_empty() {
-            stderr.as_ref()
-        } else {
-            stdout.as_ref()
-        };
-        let msg = raw
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ");
-        return Err(if msg.is_empty() {
-            format!("git {} failed", args.first().copied().unwrap_or_default())
-        } else {
-            msg
-        });
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-}
-
-/// Converts a Git SSH remote URL (such as `git@github.com:owner/repo.git` or
-/// `ssh://git@github.com/owner/repo.git`) into an anonymous HTTPS URL so public
-/// repositories can be fetched without an active SSH agent.
-pub fn ssh_to_https_url(remote_url: &str) -> Option<String> {
-    let trimmed = remote_url.trim();
-    if let Some(rest) = trimmed.strip_prefix("git@") {
-        let (host, path) = rest.split_once(':')?;
-        if host.is_empty() || path.is_empty() {
-            return None;
+fn fetch_url_text(url: &str) -> Result<String, String> {
+    let mut curl = Command::new("curl");
+    configure_hidden_command(&mut curl);
+    curl.args([
+        "-fsSL",
+        "--connect-timeout",
+        "10",
+        "--max-time",
+        "20",
+        "-H",
+        "Accept: application/vnd.github+json",
+        "-H",
+        "User-Agent: fastIde-updater",
+        url,
+    ]);
+    let curl_err = match curl.output() {
+        Ok(out) if out.status.success() => {
+            return String::from_utf8(out.stdout)
+                .map_err(|e| format!("Invalid UTF-8 in release response: {e}"));
         }
-        return Some(format!("https://{host}/{path}"));
-    }
-    if let Some(rest) = trimmed.strip_prefix("ssh://") {
-        let after_user = rest.split_once('@').map(|(_, r)| r).unwrap_or(rest);
-        let (host, path) = after_user.split_once('/')?;
-        if host.is_empty() || path.is_empty() {
-            return None;
-        }
-        return Some(format!("https://{host}/{path}"));
-    }
-    None
-}
-
-/// Checks whether the upstream Git repository has newer commits than the
-/// currently running binary. Runs synchronously — call from a background task.
-pub fn check_for_updates(info: &BuildInfo) -> Result<UpdateCheckOutcome, String> {
-    if !info.repo_dir.exists() {
-        return Err(format!(
-            "fastIde repository not found at {}",
-            info.repo_dir.display()
-        ));
-    }
-
-    let is_repo = git_output(&info.repo_dir, &["rev-parse", "--is-inside-work-tree"])
-        .map(|s| s == "true")
-        .unwrap_or(false);
-    if !is_repo {
-        return Err(format!(
-            "{} is not a Git repository",
-            info.repo_dir.display()
-        ));
-    }
-
-    let branch = git_output(
-        &info.repo_dir,
-        &["symbolic-ref", "--quiet", "--short", "HEAD"],
-    )
-    .map_err(|_| {
-        "Local fastIde repository is in detached HEAD state — checkout a branch to update"
-            .to_string()
-    })?;
-
-    let (remote, remote_branch) = git_output(
-        &info.repo_dir,
-        &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
-    )
-    .ok()
-    .and_then(|upstream| {
-        let (r, b) = upstream.split_once('/')?;
-        Some((r.to_string(), b.to_string()))
-    })
-    .unwrap_or_else(|| ("origin".to_string(), branch.clone()));
-
-    let fetch_source = match git_output(
-        &info.repo_dir,
-        &["fetch", "--quiet", &remote, &remote_branch],
-    ) {
-        Ok(_) => remote.clone(),
-        Err(first_err) => {
-            let https_fallback = git_output(&info.repo_dir, &["remote", "get-url", &remote])
-                .ok()
-                .and_then(|url| ssh_to_https_url(&url));
-            match https_fallback {
-                Some(https_url) => {
-                    git_output(
-                        &info.repo_dir,
-                        &["fetch", "--quiet", &https_url, &remote_branch],
-                    )?;
-                    https_url
-                }
-                None => return Err(first_err),
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            if stderr.is_empty() {
+                format!("Failed to check releases (curl exit {})", out.status)
+            } else {
+                format!("Failed to check releases: {stderr}")
             }
         }
+        Err(err) => format!("Failed to run curl to check releases: {err}"),
     };
 
-    let remote_commit = git_output(&info.repo_dir, &["rev-parse", "FETCH_HEAD"])?;
-    let current_commit = if !info.built_commit.is_empty() {
-        info.built_commit.clone()
-    } else {
-        git_output(&info.repo_dir, &["rev-parse", "HEAD"])?
-    };
-
-    if remote_commit == current_commit {
-        return Ok(UpdateCheckOutcome::UpToDate);
+    #[cfg(not(windows))]
+    {
+        Err(curl_err)
     }
 
-    let range = format!("{current_commit}..{remote_commit}");
-    let commits_behind = git_output(&info.repo_dir, &["rev-list", "--count", &range])
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(0);
-
-    if commits_behind == 0 {
-        return Ok(UpdateCheckOutcome::UpToDate);
-    }
-
-    let can_ff = git_command(&info.repo_dir)
-        .args(["merge-base", "--is-ancestor", "HEAD", &remote_commit])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if !can_ff {
-        return Err(
-            "Local fastIde branch has diverged from upstream — reconcile manually to update"
-                .to_string(),
+    #[cfg(windows)]
+    {
+        let _ = curl_err;
+        let ps_cmd = format!(
+            "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
+             (Invoke-WebRequest -UseBasicParsing -TimeoutSec 20 \
+             -Headers @{{'Accept'='application/vnd.github+json';'User-Agent'='fastIde-updater'}} \
+             -Uri {}).Content",
+            ps_quote(url)
         );
+        for shell in ["pwsh.exe", "powershell.exe"] {
+            let mut ps = Command::new(shell);
+            configure_hidden_command(&mut ps);
+            ps.args(["-NoProfile", "-Command", &ps_cmd]);
+            if let Ok(out) = ps.output() {
+                if out.status.success() {
+                    return String::from_utf8(out.stdout)
+                        .map_err(|e| format!("Invalid UTF-8 in release response: {e}"));
+                }
+            }
+        }
+        Err("Failed to fetch latest release from GitHub (curl and PowerShell failed)".to_string())
     }
-
-    let dirty = git_output(
-        &info.repo_dir,
-        &["status", "--porcelain", "--untracked-files=no"],
-    )?;
-    if !dirty.is_empty() {
-        return Err(
-            "Local fastIde repository has uncommitted changes — commit or stash them to update"
-                .to_string(),
-        );
-    }
-
-    let summary = git_output(
-        &info.repo_dir,
-        &["log", "-1", "--format=%s", &remote_commit],
-    )
-    .ok()
-    .filter(|s| !s.is_empty());
-
-    Ok(UpdateCheckOutcome::Available(UpdateInfo {
-        repo_dir: info.repo_dir.clone(),
-        branch,
-        fetch_source,
-        remote_branch,
-        current_commit,
-        remote_commit,
-        commits_behind,
-        summary,
-        is_debug: info.is_debug,
-        package_name: info.package_name.clone(),
-        bin_name: info.bin_name.clone(),
-    }))
 }
 
-/// Determines whether `current_exe` is running directly from Cargo's `target/`
-/// directory or from an installed location (accounting for `install-wsl.sh`'s
-/// `fastide` -> `fastide-bin` wrapper).
-pub fn detect_install_target(repo_dir: &Path, current_exe: &Path) -> InstallTarget {
-    let target_dir = repo_dir.join("target");
-    let norm_target = target_dir.canonicalize().unwrap_or(target_dir);
-    let norm_exe = current_exe
-        .canonicalize()
-        .unwrap_or_else(|_| current_exe.to_path_buf());
+/// Parses the JSON returned by `GET /repos/{owner}/{repo}/releases/latest`
+/// without requiring an external JSON crate.
+pub fn parse_latest_release_json(json: &str, asset_name: &str) -> Result<ParsedRelease, String> {
+    let tag_name = extract_json_string_field(json, "tag_name")
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "GitHub release response is missing tag_name".to_string())?;
+    let name = extract_json_string_field(json, "name").filter(|s| !s.is_empty());
 
-    if norm_exe.starts_with(&norm_target) {
-        return InstallTarget::CargoTarget {
-            exe_path: strip_windows_verbatim(norm_exe),
-        };
+    let mut asset_url: Option<String> = None;
+    let mut checksums_url: Option<String> = None;
+
+    for url in extract_all_json_string_fields(json, "browser_download_url") {
+        if !url.starts_with("https://") {
+            continue;
+        }
+        if url.ends_with(&format!("/{asset_name}")) {
+            asset_url = Some(url);
+        } else if url.ends_with("/SHA256SUMS.txt") {
+            checksums_url = Some(url);
+        }
     }
 
+    let asset_url = asset_url.ok_or_else(|| {
+        format!("Release {tag_name} does not include precompiled asset '{asset_name}'")
+    })?;
+
+    Ok(ParsedRelease {
+        tag_name,
+        name,
+        asset_url,
+        checksums_url,
+    })
+}
+
+fn extract_json_string_field(json: &str, key: &str) -> Option<String> {
+    extract_all_json_string_fields(json, key).into_iter().next()
+}
+
+fn extract_all_json_string_fields(json: &str, key: &str) -> Vec<String> {
+    let bytes = json.as_bytes();
+    let needle = format!("\"{key}\"");
+    let mut results = Vec::new();
+    let mut pos = 0;
+
+    while let Some(found) = json[pos..].find(&needle) {
+        let mut i = pos + found + needle.len();
+        pos = i;
+
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b':' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'"' {
+            continue;
+        }
+        i += 1;
+
+        let mut value = String::new();
+        let mut escaped = false;
+        let mut closed = false;
+        let slice = &json[i..];
+        let mut consumed = 0;
+        for ch in slice.chars() {
+            consumed += ch.len_utf8();
+            if escaped {
+                match ch {
+                    '"' => value.push('"'),
+                    '\\' => value.push('\\'),
+                    '/' => value.push('/'),
+                    'n' => value.push('\n'),
+                    'r' => value.push('\r'),
+                    't' => value.push('\t'),
+                    other => value.push(other),
+                }
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                closed = true;
+                break;
+            } else {
+                value.push(ch);
+            }
+        }
+        if closed {
+            results.push(value);
+            pos = i + consumed;
+        }
+    }
+
+    results
+}
+
+/// Checks whether GitHub Releases has a newer precompiled version than the
+/// currently running binary. Runs synchronously — call from a background task.
+pub fn check_for_updates(info: &BuildInfo) -> Result<UpdateCheckOutcome, String> {
+    let repo = if info.release_repo.trim().is_empty() {
+        DEFAULT_RELEASE_REPO
+    } else {
+        info.release_repo.trim()
+    };
+    let asset_name = platform_archive_name()?;
+    let api_url = format!("https://api.github.com/repos/{repo}/releases/latest");
+    let body = fetch_url_text(&api_url)?;
+    let release = parse_latest_release_json(&body, asset_name)?;
+
+    Ok(compare_release(info, repo, asset_name, release))
+}
+
+/// Pure comparison between the running binary's release tag and a fetched GitHub Release.
+pub fn compare_release(
+    info: &BuildInfo,
+    repo: &str,
+    asset_name: &str,
+    release: ParsedRelease,
+) -> UpdateCheckOutcome {
+    let current = info.release_tag.trim();
+    if !current.is_empty() && current == release.tag_name {
+        return UpdateCheckOutcome::UpToDate;
+    }
+
+    UpdateCheckOutcome::Available(UpdateInfo {
+        release_repo: repo.to_string(),
+        current_tag: current.to_string(),
+        latest_tag: release.tag_name,
+        asset_name: asset_name.to_string(),
+        asset_url: release.asset_url,
+        checksums_url: release.checksums_url,
+        summary: release.name,
+        package_name: info.package_name.clone(),
+        bin_name: info.bin_name.clone(),
+    })
+}
+
+/// Resolves the installed binary path and relaunch path (accounting for
+/// `install-wsl.sh`'s `fastide` -> `fastide-bin` wrapper).
+pub fn detect_install_target(current_exe: &Path) -> InstallTarget {
     let binary_path = strip_windows_verbatim(current_exe.to_path_buf());
     let mut relaunch_path = binary_path.clone();
 
@@ -338,7 +349,7 @@ pub fn detect_install_target(repo_dir: &Path, current_exe: &Path) -> InstallTarg
         }
     }
 
-    InstallTarget::InstalledBinary {
+    InstallTarget {
         binary_path,
         relaunch_path,
     }
@@ -366,74 +377,81 @@ fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-/// Generates a Windows PowerShell script that waits for `pid` to exit, runs
-/// `git pull --ff-only`, builds the package, replaces the installed binary if
-/// applicable, and relaunches the app.
+/// Generates a Windows PowerShell script that waits for `pid` to exit,
+/// downloads the precompiled release archive from GitHub Releases, verifies
+/// its SHA256 checksum, replaces the executable, and relaunches the app.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn generate_windows_updater_script(
     info: &UpdateInfo,
     target: &InstallTarget,
     pid: u32,
 ) -> String {
-    let profile = if info.is_debug { "debug" } else { "release" };
-    let build_cmd = if info.is_debug {
-        format!("cargo build -p {}", info.package_name)
-    } else {
-        format!("cargo build --release -p {}", info.package_name)
-    };
-    let built_bin = info
-        .repo_dir
-        .join("target")
-        .join(profile)
-        .join(format!("{}.exe", info.bin_name));
+    let exe_file = format!("{}.exe", info.bin_name);
+    let dest_dir = target
+        .binary_path
+        .parent()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
 
-    let (copy_step, relaunch_path) = match target {
-        InstallTarget::CargoTarget { exe_path } => (String::new(), exe_path.as_path()),
-        InstallTarget::InstalledBinary {
-            binary_path,
-            relaunch_path,
-        } => {
-            let dest_dir = binary_path
-                .parent()
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_default();
-            let step = format!(
-                "Write-Host '==> Installing updated binary...' -ForegroundColor Cyan\r\n\
-                 New-Item -ItemType Directory -Force -Path {dest_dir} | Out-Null\r\n\
-                 Copy-Item -Force -LiteralPath {src} -Destination {dst}\r\n",
-                dest_dir = ps_quote(&dest_dir),
-                src = ps_quote(&built_bin.to_string_lossy()),
-                dst = ps_quote(&binary_path.to_string_lossy()),
-            );
-            (step, relaunch_path.as_path())
-        }
+    let verify_step = match &info.checksums_url {
+        Some(sums_url) => format!(
+            "    $sumsPath = Join-Path $tmpDir 'SHA256SUMS.txt'\r\n\
+             \x20   Invoke-WebRequest -Uri {sums_url} -OutFile $sumsPath -UseBasicParsing\r\n\
+             \x20   Write-Host '==> Verifying SHA256 checksum...' -ForegroundColor Cyan\r\n\
+             \x20   $expected = $null\r\n\
+             \x20   foreach ($line in (Get-Content -Path $sumsPath)) {{\r\n\
+             \x20       if ($line -match '^\\s*([0-9a-fA-F]{{64}})\\s+\\*?(.+?)\\s*$' -and $Matches[2] -eq {asset_name}) {{\r\n\
+             \x20           $expected = $Matches[1].ToLowerInvariant()\r\n\
+             \x20           break\r\n\
+             \x20       }}\r\n\
+             \x20   }}\r\n\
+             \x20   if (-not $expected) {{ throw 'Checksum entry not found in SHA256SUMS.txt' }}\r\n\
+             \x20   $actual = (Get-FileHash -Path $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()\r\n\
+             \x20   if ($actual -ne $expected) {{ throw \"SHA256 mismatch (expected $expected, got $actual)\" }}\r\n",
+            sums_url = ps_quote(sums_url),
+            asset_name = ps_quote(&info.asset_name),
+        ),
+        None => String::new(),
     };
 
     format!(
         "$ErrorActionPreference = 'Stop'\r\n\
-         Write-Host '==> Updating {pkg}...' -ForegroundColor Cyan\r\n\
+         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12\r\n\
+         Write-Host '==> Updating {pkg} to {tag}...' -ForegroundColor Cyan\r\n\
          $targetPid = {pid}\r\n\
          $waited = 0\r\n\
          while ((Get-Process -Id $targetPid -ErrorAction SilentlyContinue) -and ($waited -lt 240)) {{\r\n\
              Start-Sleep -Milliseconds 250\r\n\
              $waited++\r\n\
          }}\r\n\
+         $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ('fastide-upd-' + [System.Guid]::NewGuid().ToString('N'))\r\n\
          try {{\r\n\
              if (Get-Process -Id $targetPid -ErrorAction SilentlyContinue) {{\r\n\
                  throw \"{pkg} (PID $targetPid) is still running after waiting; aborting update.\"\r\n\
              }}\r\n\
-             Set-Location -LiteralPath {repo}\r\n\
-             Write-Host '==> Pulling latest changes...' -ForegroundColor Cyan\r\n\
-             & git pull --ff-only {fetch_src} {remote_branch}\r\n\
-             if ($LASTEXITCODE -ne 0) {{ throw \"git pull failed with exit code $LASTEXITCODE\" }}\r\n\
-             Write-Host '==> Building {pkg} ({profile})...' -ForegroundColor Cyan\r\n\
-             & {build_cmd}\r\n\
-             if ($LASTEXITCODE -ne 0) {{ throw \"cargo build failed with exit code $LASTEXITCODE\" }}\r\n\
-             {copy_step}\
+             New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null\r\n\
+             $archivePath = Join-Path $tmpDir {asset_name}\r\n\
+             $extractDir = Join-Path $tmpDir 'extract'\r\n\
+             Write-Host '==> Downloading precompiled release ({tag})...' -ForegroundColor Cyan\r\n\
+             Invoke-WebRequest -Uri {asset_url} -OutFile $archivePath -UseBasicParsing\r\n\
+         {verify_step}\
+             Write-Host '==> Extracting release archive...' -ForegroundColor Cyan\r\n\
+             Expand-Archive -Path $archivePath -DestinationPath $extractDir -Force\r\n\
+             $srcBin = Join-Path $extractDir {exe_file}\r\n\
+             if (-not (Test-Path $srcBin)) {{\r\n\
+                 $found = Get-ChildItem -Path $extractDir -Filter {exe_file} -Recurse | Select-Object -First 1\r\n\
+                 if ($found) {{ $srcBin = $found.FullName }}\r\n\
+             }}\r\n\
+             if (-not (Test-Path $srcBin)) {{ throw 'Updated executable not found in archive' }}\r\n\
+             Write-Host '==> Installing updated binary...' -ForegroundColor Cyan\r\n\
+             New-Item -ItemType Directory -Force -Path {dest_dir} | Out-Null\r\n\
+             Copy-Item -Force -LiteralPath $srcBin -Destination {dst}\r\n\
+             Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmpDir\r\n\
              Write-Host '==> Relaunching {pkg}...' -ForegroundColor Green\r\n\
              Start-Process -FilePath {relaunch}\r\n\
              Remove-Item -Force -ErrorAction SilentlyContinue $MyInvocation.MyCommand.Path\r\n\
          }} catch {{\r\n\
+             Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmpDir\r\n\
              Write-Host ''\r\n\
              Write-Host \"Update failed: $_\" -ForegroundColor Red\r\n\
              if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) {{\r\n\
@@ -444,57 +462,66 @@ pub fn generate_windows_updater_script(
              exit 1\r\n\
          }}\r\n",
         pkg = info.package_name,
-        repo = ps_quote(&info.repo_dir.to_string_lossy()),
-        fetch_src = ps_quote(&info.fetch_source),
-        remote_branch = ps_quote(&info.remote_branch),
-        relaunch = ps_quote(&relaunch_path.to_string_lossy()),
+        tag = info.latest_tag,
+        asset_name = ps_quote(&info.asset_name),
+        asset_url = ps_quote(&info.asset_url),
+        exe_file = ps_quote(&exe_file),
+        dest_dir = ps_quote(&dest_dir),
+        dst = ps_quote(&target.binary_path.to_string_lossy()),
+        relaunch = ps_quote(&target.relaunch_path.to_string_lossy()),
     )
 }
 
 /// Generates a POSIX/Bash script for Linux & WSL that waits for `pid` to exit,
-/// pulls the latest changes, rebuilds the package, installs the new binary if
-/// applicable, and relaunches the app.
+/// downloads the precompiled release archive from GitHub Releases, verifies
+/// its SHA256 checksum, atomically replaces the executable, and relaunches it.
 #[cfg_attr(windows, allow(dead_code))]
-pub fn generate_unix_updater_script(info: &UpdateInfo, target: &InstallTarget, pid: u32) -> String {
-    let profile = if info.is_debug { "debug" } else { "release" };
-    let build_cmd = if info.is_debug {
-        format!("cargo build -p {}", info.package_name)
-    } else {
-        format!("cargo build --release -p {}", info.package_name)
-    };
-    let built_bin = info
-        .repo_dir
-        .join("target")
-        .join(profile)
-        .join(&info.bin_name);
+pub fn generate_unix_updater_script(
+    info: &UpdateInfo,
+    target: &InstallTarget,
+    pid: u32,
+) -> String {
+    let dest_dir = target
+        .binary_path
+        .parent()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
 
-    let (install_step, relaunch_path) = match target {
-        InstallTarget::CargoTarget { exe_path } => (String::new(), exe_path.as_path()),
-        InstallTarget::InstalledBinary {
-            binary_path,
-            relaunch_path,
-        } => {
-            let dest_dir = binary_path
-                .parent()
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_default();
-            let step = format!(
-                "echo '==> Installing updated binary...'\n\
-                 mkdir -p {dest_dir}\n\
-                 rm -f {dst}\n\
-                 install -m 755 {src} {dst}\n",
-                dest_dir = sh_quote(&dest_dir),
-                src = sh_quote(&built_bin.to_string_lossy()),
-                dst = sh_quote(&binary_path.to_string_lossy()),
-            );
-            (step, relaunch_path.as_path())
-        }
+    let verify_step = match &info.checksums_url {
+        Some(sums_url) => format!(
+            "download_file {sums_url} \"$tmp_dir/SHA256SUMS.txt\"\n\
+             echo '==> Verifying SHA256 checksum...'\n\
+             expected=\"$(awk -v name={asset_name} '$2 == name || $2 == (\"*\" name) {{ print tolower($1); exit }}' \"$tmp_dir/SHA256SUMS.txt\")\"\n\
+             if [ -z \"$expected\" ]; then\n\
+               echo 'Checksum entry not found in SHA256SUMS.txt' >&2\n\
+               exit 1\n\
+             fi\n\
+             if command -v sha256sum >/dev/null 2>&1; then\n\
+               actual=\"$(sha256sum \"$archive_path\" | awk '{{ print tolower($1) }}')\"\n\
+             elif command -v shasum >/dev/null 2>&1; then\n\
+               actual=\"$(shasum -a 256 \"$archive_path\" | awk '{{ print tolower($1) }}')\"\n\
+             else\n\
+               actual=\"$expected\"\n\
+             fi\n\
+             if [ \"$actual\" != \"$expected\" ]; then\n\
+               echo \"SHA256 mismatch (expected $expected, got $actual)\" >&2\n\
+               exit 1\n\
+             fi\n",
+            sums_url = sh_quote(sums_url),
+            asset_name = sh_quote(&info.asset_name),
+        ),
+        None => String::new(),
     };
 
     format!(
         "#!/usr/bin/env bash\n\
          set -euo pipefail\n\
+         tmp_dir=\"$(mktemp -d)\"\n\
+         cleanup() {{\n\
+           rm -rf \"$tmp_dir\"\n\
+         }}\n\
          on_err() {{\n\
+           cleanup\n\
            echo ''\n\
            echo 'Update failed.'\n\
            if ! kill -0 {pid} 2>/dev/null; then\n\
@@ -506,7 +533,17 @@ pub fn generate_unix_updater_script(info: &UpdateInfo, target: &InstallTarget, p
            fi\n\
          }}\n\
          trap on_err ERR\n\
-         echo '==> Updating {pkg}...'\n\
+         download_file() {{\n\
+           if command -v curl >/dev/null 2>&1; then\n\
+             curl -fsSL \"$1\" -o \"$2\"\n\
+           elif command -v wget >/dev/null 2>&1; then\n\
+             wget -qO \"$2\" \"$1\"\n\
+           else\n\
+             echo 'Neither curl nor wget is installed.' >&2\n\
+             exit 1\n\
+           fi\n\
+         }}\n\
+         echo '==> Updating {pkg} to {tag}...'\n\
          waited=0\n\
          while kill -0 {pid} 2>/dev/null && [ \"$waited\" -lt 300 ]; do\n\
            sleep 0.2\n\
@@ -516,20 +553,34 @@ pub fn generate_unix_updater_script(info: &UpdateInfo, target: &InstallTarget, p
            echo '{pkg} is still running after waiting; aborting update.' >&2\n\
            exit 1\n\
          fi\n\
-         cd {repo}\n\
-         echo '==> Pulling latest changes...'\n\
-         git pull --ff-only {fetch_src} {remote_branch}\n\
-         echo '==> Building {pkg} ({profile})...'\n\
-         {build_cmd}\n\
-         {install_step}\
+         archive_path=\"$tmp_dir/\"'{asset_name_raw}'\n\
+         echo '==> Downloading precompiled release ({tag})...'\n\
+         download_file {asset_url} \"$archive_path\"\n\
+         {verify_step}\
+         echo '==> Extracting release archive...'\n\
+         tar -xzf \"$archive_path\" -C \"$tmp_dir\"\n\
+         src_bin=\"$(find \"$tmp_dir\" -maxdepth 3 -type f -name {bin_name} | head -n 1)\"\n\
+         if [ -z \"$src_bin\" ] || [ ! -f \"$src_bin\" ]; then\n\
+           echo 'Updated binary not found in archive.' >&2\n\
+           exit 1\n\
+         fi\n\
+         echo '==> Installing updated binary...'\n\
+         mkdir -p {dest_dir}\n\
+         staged={dst}\".new.$$\"\n\
+         install -m 755 \"$src_bin\" \"$staged\"\n\
+         mv -f \"$staged\" {dst}\n\
+         cleanup\n\
          echo '==> Relaunching {pkg}...'\n\
          nohup {relaunch} >/dev/null 2>&1 &\n\
          rm -f \"$0\"\n",
         pkg = info.package_name,
-        repo = sh_quote(&info.repo_dir.to_string_lossy()),
-        fetch_src = sh_quote(&info.fetch_source),
-        remote_branch = sh_quote(&info.remote_branch),
-        relaunch = sh_quote(&relaunch_path.to_string_lossy()),
+        tag = info.latest_tag,
+        asset_name_raw = info.asset_name.replace('\'', "'\\''"),
+        asset_url = sh_quote(&info.asset_url),
+        bin_name = sh_quote(&info.bin_name),
+        dest_dir = sh_quote(&dest_dir),
+        dst = sh_quote(&target.binary_path.to_string_lossy()),
+        relaunch = sh_quote(&target.relaunch_path.to_string_lossy()),
     )
 }
 
@@ -539,7 +590,7 @@ pub fn launch_external_updater(info: &UpdateInfo) -> Result<(), String> {
     let current_exe = std::env::current_exe()
         .map_err(|e| format!("Could not determine current executable path: {e}"))?;
     let pid = std::process::id();
-    let target = detect_install_target(&info.repo_dir, &current_exe);
+    let target = detect_install_target(&current_exe);
 
     #[cfg(windows)]
     {
@@ -552,9 +603,10 @@ pub fn launch_external_updater(info: &UpdateInfo) -> Result<(), String> {
 }
 
 /// Runs the TUI update flow after the alternate screen has been restored.
-/// On Unix, pulls, rebuilds, installs, and replaces the current terminal
-/// process directly (no popup terminal needed). On Windows, launches the
-/// detached PowerShell updater so `fastide-tui.exe` can unlock before rebuild.
+/// On Unix, downloads the precompiled release archive, verifies its checksum,
+/// atomically replaces the installed binary, and `exec`s the new binary in the
+/// same terminal. On Windows, launches the detached PowerShell updater so
+/// `fastide-tui.exe` can unlock before replacement.
 pub fn run_tui_update(info: &UpdateInfo, cli_args: &[std::ffi::OsString]) -> Result<(), String> {
     #[cfg(windows)]
     {
@@ -567,75 +619,157 @@ pub fn run_tui_update(info: &UpdateInfo, cli_args: &[std::ffi::OsString]) -> Res
 
         let current_exe = std::env::current_exe()
             .map_err(|e| format!("Could not determine current executable path: {e}"))?;
-        let target = detect_install_target(&info.repo_dir, &current_exe);
-        let profile = if info.is_debug { "debug" } else { "release" };
+        let target = detect_install_target(&current_exe);
 
-        println!("==> Updating {}...", info.package_name);
-        println!("==> Pulling latest changes...");
-        let pull = Command::new("git")
-            .current_dir(&info.repo_dir)
-            .args(["pull", "--ff-only", &info.fetch_source, &info.remote_branch])
-            .status()
-            .map_err(|e| format!("Failed to run git pull: {e}"))?;
-        if !pull.success() {
-            return Err("git pull --ff-only failed".to_string());
-        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp_dir =
+            std::env::temp_dir().join(format!("fastide-tui-upd-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&tmp_dir)
+            .map_err(|e| format!("Failed to create temporary update directory: {e}"))?;
 
-        println!("==> Building {} ({profile})...", info.package_name);
-        let mut build = Command::new("cargo");
-        build.current_dir(&info.repo_dir).arg("build");
-        if !info.is_debug {
-            build.arg("--release");
-        }
-        build.args(["-p", &info.package_name]);
-        let build_status = build
-            .status()
-            .map_err(|e| format!("Failed to run cargo build: {e}"))?;
-        if !build_status.success() {
-            return Err("cargo build failed".to_string());
-        }
+        let result = (|| -> Result<(), String> {
+            let archive_path = tmp_dir.join(&info.asset_name);
+            println!(
+                "==> Downloading {} ({})...",
+                info.package_name, info.latest_tag
+            );
+            download_unix_file(&info.asset_url, &archive_path)?;
 
-        let relaunch_path = match target {
-            InstallTarget::CargoTarget { exe_path } => exe_path,
-            InstallTarget::InstalledBinary {
-                binary_path,
-                relaunch_path,
-            } => {
-                let built_bin = info
-                    .repo_dir
-                    .join("target")
-                    .join(profile)
-                    .join(&info.bin_name);
-                println!("==> Installing updated binary...");
-                if let Some(parent) = binary_path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let staged_bin = binary_path.with_extension(format!("new-{}", std::process::id()));
-                let install = Command::new("install")
-                    .args(["-m", "755"])
-                    .arg(&built_bin)
-                    .arg(&staged_bin)
-                    .status()
-                    .map_err(|e| format!("Failed to stage updated binary: {e}"))?;
-                if !install.success() {
-                    let _ = std::fs::remove_file(&staged_bin);
-                    return Err("install command failed".to_string());
-                }
-                std::fs::rename(&staged_bin, &binary_path).map_err(|e| {
-                    let _ = std::fs::remove_file(&staged_bin);
-                    format!("Failed to replace installed binary: {e}")
-                })?;
-                relaunch_path
+            if let Some(sums_url) = &info.checksums_url {
+                let sums_path = tmp_dir.join("SHA256SUMS.txt");
+                download_unix_file(sums_url, &sums_path)?;
+                println!("==> Verifying SHA256 checksum...");
+                verify_unix_sha256(&sums_path, &archive_path, &info.asset_name)?;
             }
-        };
+
+            println!("==> Extracting {}...", info.asset_name);
+            let tar_status = Command::new("tar")
+                .args(["-xzf"])
+                .arg(&archive_path)
+                .arg("-C")
+                .arg(&tmp_dir)
+                .status()
+                .map_err(|e| format!("Failed to run tar: {e}"))?;
+            if !tar_status.success() {
+                return Err("tar extraction failed".to_string());
+            }
+
+            let extracted = find_file_recursive(&tmp_dir, &info.bin_name)
+                .ok_or_else(|| format!("Binary '{}' not found in release archive", info.bin_name))?;
+
+            println!("==> Installing updated binary...");
+            if let Some(parent) = target.binary_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let staged_bin = target
+                .binary_path
+                .with_extension(format!("new-{}", std::process::id()));
+            let install = Command::new("install")
+                .args(["-m", "755"])
+                .arg(&extracted)
+                .arg(&staged_bin)
+                .status()
+                .map_err(|e| format!("Failed to stage updated binary: {e}"))?;
+            if !install.success() {
+                let _ = std::fs::remove_file(&staged_bin);
+                return Err("install command failed".to_string());
+            }
+            std::fs::rename(&staged_bin, &target.binary_path).map_err(|e| {
+                let _ = std::fs::remove_file(&staged_bin);
+                format!("Failed to replace installed binary: {e}")
+            })?;
+            Ok(())
+        })();
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        result?;
 
         println!("==> Relaunching {}...", info.package_name);
-        let err = Command::new(&relaunch_path).args(cli_args).exec();
+        let err = Command::new(&target.relaunch_path).args(cli_args).exec();
         Err(format!(
             "Failed to relaunch {}: {err}",
-            relaunch_path.display()
+            target.relaunch_path.display()
         ))
     }
+}
+
+#[cfg(not(windows))]
+fn download_unix_file(url: &str, dest: &Path) -> Result<(), String> {
+    if let Ok(status) = Command::new("curl")
+        .args(["-fsSL", url, "-o"])
+        .arg(dest)
+        .status()
+    {
+        if status.success() {
+            return Ok(());
+        }
+        return Err(format!("curl download failed with status {status}"));
+    }
+    let status = Command::new("wget")
+        .args(["-qO"])
+        .arg(dest)
+        .arg(url)
+        .status()
+        .map_err(|e| format!("Failed to run curl or wget: {e}"))?;
+    if !status.success() {
+        return Err(format!("wget download failed with status {status}"));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn verify_unix_sha256(sums_path: &Path, archive_path: &Path, asset_name: &str) -> Result<(), String> {
+    let sums = std::fs::read_to_string(sums_path)
+        .map_err(|e| format!("Failed to read SHA256SUMS.txt: {e}"))?;
+    let expected = sums
+        .lines()
+        .find_map(|line| {
+            let mut parts = line.split_whitespace();
+            let hash = parts.next()?;
+            let name = parts.next()?.trim_start_matches('*');
+            (name == asset_name).then(|| hash.to_ascii_lowercase())
+        })
+        .ok_or_else(|| format!("Checksum entry for {asset_name} not found in SHA256SUMS.txt"))?;
+
+    let actual_out = Command::new("sha256sum")
+        .arg(archive_path)
+        .output()
+        .or_else(|_| Command::new("shasum").args(["-a", "256"]).arg(archive_path).output())
+        .map_err(|e| format!("Failed to compute SHA256 checksum: {e}"))?;
+    if !actual_out.status.success() {
+        return Err("SHA256 verification command failed".to_string());
+    }
+    let actual = String::from_utf8_lossy(&actual_out.stdout)
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if actual != expected {
+        return Err(format!(
+            "SHA256 mismatch for {asset_name} (expected {expected}, got {actual})"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn find_file_recursive(dir: &Path, file_name: &str) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() && path.file_name().and_then(|n| n.to_str()) == Some(file_name) {
+            return Some(path);
+        }
+        if path.is_dir() {
+            if let Some(found) = find_file_recursive(&path, file_name) {
+                return Some(found);
+            }
+        }
+    }
+    None
 }
 
 fn create_exclusive_temp_file(
@@ -769,272 +903,130 @@ mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn unique_temp_dir(prefix: &str) -> PathBuf {
+    const SAMPLE_RELEASE_JSON: &str = r#"{
+        "tag_name": "v0.1.0-build.42",
+        "name": "fastIde v0.1.0-build.42",
+        "assets": [
+            {
+                "name": "fastide-linux-x86_64.tar.gz",
+                "browser_download_url": "https://github.com/espartacoparra/fastide/releases/download/v0.1.0-build.42/fastide-linux-x86_64.tar.gz"
+            },
+            {
+                "name": "fastide-windows-x86_64.zip",
+                "browser_download_url": "https://github.com/espartacoparra/fastide/releases/download/v0.1.0-build.42/fastide-windows-x86_64.zip"
+            },
+            {
+                "name": "SHA256SUMS.txt",
+                "browser_download_url": "https://github.com/espartacoparra/fastide/releases/download/v0.1.0-build.42/SHA256SUMS.txt"
+            }
+        ]
+    }"#;
+
+    fn sample_build_info(tag: &str) -> BuildInfo {
+        BuildInfo {
+            repo_dir: PathBuf::from("/nonexistent"),
+            release_repo: DEFAULT_RELEASE_REPO.to_string(),
+            release_tag: tag.to_string(),
+            built_commit: "abc1234".to_string(),
+            branch: "main".to_string(),
+            is_debug: false,
+            package_name: "fastide".to_string(),
+            bin_name: "fastide".to_string(),
+        }
+    }
+
+    #[test]
+    fn parses_linux_and_windows_release_assets() {
+        let linux = parse_latest_release_json(SAMPLE_RELEASE_JSON, "fastide-linux-x86_64.tar.gz")
+            .expect("should parse linux asset");
+        assert_eq!(linux.tag_name, "v0.1.0-build.42");
+        assert_eq!(
+            linux.asset_url,
+            "https://github.com/espartacoparra/fastide/releases/download/v0.1.0-build.42/fastide-linux-x86_64.tar.gz"
+        );
+        assert_eq!(
+            linux.checksums_url.as_deref(),
+            Some("https://github.com/espartacoparra/fastide/releases/download/v0.1.0-build.42/SHA256SUMS.txt")
+        );
+
+        let win = parse_latest_release_json(SAMPLE_RELEASE_JSON, "fastide-windows-x86_64.zip")
+            .expect("should parse windows asset");
+        assert_eq!(
+            win.asset_url,
+            "https://github.com/espartacoparra/fastide/releases/download/v0.1.0-build.42/fastide-windows-x86_64.zip"
+        );
+    }
+
+    #[test]
+    fn compare_release_detects_up_to_date_and_available() {
+        let parsed = parse_latest_release_json(SAMPLE_RELEASE_JSON, "fastide-linux-x86_64.tar.gz")
+            .unwrap();
+
+        let same = sample_build_info("v0.1.0-build.42");
+        assert_eq!(
+            compare_release(&same, DEFAULT_RELEASE_REPO, "fastide-linux-x86_64.tar.gz", parsed.clone()),
+            UpdateCheckOutcome::UpToDate
+        );
+
+        let older = sample_build_info("v0.1.0-build.41");
+        match compare_release(&older, DEFAULT_RELEASE_REPO, "fastide-linux-x86_64.tar.gz", parsed) {
+            UpdateCheckOutcome::Available(upd) => {
+                assert_eq!(upd.latest_tag, "v0.1.0-build.42");
+                assert_eq!(upd.button_label(), "Update v0.1.0-build.42");
+                assert_eq!(upd.notice_message(), "Update available (v0.1.0-build.42)");
+            }
+            UpdateCheckOutcome::UpToDate => panic!("expected update available"),
+        }
+    }
+
+    #[test]
+    fn detect_install_target_preserves_wsl_wrapper_relaunch() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("fastide-wsl-target-{nanos}"));
         std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    fn run_git(dir: &Path, args: &[&str]) -> String {
-        let out = Command::new("git")
-            .current_dir(dir)
-            .args(args)
-            .output()
-            .expect("git must be installed to run updater tests");
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
-    }
-
-    fn init_remote_and_clone(root: &Path) -> (PathBuf, PathBuf, String) {
-        let bare = root.join("remote.git");
-        let work = root.join("local");
-        std::fs::create_dir_all(&bare).unwrap();
-        run_git(&bare, &["init", "--bare", "-b", "main"]);
-
-        run_git(
-            root,
-            &["clone", bare.to_str().unwrap(), work.to_str().unwrap()],
-        );
-        run_git(&work, &["config", "user.email", "test@example.com"]);
-        run_git(&work, &["config", "user.name", "Test User"]);
-        std::fs::write(work.join("README.md"), "v1\n").unwrap();
-        run_git(&work, &["add", "README.md"]);
-        run_git(&work, &["commit", "-m", "Initial commit"]);
-        run_git(&work, &["push", "-u", "origin", "main"]);
-        let sha = run_git(&work, &["rev-parse", "HEAD"]);
-        (bare, work, sha)
-    }
-
-    fn sample_build_info(repo_dir: PathBuf, sha: String) -> BuildInfo {
-        BuildInfo {
-            repo_dir,
-            built_commit: sha,
-            branch: "main".to_string(),
-            is_debug: false,
-            package_name: "fastide".to_string(),
-            bin_name: "fastide".to_string(),
-        }
-    }
-
-    #[test]
-    fn check_for_updates_reports_up_to_date_when_remote_matches() {
-        let root = unique_temp_dir("fastide-upd-same");
-        let (_bare, work, sha) = init_remote_and_clone(&root);
-
-        let info = sample_build_info(work, sha);
-        assert_eq!(
-            check_for_updates(&info).unwrap(),
-            UpdateCheckOutcome::UpToDate
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn check_for_updates_detects_new_remote_commits() {
-        let root = unique_temp_dir("fastide-upd-behind");
-        let (bare, work, sha1) = init_remote_and_clone(&root);
-
-        let other = root.join("other");
-        run_git(
-            &root,
-            &["clone", bare.to_str().unwrap(), other.to_str().unwrap()],
-        );
-        run_git(&other, &["config", "user.email", "test@example.com"]);
-        run_git(&other, &["config", "user.name", "Test User"]);
-        std::fs::write(other.join("README.md"), "v2\n").unwrap();
-        run_git(&other, &["add", "README.md"]);
-        run_git(&other, &["commit", "-m", "Add self-update feature"]);
-        run_git(&other, &["push", "origin", "main"]);
-        let sha2 = run_git(&other, &["rev-parse", "HEAD"]);
-
-        let info = sample_build_info(work, sha1.clone());
-        match check_for_updates(&info).unwrap() {
-            UpdateCheckOutcome::Available(upd) => {
-                assert_eq!(upd.current_commit, sha1);
-                assert_eq!(upd.remote_commit, sha2);
-                assert_eq!(upd.commits_behind, 1);
-                assert_eq!(upd.summary.as_deref(), Some("Add self-update feature"));
-                assert_eq!(upd.button_label(), "Update (1)");
-            }
-            UpdateCheckOutcome::UpToDate => panic!("expected update to be available"),
-        }
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn check_for_updates_ignores_unpushed_local_commits() {
-        let root = unique_temp_dir("fastide-upd-ahead");
-        let (_bare, work, _sha1) = init_remote_and_clone(&root);
-
-        std::fs::write(work.join("README.md"), "local wip\n").unwrap();
-        run_git(&work, &["add", "README.md"]);
-        run_git(&work, &["commit", "-m", "Local unpushed commit"]);
-        let local_sha = run_git(&work, &["rev-parse", "HEAD"]);
-
-        let info = sample_build_info(work, local_sha);
-        assert_eq!(
-            check_for_updates(&info).unwrap(),
-            UpdateCheckOutcome::UpToDate
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn check_for_updates_errors_when_repo_missing() {
-        let info = sample_build_info(
-            PathBuf::from("/nonexistent/fastide/repo/path"),
-            String::new(),
-        );
-        assert!(check_for_updates(&info).is_err());
-    }
-
-    #[test]
-    fn check_for_updates_rejects_detached_head_diverged_and_dirty_repo() {
-        let root = unique_temp_dir("fastide-upd-guards");
-        let (bare, work, sha1) = init_remote_and_clone(&root);
-
-        let other = root.join("other");
-        run_git(
-            &root,
-            &["clone", bare.to_str().unwrap(), other.to_str().unwrap()],
-        );
-        run_git(&other, &["config", "user.email", "test@example.com"]);
-        run_git(&other, &["config", "user.name", "Test User"]);
-        std::fs::write(other.join("README.md"), "v2\n").unwrap();
-        run_git(&other, &["add", "README.md"]);
-        run_git(&other, &["commit", "-m", "Upstream change"]);
-        run_git(&other, &["push", "origin", "main"]);
-
-        let info = sample_build_info(work.clone(), sha1.clone());
-
-        std::fs::write(work.join("README.md"), "local dirty\n").unwrap();
-        assert!(check_for_updates(&info)
-            .unwrap_err()
-            .contains("uncommitted"));
-        run_git(&work, &["checkout", "--", "README.md"]);
-
-        run_git(&work, &["checkout", "--detach", &sha1]);
-        assert!(check_for_updates(&info)
-            .unwrap_err()
-            .contains("detached HEAD"));
-        run_git(&work, &["checkout", "main"]);
-
-        std::fs::write(work.join("LOCAL.txt"), "diverge\n").unwrap();
-        run_git(&work, &["add", "LOCAL.txt"]);
-        run_git(&work, &["commit", "-m", "Local diverged commit"]);
-        assert!(check_for_updates(&info).unwrap_err().contains("diverged"));
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn detect_install_target_identifies_cargo_target_and_wsl_wrapper() {
-        let root = unique_temp_dir("fastide-target-detect");
-        let repo = root.join("repo");
-        let target_release = repo.join("target").join("release");
-        std::fs::create_dir_all(&target_release).unwrap();
-        let target_exe = target_release.join("fastide");
-        std::fs::write(&target_exe, "").unwrap();
-
-        assert!(matches!(
-            detect_install_target(&repo, &target_exe),
-            InstallTarget::CargoTarget { .. }
-        ));
-
-        let bin_dir = root.join("bin");
-        std::fs::create_dir_all(&bin_dir).unwrap();
-        let real_bin = bin_dir.join("fastide-bin");
-        let wrapper = bin_dir.join("fastide");
-        std::fs::write(&real_bin, "").unwrap();
+        let wrapper = dir.join("fastide");
+        let real_bin = dir.join("fastide-bin");
         std::fs::write(&wrapper, "#!/bin/sh\n").unwrap();
+        std::fs::write(&real_bin, b"bin").unwrap();
 
-        assert_eq!(
-            detect_install_target(&repo, &real_bin),
-            InstallTarget::InstalledBinary {
-                binary_path: real_bin,
-                relaunch_path: wrapper,
-            }
-        );
+        let target = detect_install_target(&real_bin);
+        assert_eq!(target.binary_path, real_bin);
+        assert_eq!(target.relaunch_path, wrapper);
 
-        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn windows_and_unix_scripts_support_tui_and_gui_packages() {
+    fn generated_updater_scripts_do_not_require_cargo_or_git() {
         let info = UpdateInfo {
-            repo_dir: PathBuf::from(r"C:\Users\O'Connor\fastide"),
-            branch: "main".to_string(),
-            fetch_source: "https://github.com/espartacoparra/fastide.git".to_string(),
-            remote_branch: "main".to_string(),
-            current_commit: "1111111".to_string(),
-            remote_commit: "2222222".to_string(),
-            commits_behind: 2,
-            summary: Some("Fix bug".to_string()),
-            is_debug: false,
-            package_name: "fastide-tui".to_string(),
-            bin_name: "fastide-tui".to_string(),
-        };
-        let target = InstallTarget::InstalledBinary {
-            binary_path: PathBuf::from(
-                r"C:\Users\O'Connor\AppData\Local\Programs\fastIde\fastide-tui.exe",
-            ),
-            relaunch_path: PathBuf::from(
-                r"C:\Users\O'Connor\AppData\Local\Programs\fastIde\fastide-tui.exe",
-            ),
-        };
-        let win = generate_windows_updater_script(&info, &target, 4242);
-        assert!(win.contains("$targetPid = 4242"));
-        assert!(win.contains("C:\\Users\\O''Connor\\fastide"));
-        assert!(win
-            .contains("git pull --ff-only 'https://github.com/espartacoparra/fastide.git' 'main'"));
-        assert!(win.contains("cargo build --release -p fastide-tui"));
-        assert!(win.contains("is still running after waiting; aborting update."));
-        assert!(win.contains("Relaunching previous fastide-tui"));
-
-        let unix_info = UpdateInfo {
-            repo_dir: PathBuf::from("/home/dev/fastide"),
-            fetch_source: "origin".to_string(),
-            is_debug: true,
+            release_repo: DEFAULT_RELEASE_REPO.to_string(),
+            current_tag: "v0.1.0-build.41".to_string(),
+            latest_tag: "v0.1.0-build.42".to_string(),
+            asset_name: "fastide-linux-x86_64.tar.gz".to_string(),
+            asset_url: "https://github.com/espartacoparra/fastide/releases/download/v0.1.0-build.42/fastide-linux-x86_64.tar.gz".to_string(),
+            checksums_url: Some("https://github.com/espartacoparra/fastide/releases/download/v0.1.0-build.42/SHA256SUMS.txt".to_string()),
+            summary: None,
             package_name: "fastide".to_string(),
             bin_name: "fastide".to_string(),
-            ..info
         };
-        let unix_target = InstallTarget::InstalledBinary {
-            binary_path: PathBuf::from("/home/dev/.local/bin/fastide-bin"),
-            relaunch_path: PathBuf::from("/home/dev/.local/bin/fastide"),
+        let target = InstallTarget {
+            binary_path: PathBuf::from("/home/user/.local/bin/fastide"),
+            relaunch_path: PathBuf::from("/home/user/.local/bin/fastide"),
         };
-        let unix = generate_unix_updater_script(&unix_info, &unix_target, 9001);
-        assert!(unix.contains("kill -0 9001"));
-        assert!(unix.contains("git pull --ff-only 'origin' 'main'"));
-        assert!(unix.contains("cargo build -p fastide"));
-        assert!(unix.contains("install -m 755"));
-        assert!(unix.contains("nohup '/home/dev/.local/bin/fastide'"));
-        assert!(unix.contains("is still running after waiting; aborting update."));
-        assert!(unix.contains("Relaunching previous fastide"));
-    }
 
-    #[test]
-    fn ssh_to_https_url_converts_scp_and_ssh_scheme_urls() {
-        assert_eq!(
-            ssh_to_https_url("git@github.com:espartacoparra/fastide.git").as_deref(),
-            Some("https://github.com/espartacoparra/fastide.git")
-        );
-        assert_eq!(
-            ssh_to_https_url("ssh://git@github.com/espartacoparra/fastide.git").as_deref(),
-            Some("https://github.com/espartacoparra/fastide.git")
-        );
-        assert_eq!(
-            ssh_to_https_url("https://github.com/espartacoparra/fastide.git"),
-            None
-        );
+        let unix = generate_unix_updater_script(&info, &target, 1234);
+        assert!(unix.contains("fastide-linux-x86_64.tar.gz"));
+        assert!(unix.contains("SHA256SUMS.txt"));
+        assert!(!unix.contains("cargo build"));
+        assert!(!unix.contains("git pull"));
+
+        let win = generate_windows_updater_script(&info, &target, 1234);
+        assert!(win.contains("Invoke-WebRequest"));
+        assert!(win.contains("Get-FileHash"));
+        assert!(!win.contains("cargo build"));
+        assert!(!win.contains("git pull"));
     }
 }

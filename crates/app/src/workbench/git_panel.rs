@@ -455,8 +455,8 @@ pub(super) struct GitDiffView {
     pub needs_focus: bool,
     pub left_editor: Option<Entity<EditorView>>,
     pub right_editor: Option<Entity<EditorView>>,
-    pub last_left_scroll_y: Pixels,
-    pub last_right_scroll_y: Pixels,
+    pub last_left_scroll_rev: u64,
+    pub last_right_scroll_rev: u64,
     pub _sync_subs: Vec<Subscription>,
 }
 
@@ -1063,31 +1063,46 @@ impl Workbench {
         }
 
         // Synchronize vertical scrolling between left and right diff panes.
+        // Only user-initiated scrolls bump `scroll_rev`; `sync_scroll_y` and
+        // viewport clamping do not, so a shorter/empty pane never bounces `0.0`
+        // back to the pane the user is scrolling.
         let left_sub = cx.observe(&left_editor, |wb, left, cx| {
-            let y = left.read(cx).scroll_y_px();
+            let (rev, y) = {
+                let ed = left.read(cx);
+                (ed.scroll_rev(), ed.scroll_y_px())
+            };
             if let Some(diff) = wb.git_diff.as_mut() {
-                if (f32::from(y) - f32::from(diff.last_left_scroll_y)).abs() > 0.5 {
-                    diff.last_left_scroll_y = y;
-                    diff.last_right_scroll_y = y;
+                if rev != diff.last_left_scroll_rev {
+                    diff.last_left_scroll_rev = rev;
                     if let Some(right) = diff.right_editor.clone() {
-                        right.update(cx, |e, cx| e.sync_scroll_y(y, cx));
+                        right.update(cx, |e, cx| {
+                            e.sync_scroll_y(y, cx);
+                        });
+                        diff.last_right_scroll_rev = right.read(cx).scroll_rev();
                     }
                 }
             }
         });
         let right_sub = cx.observe(&right_editor, |wb, right, cx| {
-            let y = right.read(cx).scroll_y_px();
+            let (rev, y) = {
+                let ed = right.read(cx);
+                (ed.scroll_rev(), ed.scroll_y_px())
+            };
             if let Some(diff) = wb.git_diff.as_mut() {
-                if (f32::from(y) - f32::from(diff.last_right_scroll_y)).abs() > 0.5 {
-                    diff.last_right_scroll_y = y;
-                    diff.last_left_scroll_y = y;
+                if rev != diff.last_right_scroll_rev {
+                    diff.last_right_scroll_rev = rev;
                     if let Some(left) = diff.left_editor.clone() {
-                        left.update(cx, |e, cx| e.sync_scroll_y(y, cx));
+                        left.update(cx, |e, cx| {
+                            e.sync_scroll_y(y, cx);
+                        });
+                        diff.last_left_scroll_rev = left.read(cx).scroll_rev();
                     }
                 }
             }
         });
 
+        let initial_left_rev = left_editor.read(cx).scroll_rev();
+        let initial_right_rev = right_editor.read(cx).scroll_rev();
         GitDiffView {
             repo_root,
             entry,
@@ -1097,8 +1112,8 @@ impl Workbench {
             needs_focus: true,
             left_editor: Some(left_editor),
             right_editor: Some(right_editor),
-            last_left_scroll_y: px(0.0),
-            last_right_scroll_y: px(0.0),
+            last_left_scroll_rev: initial_left_rev,
+            last_right_scroll_rev: initial_right_rev,
             _sync_subs: vec![left_sub, right_sub],
         }
     }
@@ -1181,8 +1196,8 @@ impl Workbench {
                 needs_focus: true,
                 left_editor: None,
                 right_editor: None,
-                last_left_scroll_y: px(0.0),
-                last_right_scroll_y: px(0.0),
+                last_left_scroll_rev: 0,
+                last_right_scroll_rev: 0,
                 _sync_subs: Vec::new(),
             });
             self.diff_open = true;
@@ -1243,7 +1258,7 @@ impl Workbench {
         let Some(view) = self.git_diff.as_ref() else {
             return;
         };
-        if view.is_commit {
+        if view.is_commit || view.left_editor.is_none() || view.right_editor.is_none() {
             return;
         }
         // Do not clobber unsaved edits while the user is actively editing the right pane.
