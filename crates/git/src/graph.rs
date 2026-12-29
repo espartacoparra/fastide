@@ -266,7 +266,7 @@ pub fn parse_name_status(raw: &str) -> Vec<CommitFileChange> {
             let mut fields = line.split('\t');
             let status = fields.next()?.chars().next()?;
             // Renames and copies carry "old\tnew"; the last field is the path after the commit.
-            let path = fields.last()?;
+            let path = fields.next_back()?;
             Some(CommitFileChange {
                 path: unquote_git_path(path),
                 status: status.to_string(),

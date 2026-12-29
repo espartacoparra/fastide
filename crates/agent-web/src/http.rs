@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::net::{IpAddr, Ipv4Addr, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
@@ -110,8 +110,12 @@ pub(crate) fn handle_connection(mut stream: TcpStream, shared: Arc<SharedState>)
 
     // Route: POST /api/auth
     if req.method == "POST" && req.path == "/api/auth" {
+        let peer_ip = stream
+            .peer_addr()
+            .map(|a| a.ip())
+            .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
         if let Ok(mut limit) = shared.auth_limit.lock() {
-            if let Some(retry_after) = limit.check_locked() {
+            if let Some(retry_after) = limit.check_locked(peer_ip) {
                 drop(limit);
                 write_json(
                     &mut stream,
@@ -137,7 +141,7 @@ pub(crate) fn handle_connection(mut stream: TcpStream, shared: Arc<SharedState>)
 
         if pin_ok || token_ok {
             if let Ok(mut limit) = shared.auth_limit.lock() {
-                limit.record_success();
+                limit.record_success(peer_ip);
             }
             let cookie = format!(
                 "{COOKIE_NAME}={}; HttpOnly; SameSite=Strict; Path=/",
@@ -152,7 +156,7 @@ pub(crate) fn handle_connection(mut stream: TcpStream, shared: Arc<SharedState>)
             );
         } else {
             if let Ok(mut limit) = shared.auth_limit.lock() {
-                limit.record_failure();
+                limit.record_failure(peer_ip);
             }
             // Brief throttle to slow brute-force PIN attempts on the LAN.
             thread::sleep(Duration::from_millis(150));
@@ -352,8 +356,7 @@ fn handle_agent_route(stream: &mut TcpStream, path: &str, body: &[u8], shared: &
                 );
                 return;
             };
-            send_cmd(shared, WebCommand::SendInput { agent_id, bytes });
-            write_json(stream, 200, "OK", &json!({ "ok": true }).to_string(), None);
+            write_cmd_result(stream, send_cmd(shared, WebCommand::SendInput { agent_id, bytes }));
         }
         "action" => {
             let action = parsed.get("action").and_then(Value::as_str).unwrap_or("");
@@ -368,8 +371,7 @@ fn handle_agent_route(stream: &mut TcpStream, path: &str, body: &[u8], shared: &
                 _ => None,
             };
             if let Some(cmd) = cmd {
-                send_cmd(shared, cmd);
-                write_json(stream, 200, "OK", &json!({ "ok": true }).to_string(), None);
+                write_cmd_result(stream, send_cmd(shared, cmd));
             } else {
                 write_json(
                     stream,
@@ -450,8 +452,7 @@ fn handle_editor_route(
             }
         }
         ("POST", Some("focus")) => {
-            send_cmd(shared, WebCommand::FocusEditor { editor_id });
-            write_json(stream, 200, "OK", &json!({ "ok": true }).to_string(), None);
+            write_cmd_result(stream, send_cmd(shared, WebCommand::FocusEditor { editor_id }));
         }
         ("POST", Some("save")) => {
             let parsed: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
@@ -493,7 +494,7 @@ fn handle_editor_route(
             if let Ok(mut pending) = shared.pending_editor_saves.lock() {
                 pending.insert(request_id, tx);
             }
-            send_cmd(
+            if let Err(err) = send_cmd(
                 shared,
                 WebCommand::SaveEditor {
                     request_id,
@@ -503,7 +504,19 @@ fn handle_editor_route(
                     force,
                     save_to_disk,
                 },
-            );
+            ) {
+                if let Ok(mut pending) = shared.pending_editor_saves.lock() {
+                    pending.remove(&request_id);
+                }
+                write_json(
+                    stream,
+                    503,
+                    "Service Unavailable",
+                    &json!({ "error": err }).to_string(),
+                    None,
+                );
+                return;
+            }
 
             match rx.recv_timeout(EDITOR_SAVE_TIMEOUT) {
                 Ok(EditorSaveOutcome::Saved {
@@ -617,8 +630,7 @@ fn handle_workspace_route(stream: &mut TcpStream, req: &HttpRequest, shared: &Sh
     };
 
     if req.method == "POST" && tail == "select" {
-        send_cmd(shared, WebCommand::SelectWorkspace { workspace_id });
-        write_json(stream, 200, "OK", &json!({ "ok": true }).to_string(), None);
+        write_cmd_result(stream, send_cmd(shared, WebCommand::SelectWorkspace { workspace_id }));
         return;
     }
 
@@ -669,7 +681,7 @@ fn handle_workspace_route(stream: &mut TcpStream, req: &HttpRequest, shared: &Sh
             match workspace_api::write_workspace_file(&root, rel, content, expected_mtime_ms, force)
             {
                 Ok((saved_path, val)) => {
-                    send_cmd(
+                    let _ = send_cmd(
                         shared,
                         WebCommand::NotifyFileSaved {
                             path: saved_path.display().to_string(),
@@ -704,7 +716,7 @@ fn handle_workspace_route(stream: &mut TcpStream, req: &HttpRequest, shared: &Sh
             let message = parsed.get("message").and_then(Value::as_str);
             match workspace_api::git_action(&root, repo, action, path, message) {
                 Ok((repo_root, val)) => {
-                    send_cmd(
+                    let _ = send_cmd(
                         shared,
                         WebCommand::NotifyGitChanged {
                             repo_root: repo_root.display().to_string(),
@@ -759,21 +771,41 @@ fn handle_launch(stream: &mut TcpStream, body: &[u8], shared: &SharedState) {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
-    send_cmd(
-        shared,
-        WebCommand::LaunchAgent {
-            workspace_id,
-            harness,
-            name,
-        },
+    write_cmd_result(
+        stream,
+        send_cmd(
+            shared,
+            WebCommand::LaunchAgent {
+                workspace_id,
+                harness,
+                name,
+            },
+        ),
     );
-    write_json(stream, 200, "OK", &json!({ "ok": true }).to_string(), None);
 }
 
-fn send_cmd(shared: &SharedState, cmd: WebCommand) {
-    if let Ok(tx) = shared.cmd_tx.lock() {
-        let _ = tx.send(cmd);
+fn write_cmd_result(stream: &mut TcpStream, res: Result<(), &'static str>) {
+    match res {
+        Ok(()) => write_json(stream, 200, "OK", &json!({ "ok": true }).to_string(), None),
+        Err(err) => write_json(
+            stream,
+            503,
+            "Service Unavailable",
+            &json!({ "error": err }).to_string(),
+            None,
+        ),
     }
+}
+
+fn send_cmd(shared: &SharedState, cmd: WebCommand) -> Result<(), &'static str> {
+    let tx = shared
+        .cmd_tx
+        .lock()
+        .map_err(|_| "Command queue unavailable")?;
+    tx.try_send(cmd).map_err(|err| match err {
+        mpsc::TrySendError::Full(_) => "Command queue full",
+        mpsc::TrySendError::Disconnected(_) => "Server shutting down",
+    })
 }
 
 fn decode_input_bytes(val: &Value) -> Option<Vec<u8>> {

@@ -993,6 +993,7 @@ fn paint_range_highlight(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_line_runs(
     text: &str,
     byte_range: &Range<usize>,

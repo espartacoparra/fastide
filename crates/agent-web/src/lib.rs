@@ -10,7 +10,7 @@ use std::hash::{BuildHasher, Hasher};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -352,36 +352,64 @@ pub fn detect_lan_ip() -> Option<IpAddr> {
 pub(crate) const MAX_ACTIVE_CONNECTIONS: usize = 32;
 const MAX_FAILED_AUTH_ATTEMPTS: u32 = 5;
 const AUTH_LOCKOUT_DURATION: Duration = Duration::from_secs(30);
+const MAX_TRACKED_AUTH_IPS: usize = 256;
+const MAX_COMMAND_QUEUE: usize = 256;
 
 #[derive(Default)]
-pub(crate) struct AuthRateLimit {
+struct IpAuthState {
     failed_attempts: u32,
     locked_until: Option<Instant>,
 }
 
+#[derive(Default)]
+pub(crate) struct AuthRateLimit {
+    entries: HashMap<IpAddr, IpAuthState>,
+}
+
 impl AuthRateLimit {
-    pub(crate) fn check_locked(&mut self) -> Option<u64> {
-        let until = self.locked_until?;
+    fn prune(&mut self, now: Instant) {
+        self.entries.retain(|_, state| {
+            if let Some(until) = state.locked_until {
+                now < until
+            } else {
+                state.failed_attempts > 0
+            }
+        });
+        if self.entries.len() >= MAX_TRACKED_AUTH_IPS {
+            // Drop unlocked entries first so active lockouts stay enforced.
+            self.entries.retain(|_, state| state.locked_until.is_some());
+            if self.entries.len() >= MAX_TRACKED_AUTH_IPS {
+                self.entries.clear();
+            }
+        }
+    }
+
+    pub(crate) fn check_locked(&mut self, ip: IpAddr) -> Option<u64> {
         let now = Instant::now();
+        let state = self.entries.get_mut(&ip)?;
+        let until = state.locked_until?;
         if now < until {
             Some(until.duration_since(now).as_secs().max(1))
         } else {
-            self.locked_until = None;
-            self.failed_attempts = 0;
+            self.entries.remove(&ip);
             None
         }
     }
 
-    pub(crate) fn record_failure(&mut self) {
-        self.failed_attempts = self.failed_attempts.saturating_add(1);
-        if self.failed_attempts >= MAX_FAILED_AUTH_ATTEMPTS {
-            self.locked_until = Some(Instant::now() + AUTH_LOCKOUT_DURATION);
+    pub(crate) fn record_failure(&mut self, ip: IpAddr) {
+        let now = Instant::now();
+        if self.entries.len() >= MAX_TRACKED_AUTH_IPS && !self.entries.contains_key(&ip) {
+            self.prune(now);
+        }
+        let state = self.entries.entry(ip).or_default();
+        state.failed_attempts = state.failed_attempts.saturating_add(1);
+        if state.failed_attempts >= MAX_FAILED_AUTH_ATTEMPTS {
+            state.locked_until = Some(now + AUTH_LOCKOUT_DURATION);
         }
     }
 
-    pub(crate) fn record_success(&mut self) {
-        self.failed_attempts = 0;
-        self.locked_until = None;
+    pub(crate) fn record_success(&mut self, ip: IpAddr) {
+        self.entries.remove(&ip);
     }
 }
 
@@ -433,7 +461,7 @@ pub(crate) struct SharedState {
     pub(crate) clients: AtomicUsize,
     pub(crate) active_connections: AtomicUsize,
     pub(crate) auth_limit: Mutex<AuthRateLimit>,
-    pub(crate) cmd_tx: Mutex<Sender<WebCommand>>,
+    pub(crate) cmd_tx: Mutex<SyncSender<WebCommand>>,
 }
 
 /// Running local HTTP/SSE server bridging fastIde's agents to web/mobile clients.
@@ -463,7 +491,7 @@ impl AgentWebServer {
             .port();
 
         let (pin, token) = generate_credentials();
-        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel(MAX_COMMAND_QUEUE);
         let initial_json = Arc::new(WebSnapshot::default().to_json_string());
         let shared = Arc::new(SharedState {
             pin,
@@ -643,6 +671,16 @@ impl Drop for AgentWebServer {
 }
 
 fn random_u64(salt: u64) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
+            let mut bytes = [0u8; 8];
+            if file.read_exact(&mut bytes).is_ok() {
+                return u64::from_ne_bytes(bytes);
+            }
+        }
+    }
     let state = RandomState::new();
     let mut hasher = state.build_hasher();
     let nanos = SystemTime::now()
@@ -1440,5 +1478,52 @@ mod tests {
 
         server.stop();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn auth_rate_limit_isolates_clients_by_ip() {
+        let mut limit = AuthRateLimit::default();
+        let ip_a = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10));
+        let ip_b = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 11));
+
+        for _ in 0..MAX_FAILED_AUTH_ATTEMPTS {
+            limit.record_failure(ip_a);
+        }
+        assert!(limit.check_locked(ip_a).is_some());
+        assert!(limit.check_locked(ip_b).is_none());
+
+        limit.record_success(ip_a);
+        assert!(limit.check_locked(ip_a).is_none());
+    }
+
+    #[test]
+    fn command_queue_is_bounded_and_returns_503_when_full() {
+        let mut server = AgentWebServer::start(WebConfig {
+            port: 0,
+            bind_lan: false,
+        })
+        .unwrap();
+        let port = server.port();
+        let cookie = format!("fastide_web={}", server.token());
+
+        // Fill the bounded command queue directly without draining.
+        {
+            let tx = server.shared.cmd_tx.lock().unwrap();
+            for i in 0..MAX_COMMAND_QUEUE {
+                tx.try_send(WebCommand::SelectWorkspace {
+                    workspace_id: i as u64,
+                })
+                .unwrap();
+            }
+        }
+
+        let resp = http_request(
+            port,
+            &format!(
+                "POST /api/workspaces/1/select HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        assert!(resp.starts_with("HTTP/1.1 503 "), "{resp}");
+        server.stop();
     }
 }

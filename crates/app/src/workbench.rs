@@ -574,6 +574,7 @@ pub struct Workbench {
     git_init_feedback: Option<(String, bool)>,
     git_repo_context_menu: Option<(usize, gpui::Point<gpui::Pixels>)>,
     ignored_git_repos: HashSet<PathBuf>,
+    closed_git_repos_expanded: bool,
     // Native agents: workspaces and agent sessions, plus agent id -> index into `terminals`
     agent_manager: AgentManagerState,
     agent_terminals: HashMap<u64, usize>,
@@ -866,11 +867,12 @@ impl Workbench {
                     wb.reap_exited_terminals(window, cx);
                     let mut changed = wb.sync_terminal_sizes_from_layout();
                     let mut term_dirty = false;
-                    if wb.terminal_open || wb.agent_web.is_some() {
+                    let term_visible = wb.is_terminal_visible();
+                    if term_visible || wb.agent_web.is_some() {
                         for term in &wb.terminals {
                             if term.take_dirty() {
                                 term_dirty = true;
-                                if wb.terminal_open {
+                                if term_visible {
                                     changed = true;
                                 }
                             }
@@ -967,7 +969,7 @@ impl Workbench {
                     if changed {
                         cx.notify();
                     }
-                    if wb.terminal_open && !wb.terminals.is_empty() {
+                    if wb.is_terminal_visible() {
                         8
                     } else {
                         50
@@ -1061,6 +1063,7 @@ impl Workbench {
             git_init_feedback: None,
             git_repo_context_menu: None,
             ignored_git_repos: saved_session.ignored_git_repos.iter().cloned().collect(),
+            closed_git_repos_expanded: false,
             agent_manager,
             agent_terminals: HashMap::new(),
             agent_web: None,
@@ -3481,7 +3484,7 @@ impl Workbench {
         // Terminal focus: workbench shortcuts (like VS Code's `commandsToSkipShell`)
         // bypass the PTY, while shell essentials (Ctrl+C/D/Z/L/R/A/E/U/W/K, Ctrl+B,
         // Ctrl+Shift+C/V, typing, arrows, Escape) go straight to the terminal.
-        if self.input_focus == InputFocus::Terminal && self.terminal_open {
+        if self.input_focus == InputFocus::Terminal && self.is_terminal_visible() {
             let mods = event.keystroke.modifiers;
             let key_lc = event.keystroke.key.to_ascii_lowercase();
             let is_skip_shell = terminal_skips_shell(
@@ -3741,11 +3744,7 @@ impl Workbench {
                 };
                 let next_h = (drag.start_size + delta).clamp(MIN_TERMINAL_HEIGHT, max_term_h);
                 self.terminal_height = next_h;
-                if next_h >= max_term_h - TABS_BAR_HEIGHT {
-                    self.terminal_maximized = true;
-                } else {
-                    self.terminal_maximized = false;
-                }
+                self.terminal_maximized = next_h >= max_term_h - TABS_BAR_HEIGHT;
                 self.sync_terminal_sizes(window);
             }
         }
@@ -7310,10 +7309,7 @@ impl Render for Workbench {
             center = center.child(self.render_empty_state(cx));
         }
 
-        let in_agents_view = self.is_explorer_side_open()
-            && self.left_panel == LeftPanel::Agents
-            && !self.diff_open
-            && !self.git_graph_open;
+        let in_agents_view = self.is_in_agents_view();
 
         if in_agents_view {
             center = div()

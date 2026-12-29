@@ -401,6 +401,76 @@ pub fn default_server_for_language(
     }
 }
 
+fn percent_encode_uri_path(path: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        let keep = byte.is_ascii_alphanumeric()
+            || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/' | b':');
+        if keep {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_uri_path(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(any(windows, test))]
+fn windows_path_to_uri(raw: &str) -> String {
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        let encoded = percent_encode_uri_path(&unc.replace('\\', "/"));
+        return format!("file://{encoded}");
+    }
+    if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        let normalized = percent_encode_uri_path(&stripped.replace('\\', "/"));
+        return if normalized.starts_with('/') {
+            format!("file://{normalized}")
+        } else {
+            format!("file:///{normalized}")
+        };
+    }
+    if let Some(unc) = raw.strip_prefix(r"\\") {
+        let encoded = percent_encode_uri_path(&unc.replace('\\', "/"));
+        return format!("file://{encoded}");
+    }
+    let normalized = percent_encode_uri_path(&raw.replace('\\', "/"));
+    if normalized.starts_with('/') {
+        format!("file://{normalized}")
+    } else {
+        format!("file:///{normalized}")
+    }
+}
+
 pub fn path_to_uri(path: &Path) -> String {
     let abs = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     if let Some(wsl) = WslPath::parse(&abs) {
@@ -408,32 +478,34 @@ pub fn path_to_uri(path: &Path) -> String {
     }
     #[cfg(windows)]
     {
-        let raw = abs.to_string_lossy();
-        let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
-        let normalized = stripped.replace('\\', "/");
-        if normalized.starts_with('/') {
-            format!("file://{normalized}")
-        } else {
-            format!("file:///{normalized}")
-        }
+        windows_path_to_uri(&abs.to_string_lossy())
     }
     #[cfg(not(windows))]
     {
-        format!("file://{}", abs.display())
+        let encoded = percent_encode_uri_path(&abs.to_string_lossy());
+        format!("file://{encoded}")
     }
 }
 
 pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
+    let rest = rest
+        .strip_prefix("localhost/")
+        .map(|s| format!("/{s}"))
+        .unwrap_or_else(|| rest.to_string());
+    let decoded = percent_decode_uri_path(&rest);
     #[cfg(windows)]
     {
-        // `file:///C:/foo/bar` -> `C:/foo/bar`
-        let trimmed = rest.strip_prefix('/').unwrap_or(rest);
-        Some(PathBuf::from(trimmed.replace('/', "\\")))
+        // `file:///C:/foo/bar` -> `C:\foo\bar`; `file://server/share/x` -> `\\server\share\x`
+        if let Some(trimmed) = decoded.strip_prefix('/') {
+            Some(PathBuf::from(trimmed.replace('/', "\\")))
+        } else {
+            Some(PathBuf::from(format!(r"\\{}", decoded.replace('/', "\\"))))
+        }
     }
     #[cfg(not(windows))]
     {
-        Some(PathBuf::from(rest))
+        Some(PathBuf::from(decoded))
     }
 }
 
@@ -459,23 +531,41 @@ pub fn frame_message(payload: &Value) -> Vec<u8> {
 }
 
 const MAX_LSP_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_LSP_HEADER_LINES: usize = 64;
+const MAX_LSP_HEADER_LINE_BYTES: usize = 8 * 1024;
 
 /// Reads one `Content-Length`-framed JSON-RPC message from `reader`.
 pub fn read_framed_message(reader: &mut impl BufRead) -> std::io::Result<Option<Value>> {
     let mut content_length: Option<usize> = None;
     let mut header = String::new();
+    let mut header_lines = 0usize;
     loop {
         header.clear();
         let n = reader.read_line(&mut header)?;
         if n == 0 {
             return Ok(None);
         }
+        if n > MAX_LSP_HEADER_LINE_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "LSP header line too long",
+            ));
+        }
         let trimmed = header.trim();
         if trimmed.is_empty() {
             break;
         }
-        if let Some(val) = trimmed.strip_prefix("Content-Length:") {
-            content_length = val.trim().parse().ok();
+        header_lines += 1;
+        if header_lines > MAX_LSP_HEADER_LINES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "too many LSP header lines",
+            ));
+        }
+        if let Some((name, val)) = trimmed.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                content_length = val.trim().parse().ok();
+            }
         }
     }
     let Some(len) = content_length else {
@@ -495,7 +585,7 @@ pub fn read_framed_message(reader: &mut impl BufRead) -> std::io::Result<Option<
 }
 
 pub struct LspClient {
-    child: Child,
+    child: Option<Child>,
     stdin: Mutex<ChildStdin>,
     next_id: AtomicU64,
     pending: Arc<Mutex<HashMap<u64, mpsc::Sender<Value>>>>,
@@ -507,8 +597,15 @@ pub struct LspClient {
 
 impl Drop for LspClient {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            // Offload blocking `wait()` so dropping LSP clients never stalls UI.
+            let _ = thread::Builder::new()
+                .name("fastide-lsp-reaper".to_string())
+                .spawn(move || {
+                    let _ = child.wait();
+                });
+        }
     }
 }
 
@@ -541,14 +638,16 @@ impl LspClient {
             .spawn()
             .map_err(|e| format!("failed to spawn LSP '{program}': {e}"))?;
 
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| "LSP stdin unavailable".to_string())?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "LSP stdout unavailable".to_string())?;
+        let Some(stdin) = child.stdin.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("LSP stdin unavailable".to_string());
+        };
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("LSP stdout unavailable".to_string());
+        };
 
         let pending: Arc<Mutex<HashMap<u64, mpsc::Sender<Value>>>> =
             Arc::new(Mutex::new(HashMap::new()));
@@ -587,7 +686,7 @@ impl LspClient {
         });
 
         let client = Self {
-            child,
+            child: Some(child),
             stdin: Mutex::new(stdin),
             next_id: AtomicU64::new(1),
             pending,
@@ -1158,5 +1257,48 @@ mod tests {
             local_bin_command_path(native_bin),
             "/tmp/app/node_modules/.bin/vtsls"
         );
+    }
+
+    #[test]
+    fn path_and_uri_roundtrip_special_characters_and_utf8() {
+        let p = Path::new("/tmp/my project/c# & 100%/café?.rs");
+        let uri = path_to_uri(p);
+        assert_eq!(
+            uri,
+            "file:///tmp/my%20project/c%23%20%26%20100%25/caf%C3%A9%3F.rs"
+        );
+        assert_eq!(uri_to_path(&uri).as_deref(), Some(p));
+        assert_eq!(
+            uri_to_path("file://localhost/tmp/my%20project/file.rs").as_deref(),
+            Some(Path::new("/tmp/my project/file.rs"))
+        );
+        assert_eq!(
+            windows_path_to_uri(r"\\?\C:\repo\my file.rs"),
+            "file:///C:/repo/my%20file.rs"
+        );
+        assert_eq!(
+            windows_path_to_uri(r"\\?\UNC\server\share\a b.rs"),
+            "file://server/share/a%20b.rs"
+        );
+        assert_eq!(
+            windows_path_to_uri(r"\\server\share\a b.rs"),
+            "file://server/share/a%20b.rs"
+        );
+    }
+
+    #[test]
+    fn read_framed_message_accepts_case_insensitive_header_and_rejects_header_flood() {
+        let raw = b"content-length: 13\r\nContent-Type: application/vscode-jsonrpc\r\n\r\n{\"ok\":true  }";
+        let mut cursor = std::io::Cursor::new(&raw[..]);
+        let msg = read_framed_message(&mut cursor).unwrap().unwrap();
+        assert_eq!(msg["ok"], true);
+
+        let mut flood = Vec::new();
+        for _ in 0..70 {
+            flood.extend_from_slice(b"X-Spam: 1\r\n");
+        }
+        flood.extend_from_slice(b"\r\n");
+        let mut flood_cursor = std::io::Cursor::new(flood);
+        assert!(read_framed_message(&mut flood_cursor).is_err());
     }
 }

@@ -91,12 +91,10 @@ pub fn extract_terminal_selection(
             .unwrap_or(0) as usize;
         let mut cells = vec![' '; max_col];
         for sp in row_spans {
-            let mut c = sp.col as usize;
-            for ch in sp.text.chars() {
+            for (c, ch) in (sp.col as usize..).zip(sp.text.chars()) {
                 if c < cells.len() {
                     cells[c] = ch;
                 }
-                c += 1;
             }
         }
         let start_col = if r == r0 { c0 as usize } else { 0 };
@@ -844,6 +842,15 @@ pub const COMMANDS: &[CommandEntry] = &[
     },
 ];
 
+type GutterUpdate = (
+    u64,
+    u64,
+    u64,
+    PathBuf,
+    Option<git::GutterBaseline>,
+    HashMap<usize, git::GutterMark>,
+);
+
 pub struct TuiApp {
     pub should_quit: bool,
     pub dirty_ui: bool,
@@ -898,22 +905,8 @@ pub struct TuiApp {
     blame_tx: Sender<(u64, PathBuf, HashMap<usize, git::BlameLine>)>,
     blame_rx: Receiver<(u64, PathBuf, HashMap<usize, git::BlameLine>)>,
     gutter_seq: u64,
-    gutter_tx: Sender<(
-        u64,
-        u64,
-        u64,
-        PathBuf,
-        Option<git::GutterBaseline>,
-        HashMap<usize, git::GutterMark>,
-    )>,
-    gutter_rx: Receiver<(
-        u64,
-        u64,
-        u64,
-        PathBuf,
-        Option<git::GutterBaseline>,
-        HashMap<usize, git::GutterMark>,
-    )>,
+    gutter_tx: Sender<GutterUpdate>,
+    gutter_rx: Receiver<GutterUpdate>,
 
     // In-file Find / Replace
     pub find_open: bool,
@@ -1015,13 +1008,10 @@ impl TuiApp {
         if let Some(cfg_path) = workspace::user_config_path("keybindings.json") {
             let _ = keymap.apply_file(&cfg_path);
         }
-        let effective_theme = saved_session.color_theme.as_deref().or_else(|| {
-            if settings.color_theme_configured {
-                Some(settings.color_theme.as_str())
-            } else {
-                None
-            }
-        });
+        let effective_theme = saved_session
+            .color_theme
+            .as_deref()
+            .or(settings.color_theme_configured.then_some(settings.color_theme.as_str()));
         let theme = resolve_startup_theme(effective_theme);
         let layout = saved_session.layout.clamped();
 
@@ -2646,15 +2636,15 @@ impl TuiApp {
                 }
             }
             FocusPane::Palette => {
-                if self.palette_mode != PaletteMode::LayoutConfig {
-                    if self.palette_query.insert_paste(&text) {
-                        self.palette_selected = 0;
-                        self.refresh_palette_after_query_change();
-                    }
+                if self.palette_mode != PaletteMode::LayoutConfig
+                    && self.palette_query.insert_paste(text)
+                {
+                    self.palette_selected = 0;
+                    self.refresh_palette_after_query_change();
                 }
             }
             FocusPane::SearchInput => {
-                if self.search_query.insert_paste(&text) {
+                if self.search_query.insert_paste(text) {
                     self.run_global_search();
                 }
             }
@@ -2663,7 +2653,7 @@ impl TuiApp {
                     .push_str(&text.replace(['\r', '\n'], " "));
             }
             FocusPane::FindInput => {
-                if self.find_query.insert_paste(&text) {
+                if self.find_query.insert_paste(text) {
                     let q = self.find_query.as_str().to_string();
                     if let Some(ed) = self.active_editor_mut() {
                         ed.update_find(&q);
@@ -2672,11 +2662,11 @@ impl TuiApp {
                 }
             }
             FocusPane::ReplaceInput => {
-                self.replace_query.insert_paste(&text);
+                self.replace_query.insert_paste(text);
             }
             FocusPane::ExplorerPrompt => {
                 if let Some(prompt) = &mut self.explorer_prompt {
-                    prompt.value.insert_paste(&text);
+                    prompt.value.insert_paste(text);
                 }
             }
             _ => {}

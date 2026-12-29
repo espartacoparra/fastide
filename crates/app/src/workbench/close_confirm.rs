@@ -164,10 +164,6 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> bool {
         if self.allow_window_close {
-            if !self.launch_pending_update_if_any(cx) {
-                return false;
-            }
-            self.prepare_for_window_close(cx);
             if cx.windows().len() <= 1 {
                 cx.quit();
             }

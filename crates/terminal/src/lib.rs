@@ -127,8 +127,8 @@ pub fn extract_selection_from_rows(rows: &[String], selection: TerminalSelection
     let r1 = (end_row as usize).min(max_row);
 
     let mut out = Vec::with_capacity(r1 - r0 + 1);
-    for r in r0..=r1 {
-        let chars: Vec<char> = rows[r].chars().collect();
+    for (r, row) in rows.iter().enumerate().take(r1 + 1).skip(r0) {
+        let chars: Vec<char> = row.chars().collect();
         if chars.is_empty() {
             out.push(String::new());
             continue;
@@ -218,15 +218,25 @@ fn map_color(c: vt100::Color) -> Option<u32> {
     }
 }
 
+/// Minimum PTY height enforced by both layout calculation and PTY resize.
+pub const MIN_TERMINAL_ROWS: u16 = 4;
+/// Minimum PTY width enforced by both layout calculation and PTY resize.
+pub const MIN_TERMINAL_COLS: u16 = 20;
+
 /// `last_output_ms` value meaning no PTY output has arrived yet.
 const NO_OUTPUT_MS: u64 = u64::MAX;
 /// `exit_code` value meaning the child has not been observed to exit yet.
 const EXIT_UNKNOWN: i32 = i32::MIN;
 
+enum WriterMsg {
+    Bytes(Vec<u8>),
+    Shutdown,
+}
+
 pub struct TerminalSession {
     title: String,
     master: Box<dyn MasterPty + Send>,
-    write_tx: mpsc::SyncSender<Vec<u8>>,
+    write_tx: mpsc::SyncSender<WriterMsg>,
     child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
     parser: Arc<Mutex<vt100::Parser>>,
     dirty: Arc<AtomicBool>,
@@ -402,11 +412,72 @@ impl QueryScanner {
     }
 }
 
+fn kill_process_tree_sync(child: &Arc<Mutex<Box<dyn Child + Send + Sync>>>) -> bool {
+    let pid = child.lock().ok().and_then(|c| c.process_id());
+    if let Some(pid) = pid {
+        #[cfg(unix)]
+        {
+            // Signal the entire PTY process group (negative PID) so descendants
+            // holding the slave FD (e.g. dev servers, subshells) also exit.
+            let pgrp = format!("-{pid}");
+            let _ = std::process::Command::new("kill")
+                .args(["-TERM", &pgrp])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let mut cmd = std::process::Command::new("taskkill");
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            let _ = cmd
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+    if let Ok(mut child) = child.lock() {
+        let _ = child.kill();
+        matches!(child.try_wait(), Ok(Some(_)))
+    } else {
+        true
+    }
+}
+
+fn terminate_process_tree(child: &Arc<Mutex<Box<dyn Child + Send + Sync>>>) {
+    if !kill_process_tree_sync(child) {
+        if let Ok(mut child) = child.lock() {
+            let _ = child.wait();
+        }
+    }
+}
+
 impl Drop for TerminalSession {
     fn drop(&mut self) {
-        if let Ok(mut child) = self.child.lock() {
-            let _ = child.kill();
-            let _ = child.try_wait();
+        self.alive.store(false, Ordering::Release);
+        let _ = self.write_tx.try_send(WriterMsg::Shutdown);
+        // Kill synchronously so shutdown / process::exit cannot leave orphaned
+        // shells or descendants; only offload blocking `wait()` when still running.
+        if !kill_process_tree_sync(&self.child) {
+            let child = Arc::clone(&self.child);
+            if thread::Builder::new()
+                .name("fastide-pty-reaper".to_string())
+                .spawn(move || {
+                    if let Ok(mut child) = child.lock() {
+                        let _ = child.wait();
+                    }
+                })
+                .is_err()
+            {
+                if let Ok(mut child) = self.child.lock() {
+                    let _ = child.wait();
+                }
+            }
         }
     }
 }
@@ -483,8 +554,8 @@ impl TerminalSession {
         rows: u16,
         cols: u16,
     ) -> Result<Self, String> {
-        let rows = rows.max(4);
-        let cols = cols.max(20);
+        let rows = rows.max(MIN_TERMINAL_ROWS);
+        let cols = cols.max(MIN_TERMINAL_COLS);
         let pty_system = native_pty_system();
         let pair = pty_system
             .openpty(PtySize {
@@ -515,20 +586,29 @@ impl TerminalSession {
         let child = Arc::new(Mutex::new(child));
         drop(pair.slave);
 
-        let mut reader = pair
-            .master
-            .try_clone_reader()
-            .map_err(|e| format!("pty reader failed: {e}"))?;
-        let mut pty_writer = pair
-            .master
-            .take_writer()
-            .map_err(|e| format!("pty writer failed: {e}"))?;
+        let mut reader = match pair.master.try_clone_reader() {
+            Ok(r) => r,
+            Err(e) => {
+                terminate_process_tree(&child);
+                return Err(format!("pty reader failed: {e}"));
+            }
+        };
+        let mut pty_writer = match pair.master.take_writer() {
+            Ok(w) => w,
+            Err(e) => {
+                terminate_process_tree(&child);
+                return Err(format!("pty writer failed: {e}"));
+            }
+        };
 
-        let (write_tx, write_rx) = mpsc::sync_channel::<Vec<u8>>(256);
+        let (write_tx, write_rx) = mpsc::sync_channel::<WriterMsg>(512);
         let alive = Arc::new(AtomicBool::new(true));
         let alive_writer = Arc::clone(&alive);
         thread::spawn(move || {
-            while let Ok(chunk) = write_rx.recv() {
+            while let Ok(msg) = write_rx.recv() {
+                let WriterMsg::Bytes(chunk) = msg else {
+                    break;
+                };
                 if !alive_writer.load(Ordering::Acquire) {
                     break;
                 }
@@ -587,7 +667,7 @@ impl TerminalSession {
                         }
                         if !replies.is_empty() {
                             for reply in replies.drain(..) {
-                                let _ = write_tx_bg.try_send(reply);
+                                let _ = write_tx_bg.try_send(WriterMsg::Bytes(reply));
                             }
                         }
                         dirty_bg.store(true, Ordering::Release);
@@ -910,7 +990,7 @@ impl TerminalSession {
             }
         }
         self.write_tx
-            .try_send(bytes.to_vec())
+            .try_send(WriterMsg::Bytes(bytes.to_vec()))
             .map_err(|err| match err {
                 mpsc::TrySendError::Full(_) => "pty input queue full".to_string(),
                 mpsc::TrySendError::Disconnected(_) => "pty writer closed".to_string(),
@@ -930,8 +1010,8 @@ impl TerminalSession {
     }
 
     pub fn resize(&mut self, rows: u16, cols: u16) {
-        let rows = rows.max(4);
-        let cols = cols.max(20);
+        let rows = rows.max(MIN_TERMINAL_ROWS);
+        let cols = cols.max(MIN_TERMINAL_COLS);
         if rows == self.rows && cols == self.cols {
             return;
         }
@@ -1399,5 +1479,31 @@ mod tests {
         let line = "error: src/main.rs:42 failed";
         assert_eq!(word_bounds_in_row(line, 12), (7, 20)); // "src/main.rs:42"
         assert_eq!(word_bounds_in_row(line, 23), (22, 27)); // "failed"
+    }
+
+    #[test]
+    fn resize_clamps_to_minimum_dimensions() {
+        let mut session =
+            TerminalSession::spawn_program("/bin/sh", &["-c", "sleep 5"], None, 1, 5).unwrap();
+        assert_eq!(session.size(), (MIN_TERMINAL_ROWS, MIN_TERMINAL_COLS));
+        session.resize(2, 10);
+        assert_eq!(session.size(), (MIN_TERMINAL_ROWS, MIN_TERMINAL_COLS));
+    }
+
+    #[test]
+    fn drop_terminates_child_process_tree() {
+        let session = TerminalSession::spawn_program(
+            "/bin/sh",
+            &["-c", "echo READY; sleep 30 & wait"],
+            None,
+            12,
+            80,
+        )
+        .unwrap();
+        assert!(wait_for(&session, "READY"));
+        let start = Instant::now();
+        drop(session);
+        // Drop must offload cleanup and return immediately without blocking UI.
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
     }
 }

@@ -987,6 +987,7 @@ impl Workbench {
     /// Builds a `GitDiffView` populated with paired `EditorView` entities:
     /// - Left pane (original) is always `read_only = true` (selectable & copyable).
     /// - Right pane is editable only for live Working Tree files (`diff_is_editable`).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn build_git_diff_view(
         &self,
         repo_root: PathBuf,
@@ -1701,7 +1702,7 @@ impl Workbench {
                 self.git_icon_button(
                     (section, 20_000 + id_base),
                     icons::ADD,
-                    tokens.success.into(),
+                    tokens.success,
                 )
                 .on_mouse_down(
                     MouseButton::Left,
@@ -3137,7 +3138,7 @@ impl Workbench {
                     .git_icon_button(
                         ("git-stage-all", repo_idx),
                         icons::ADD,
-                        tokens.success.into(),
+                        tokens.success,
                     )
                     .on_mouse_down(
                         MouseButton::Left,
@@ -3221,6 +3222,13 @@ impl Workbench {
             an.cmp(&bn).then_with(|| a.cmp(b))
         });
 
+        let expanded = self.closed_git_repos_expanded;
+        let chevron = if expanded {
+            icons::CHEVRON_DOWN
+        } else {
+            icons::CHEVRON_RIGHT
+        };
+
         let mut section = div()
             .w_full()
             .flex_shrink_0()
@@ -3228,27 +3236,50 @@ impl Workbench {
             .border_t_1()
             .border_b_1()
             .border_color(tokens.border_subtle)
-            .py(px(6.0))
+            .py(px(4.0))
             .flex()
             .flex_col()
             .gap(px(2.0))
             .child(
                 div()
+                    .id("git-closed-repos-header")
                     .px(px(10.0))
-                    .py(px(2.0))
+                    .py(px(4.0))
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap(px(6.0))
+                    .cursor(CursorStyle::PointingHand)
+                    .hover(|s| s.bg(tokens.hover_bg))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _e, _w, cx| {
+                            this.closed_git_repos_expanded = !this.closed_git_repos_expanded;
+                            cx.notify();
+                        }),
+                    )
                     .child(
                         div()
-                            .text_size(px(10.0))
-                            .text_color(tokens.fg_muted)
-                            .child(format!(
-                                "{} ({})",
-                                lang.t("CLOSED REPOSITORIES", "REPOSITORIOS CERRADOS"),
-                                repos.len()
-                            )),
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(
+                                icons::icon(chevron, 12.0)
+                                    .flex_shrink_0()
+                                    .text_color(tokens.fg_muted),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(tokens.fg_muted)
+                                    .child(format!(
+                                        "{} ({})",
+                                        lang.t("CLOSED REPOSITORIES", "REPOSITORIOS CERRADOS"),
+                                        repos.len()
+                                    )),
+                            ),
                     )
                     .child(
                         div()
@@ -3271,66 +3302,80 @@ impl Workbench {
                     ),
             );
 
-        for (idx, repo_path) in repos.into_iter().enumerate() {
-            let name = repo_path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| repo_path.to_string_lossy().into_owned());
-            let path_for_click = repo_path.clone();
-            section = section.child(
-                div()
-                    .id(("git-reopen-repo", idx))
-                    .h(px(26.0))
-                    .px(px(10.0))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .cursor(CursorStyle::PointingHand)
-                    .hover(|s| s.bg(tokens.hover_bg))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _e, _w, cx| {
-                            cx.stop_propagation();
-                            this.restore_git_repo(&path_for_click, cx);
-                        }),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                icons::icon(icons::SOURCE_CONTROL, 12.0)
-                                    .text_color(tokens.fg_muted),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .text_size(px(12.0))
-                                    .text_color(tokens.fg_secondary)
-                                    .child(name),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .px(px(6.0))
-                            .py(px(1.0))
-                            .rounded(px(3.0))
-                            .bg(tokens.surface_elevated)
-                            .border_1()
-                            .border_color(tokens.border_subtle)
-                            .text_size(px(10.5))
-                            .text_color(tokens.accent)
-                            .flex_shrink_0()
-                            .child(lang.t("+ Reopen", "+ Reabrir")),
-                    ),
-            );
+        if expanded {
+            let mut rows = div()
+                .id("git-closed-repos-list")
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .overflow_y_scroll();
+            if !self.git_repos.is_empty() {
+                rows = rows.max_h(px(200.0));
+            }
+            for (idx, repo_path) in repos.into_iter().enumerate() {
+                let name = repo_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| repo_path.to_string_lossy().into_owned());
+                let path_for_click = repo_path.clone();
+                rows = rows.child(
+                    div()
+                        .id(("git-reopen-repo", idx))
+                        .h(px(26.0))
+                        .flex_shrink_0()
+                        .px(px(10.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .cursor(CursorStyle::PointingHand)
+                        .hover(|s| s.bg(tokens.hover_bg))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _e, _w, cx| {
+                                cx.stop_propagation();
+                                this.restore_git_repo(&path_for_click, cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    icons::icon(icons::SOURCE_CONTROL, 12.0)
+                                        .text_color(tokens.fg_muted),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .text_size(px(12.0))
+                                        .text_color(tokens.fg_secondary)
+                                        .child(name),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(1.0))
+                                .rounded(px(3.0))
+                                .bg(tokens.surface_elevated)
+                                .border_1()
+                                .border_color(tokens.border_subtle)
+                                .text_size(px(10.5))
+                                .text_color(tokens.accent)
+                                .flex_shrink_0()
+                                .child(lang.t("+ Reopen", "+ Reabrir")),
+                        ),
+                );
+            }
+            section = section.child(rows);
         }
 
         Some(section)

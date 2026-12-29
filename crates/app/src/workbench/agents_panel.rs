@@ -260,6 +260,7 @@ impl Workbench {
             self.close_git_graph();
         }
         self.left_panel = LeftPanel::Agents;
+        self.terminal_layout.set(None);
         self.set_explorer_side_open(true, cx);
         cx.notify();
     }
@@ -791,6 +792,10 @@ impl Workbench {
         {
             self.active_terminal = slot;
         }
+        if !self.terminals.is_empty() && self.is_in_agents_view() {
+            self.terminal_open = true;
+        }
+        self.terminal_layout.set(None);
         cx.notify();
     }
 

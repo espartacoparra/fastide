@@ -199,14 +199,16 @@ pub fn decode_wsl_output(bytes: &[u8]) -> String {
     let has_utf16le_bom = bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE;
     let looks_utf16le = has_utf16le_bom
         || (bytes.len() >= 2
-            && bytes.len() % 2 == 0
+            && bytes.len().is_multiple_of(2)
             && bytes.iter().skip(1).step_by(2).any(|&b| b == 0));
 
     let text = if looks_utf16le {
         let start = if has_utf16le_bom { 2 } else { 0 };
         let units: Vec<u16> = bytes[start..]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
             .collect();
         String::from_utf16_lossy(&units)
     } else {

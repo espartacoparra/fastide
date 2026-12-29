@@ -51,13 +51,64 @@ pub struct DirtyBatch {
 struct DirtyState {
     paths: HashSet<PathBuf>,
     overflow: bool,
+    #[cfg(not(windows))]
+    pending_dirs: Vec<PathBuf>,
 }
 
 pub struct WorkspaceWatcher {
     root: PathBuf,
+    #[cfg(windows)]
     _watcher: RecommendedWatcher,
+    #[cfg(not(windows))]
+    watcher: Mutex<RecommendedWatcher>,
+    #[cfg(not(windows))]
+    watched_dirs: Mutex<HashSet<PathBuf>>,
     dirty: Arc<AtomicBool>,
     state: Arc<Mutex<DirtyState>>,
+}
+
+#[cfg(not(windows))]
+fn watch_subtree_unix(
+    watcher: &mut RecommendedWatcher,
+    watched_dirs: &mut HashSet<PathBuf>,
+    start: &Path,
+) -> bool {
+    let mut overflow = false;
+    let mut stack = vec![start.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if watched_dirs.len() >= MAX_WATCHED_DIRS {
+            overflow = true;
+            break;
+        }
+        if !watched_dirs.contains(&dir) {
+            if watcher.watch(&dir, RecursiveMode::NonRecursive).is_ok() {
+                watched_dirs.insert(dir.clone());
+            } else {
+                overflow = true;
+                continue;
+            }
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            if watched_dirs.len() >= MAX_WATCHED_DIRS {
+                overflow = true;
+                break;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_dir() || is_ignored_component(&entry.file_name()) {
+                continue;
+            }
+            let sub = entry.path();
+            if !watched_dirs.contains(&sub) {
+                stack.push(sub);
+            }
+        }
+    }
+    overflow
 }
 
 impl WorkspaceWatcher {
@@ -69,6 +120,11 @@ impl WorkspaceWatcher {
 
         let mut watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
             let Ok(event) = res else {
+                if let Ok(mut guard) = state_cb.lock() {
+                    guard.overflow = true;
+                    guard.paths.clear();
+                }
+                flag.store(true, Ordering::Release);
                 return;
             };
             if !matches!(
@@ -85,7 +141,18 @@ impl WorkspaceWatcher {
             if relevant.is_empty() {
                 return;
             }
+            let is_create_or_modify =
+                matches!(event.kind, EventKind::Create(_) | EventKind::Modify(_));
             if let Ok(mut guard) = state_cb.lock() {
+                #[cfg(not(windows))]
+                if is_create_or_modify {
+                    for path in &relevant {
+                        if path.is_dir() && guard.pending_dirs.len() < MAX_TRACKED_PATHS {
+                            guard.pending_dirs.push(path.clone());
+                        }
+                    }
+                }
+                let _ = is_create_or_modify;
                 if !guard.overflow {
                     for path in relevant {
                         if guard.paths.len() >= MAX_TRACKED_PATHS {
@@ -111,6 +178,12 @@ impl WorkspaceWatcher {
             watcher
                 .watch(root, RecursiveMode::Recursive)
                 .map_err(|e| format!("watcher subscribe failed: {e}"))?;
+            Ok(Self {
+                root: root.to_path_buf(),
+                _watcher: watcher,
+                dirty,
+                state,
+            })
         }
 
         // On Unix (inotify/kqueue), watch root and non-ignored subdirectories
@@ -122,43 +195,24 @@ impl WorkspaceWatcher {
                 .watch(root, RecursiveMode::NonRecursive)
                 .map_err(|e| format!("watcher subscribe failed: {e}"))?;
 
-            let mut stack = vec![root.to_path_buf()];
-            let mut watched = 1usize;
-            while let Some(dir) = stack.pop() {
-                if watched >= MAX_WATCHED_DIRS {
-                    break;
+            let mut watched_dirs = HashSet::new();
+            watched_dirs.insert(root.to_path_buf());
+            let initial_overflow = watch_subtree_unix(&mut watcher, &mut watched_dirs, root);
+            if initial_overflow {
+                if let Ok(mut guard) = state.lock() {
+                    guard.overflow = true;
                 }
-                let Ok(rd) = std::fs::read_dir(&dir) else {
-                    continue;
-                };
-                for entry in rd.flatten() {
-                    if watched >= MAX_WATCHED_DIRS {
-                        break;
-                    }
-                    let Ok(ft) = entry.file_type() else {
-                        continue;
-                    };
-                    if !ft.is_dir() {
-                        continue;
-                    }
-                    if is_ignored_component(&entry.file_name()) {
-                        continue;
-                    }
-                    let sub = entry.path();
-                    if watcher.watch(&sub, RecursiveMode::NonRecursive).is_ok() {
-                        watched += 1;
-                        stack.push(sub);
-                    }
-                }
+                dirty.store(true, Ordering::Release);
             }
-        }
 
-        Ok(Self {
-            root: root.to_path_buf(),
-            _watcher: watcher,
-            dirty,
-            state,
-        })
+            Ok(Self {
+                root: root.to_path_buf(),
+                watcher: Mutex::new(watcher),
+                watched_dirs: Mutex::new(watched_dirs),
+                dirty,
+                state,
+            })
+        }
     }
 
     pub fn root(&self) -> &Path {
@@ -183,9 +237,80 @@ impl WorkspaceWatcher {
                 overflow: true,
             });
         };
-        let overflow = guard.overflow;
+        let mut overflow = guard.overflow;
         guard.overflow = false;
         let paths = guard.paths.drain().collect();
+        #[cfg(not(windows))]
+        let pending_dirs = std::mem::take(&mut guard.pending_dirs);
+        drop(guard);
+
+        #[cfg(not(windows))]
+        if !pending_dirs.is_empty() {
+            if let (Ok(mut watcher), Ok(mut watched_dirs)) =
+                (self.watcher.lock(), self.watched_dirs.lock())
+            {
+                for dir in pending_dirs {
+                    if dir.is_dir() && watch_subtree_unix(&mut watcher, &mut watched_dirs, &dir) {
+                        overflow = true;
+                    }
+                }
+            }
+        }
+
         Some(DirtyBatch { paths, overflow })
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn unix_watcher_tracks_files_inside_newly_created_subdirectory() {
+        let root = std::env::temp_dir().join(format!(
+            "fastide-watcher-newdir-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let watcher = WorkspaceWatcher::watch(&root).unwrap();
+
+        let sub = root.join("nested_dir");
+        std::fs::create_dir(&sub).unwrap();
+
+        // Drain the directory creation event so the watcher subscribes to `nested_dir`.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_dir = false;
+        while Instant::now() < deadline {
+            if watcher.take_dirty_paths().is_some() {
+                saw_dir = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(saw_dir, "expected watcher event for newly created directory");
+
+        // Now create a file inside the newly created directory and verify it is reported.
+        let file = sub.join("hello.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_file = false;
+        while Instant::now() < deadline {
+            if let Some(batch) = watcher.take_dirty_paths() {
+                if batch.overflow || batch.paths.iter().any(|p| p.ends_with("hello.rs")) {
+                    saw_file = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(saw_file, "expected watcher event for file inside new subdirectory");
     }
 }

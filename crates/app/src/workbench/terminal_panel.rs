@@ -112,8 +112,12 @@ impl Element for TerminalElement {
             .map(|l| l.cell_w)
             .unwrap_or_else(|| Workbench::terminal_char_width(window));
         let cell_h = TERM_LINE_PX;
-        let cols = (f32::from(bounds.size.width) / cell_w).floor().max(20.0) as u16;
-        let rows = (f32::from(bounds.size.height) / cell_h).floor().max(1.0) as u16;
+        let cols = (f32::from(bounds.size.width) / cell_w)
+            .floor()
+            .max(terminal::MIN_TERMINAL_COLS as f32) as u16;
+        let rows = (f32::from(bounds.size.height) / cell_h)
+            .floor()
+            .max(terminal::MIN_TERMINAL_ROWS as f32) as u16;
 
         self.layout.set(Some(TerminalLayout {
             origin_x: f32::from(bounds.origin.x),
@@ -211,7 +215,7 @@ impl Element for TerminalElement {
             let top = self.screen.viewport_top as isize;
             let start_v = start_row as isize - top;
             let end_v = end_row as isize - top;
-            let max_col = cols.saturating_sub(1).min(0xffff) as u16;
+            let max_col = cols.saturating_sub(1);
             let r0 = start_v.max(0);
             let r1 = end_v.min(rows as isize - 1);
             if r0 <= r1 {
@@ -457,13 +461,28 @@ impl Workbench {
             self.effective_terminal_height(window)
         };
         let body_h = panel_h - self.terminal_header_px() - TERM_PADDING_PX * 2.0 - inset * 2.0;
-        let rows = (body_h / TERM_LINE_PX).floor().max(1.0) as u16;
+        let rows = (body_h / TERM_LINE_PX)
+            .floor()
+            .max(terminal::MIN_TERMINAL_ROWS as f32) as u16;
         (rows, cols)
+    }
+
+    pub(super) fn is_in_agents_view(&self) -> bool {
+        self.is_explorer_side_open()
+            && self.left_panel == super::LeftPanel::Agents
+            && !self.diff_open
+            && !self.git_graph_open
+    }
+
+    /// True whenever a terminal viewport is actively rendered on screen — either
+    /// through the docked terminal panel (`terminal_open`) or the Agents view.
+    pub(super) fn is_terminal_visible(&self) -> bool {
+        (self.terminal_open || self.is_in_agents_view()) && !self.terminals.is_empty()
     }
 
     /// Keeps every PTY in sync with the actual painted viewport bounds.
     pub(super) fn sync_terminal_sizes_from_layout(&mut self) -> bool {
-        if !self.terminal_open || self.terminals.is_empty() {
+        if !self.is_terminal_visible() {
             return false;
         }
         let Some(layout) = self.terminal_layout.get() else {
@@ -481,7 +500,7 @@ impl Workbench {
 
     /// Keeps every PTY in sync with the visible panel size.
     pub(super) fn sync_terminal_sizes(&mut self, window: &mut Window) {
-        if !self.terminal_open || self.terminals.is_empty() {
+        if !self.is_terminal_visible() {
             return;
         }
         if self.sync_terminal_sizes_from_layout() {
@@ -924,6 +943,9 @@ impl Workbench {
     }
 
     pub(super) fn focus_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.terminals.is_empty() {
+            self.terminal_open = true;
+        }
         self.input_focus = InputFocus::Terminal;
         window.focus(&self.focus_handle, cx);
         cx.notify();

@@ -331,6 +331,7 @@ impl TuiLayoutConfig {
         self.right_width = next;
     }
 
+    #[allow(dead_code)]
     pub fn set_terminal_height(&mut self, height: u16) {
         self.terminal_height = height.clamp(MIN_TERMINAL_HEIGHT, MAX_TERMINAL_HEIGHT);
     }
